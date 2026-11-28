@@ -38,22 +38,59 @@ public static class LiveFrameSource
         {
             using var capture = Capture.Open(monitor, extraRegions ?? []);
             var lastPicture = DateTimeOffset.Now;
-            while (!stop.IsCancellationRequested)
+            Mat? screen = null; // the last full frame while the picture is missing, for the diagnosis
+            try
             {
-                var next = DateTimeOffset.Now + interval;
-                var image = capture.Next(fullFrame?.Invoke() == true, out var full, out var picture);
-                if (image is null) break; // access lost, e.g. a display mode change: open again
-                if (picture || gameInFront?.Invoke() != true) lastPicture = DateTimeOffset.Now;
-                else if (DateTimeOffset.Now - lastPicture > NoPictureAfter)
+                while (!stop.IsCancellationRequested)
                 {
-                    image.Dispose();
-                    throw new TimeoutException(capture.Pictures == 0 ? "Windows delivers no picture" : "Windows delivers no new, only unchanged or only black pictures");
+                    var next = DateTimeOffset.Now + interval;
+                    var missing = DateTimeOffset.Now - lastPicture > NoPictureAfter / 2;
+                    var image = capture.Next(fullFrame?.Invoke() == true || missing, out var full, out var picture);
+                    if (image is null) break; // access lost, e.g. a display mode change: open again
+                    if (picture || gameInFront?.Invoke() != true)
+                    {
+                        lastPicture = DateTimeOffset.Now;
+                        capture.Counts = default;
+                    }
+                    else if (DateTimeOffset.Now - lastPicture > NoPictureAfter)
+                    {
+                        image.Dispose();
+                        var seen = screen;
+                        screen = null; // the exception owns it now
+                        throw new NoPictureException(capture.Pictures == 0 ? "Windows delivers no picture" : "Windows delivers no new, only unchanged or only black pictures",
+                            $"{capture.Counts}, {capture.Mode}", seen);
+                    }
+                    if (full && missing)
+                    {
+                        screen?.Dispose();
+                        screen = image.Clone();
+                    }
+                    yield return new Frame(DateTimeOffset.Now, image) { Full = full };
+                    var wait = next - DateTimeOffset.Now;
+                    if (wait > TimeSpan.Zero) stop.WaitHandle.WaitOne(wait);
                 }
-                yield return new Frame(DateTimeOffset.Now, image) { Full = full };
-                var wait = next - DateTimeOffset.Now;
-                if (wait > TimeSpan.Zero) stop.WaitHandle.WaitOne(wait);
+            }
+            finally
+            {
+                screen?.Dispose();
             }
         }
+    }
+
+    /// <summary>What the capture got in the last seconds without a picture: new desktop images, mouse pointer updates only,
+    /// all-black or unchanged images, and checks where Windows delivered nothing at all.</summary>
+    public record struct Counts(int Images, int PointerOnly, int Black, int Unchanged, int Nothing)
+    {
+        public override readonly string ToString() =>
+            $"{Images} new image(s), {PointerOnly} pointer-only, {Black} all black, {Unchanged} unchanged, {Nothing} check(s) with nothing";
+    }
+
+    /// <summary>The picture is missing. <see cref="Details"/>: <see cref="Counts"/> and the capture mode.
+    /// <see cref="Screen"/>: the whole screen as the capture last saw it (null when no image arrived); the catcher disposes it.</summary>
+    public sealed class NoPictureException(string message, string details, Mat? screen) : TimeoutException(message)
+    {
+        public string Details => details;
+        public Mat? Screen => screen;
     }
 
     sealed class Capture : IDisposable
@@ -106,6 +143,18 @@ public static class LiveFrameSource
         /// <summary>New desktop images received so far.</summary>
         public long Pictures { get; private set; }
 
+        /// <summary>Since the last picture; the reader resets it.</summary>
+        public Counts Counts;
+
+        public string Mode
+        {
+            get
+            {
+                var d = _duplication.Description;
+                return $"capture {d.ModeDescription.Width}x{d.ModeDescription.Height} {d.ModeDescription.Format}, rotation {d.Rotation}, desktop image in system memory {d.DesktopImageInSystemMemory}";
+            }
+        }
+
         /// <summary>The current screen with only the Cue regions filled, or null when access was lost.
         /// With <paramref name="wantFull"/>, the whole screen when a new desktop image arrived (<paramref name="full"/>).
         /// <paramref name="picture"/>: a new desktop image arrived, it is not all black and it differs from the last one.</summary>
@@ -133,10 +182,13 @@ public static class LiveFrameSource
                 if (info.LastPresentTime != 0)
                 {
                     Pictures++;
+                    Counts.Images++;
                     picture = true;
                 }
+                else Counts.PointerOnly++;
             }
-            else if (result != Vortice.DXGI.ResultCode.WaitTimeout) result.CheckError();
+            else if (result == Vortice.DXGI.ResultCode.WaitTimeout) Counts.Nothing++;
+            else result.CheckError();
 
             var image = new Mat(_height, _width, MatType.CV_8UC3, Scalar.Black);
             var mapped = _context.Map(_staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
@@ -159,6 +211,8 @@ public static class LiveFrameSource
                 // new frames keep arriving (a clock, a pointer), but the Cue regions and probes never change.
                 // Over the regions only: a full frame (kill or live picture) is no change by itself.
                 var sum = _regions.Sum(r => { using var region = image[r]; var s = Cv2.Sum(region); return s.Val0 + s.Val1 + s.Val2; });
+                if (sum == 0) Counts.Black++;
+                else if (sum == _lastSum) Counts.Unchanged++;
                 picture = sum != 0 && sum != _lastSum;
                 _lastSum = sum;
             }

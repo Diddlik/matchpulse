@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
+using OpenCvSharp;
 
 namespace MatchPulse;
 
@@ -133,6 +134,9 @@ public static class GameWatcher
                     else if (blind == 2)
                         log.LogWarning("No picture from monitor {Monitor} for {Seconds} s while bf6.exe is in front ({Reason}); capture restarts. Exclusive fullscreen hides the game from screen capture: use borderless. Otherwise restart bf6.exe",
                             monitor, LiveFrameSource.NoPictureAfter.TotalSeconds, e.Message);
+                    if (e is LiveFrameSource.NoPictureException missing)
+                        using (missing.Screen)
+                            if (blind <= 3) Diagnose(missing, window, log);
                     Redraw(window);
                     stop.WaitHandle.WaitOne(Poll);
                 }
@@ -192,6 +196,59 @@ public static class GameWatcher
             foreach (var p in processes) p.Dispose();
         }
     }
+
+    /// <summary>Folder for the screens saved when the picture is missing (the newest 20 are kept).</summary>
+    public static readonly string NoPictureFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MatchPulse", "nopicture");
+
+    // Logs what the capture got, the game window and the window in front, and saves the screen as the capture saw it.
+    static void Diagnose(LiveFrameSource.NoPictureException e, IntPtr window, ILogger log)
+    {
+        GetWindowRect(window, out var r);
+        var front = GetForegroundWindow();
+        GetWindowThreadProcessId(front, out var frontPid);
+        string frontProcess;
+        try { using var p = Process.GetProcessById((int)frontPid); frontProcess = p.ProcessName; }
+        catch (ArgumentException) { frontProcess = "?"; }
+        var title = new System.Text.StringBuilder(256);
+        GetWindowText(front, title, title.Capacity);
+        log.LogInformation("No picture diagnosis: {Details}; bf6 window {Left},{Top} {Width}x{Height}{Minimized}, style {Style:X8}; in front {Process} \"{Title}\"",
+            e.Details, r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top, IsIconic(window) ? " minimized" : "", GetWindowLong(window, -16), frontProcess, title);
+        if (e.Screen is null)
+        {
+            log.LogInformation("No picture diagnosis: no screen image arrived to save");
+            return;
+        }
+        try
+        {
+            Directory.CreateDirectory(NoPictureFolder);
+            var path = Path.Combine(NoPictureFolder, $"{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.jpg");
+            Cv2.ImWrite(path, e.Screen, new ImageEncodingParam(ImwriteFlags.JpegQuality, 80));
+            foreach (var old in Directory.GetFiles(NoPictureFolder, "*.jpg").OrderDescending().Skip(20)) File.Delete(old);
+            log.LogInformation("No picture diagnosis: screen as captured {Path}", path);
+        }
+        catch (Exception x)
+        {
+            log.LogWarning(x, "No picture diagnosis: saving the screen failed");
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")]
+    static extern bool GetWindowRect(IntPtr window, out Rect rect);
+
+    [DllImport("user32.dll")]
+    static extern bool IsIconic(IntPtr window);
+
+    [DllImport("user32.dll")]
+    static extern int GetWindowLong(IntPtr window, int index);
+
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int max);
 
     // Recomputes the window frame and redraws it, without moving, resizing, reordering or activating it.
     static void Redraw(IntPtr window)
