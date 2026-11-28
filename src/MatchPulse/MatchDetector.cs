@@ -327,7 +327,7 @@ public sealed class MatchDetector
         if (_pendingKnockdown is { } knock) EmitKnockdown(knock, events);
         if (_pendingFlash is { } flash) EmitPendingFlash(flash, events);
         if (_pendingFinish is { } finish) FinishKnockdown(finish);
-        events.Add(Emit("match_ended", at, new() { ["result"] = result, ["reason"] = reason, ["kills"] = Count(_kills) }));
+        events.Add(Emit("match_ended", at, new() { ["result"] = result, ["reason"] = reason, ["kills"] = Count(_kills), ["game"] = _multiplayerMatch ? "multiplayer" : "redsec" }));
         _matchId = null;
         _hud.Reset();
         _mpHud.Reset();

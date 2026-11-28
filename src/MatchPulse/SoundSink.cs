@@ -24,7 +24,7 @@ public sealed class SoundSink(SoundSettings settings, Action<string, float>? pla
 
     public Task SendAsync(GameEvent gameEvent, CancellationToken cancellationToken)
     {
-        foreach (var rule in settings.Rules.Where(r => r.Event == gameEvent.Type))
+        foreach (var rule in settings.Rules.Where(r => ObsSettings.Matches(r.Event, gameEvent)))
             _play(rule.Sound, Math.Clamp(rule.Volume, 0, 100) / 100f);
         return Task.CompletedTask;
     }

@@ -117,6 +117,19 @@ public sealed class ObsSinkTests : IDisposable
         Assert.Equal("Highlight", (string?)_obs.Requests[1].Data!["sceneName"]);
     }
 
+    [Theory]
+    [InlineData("victory", "redsec", 1)]
+    [InlineData("victory", "multiplayer", 0)]
+    [InlineData("defeat", "redsec", 0)]
+    public async Task Redsec_victory_rule_runs_only_for_a_won_REDSEC_Match(string result, string game, int requests)
+    {
+        var sink = new ObsSink(Settings("secret", new ObsRule("r1", "redsec_victory", "save_replay")));
+
+        await sink.SendAsync(new GameEvent("match_ended", "m1", 2, Start, new Dictionary<string, string> { ["result"] = result, ["game"] = game }), default);
+
+        Assert.Equal(requests, _obs.Requests.Count(r => r.Type == "SaveReplayBuffer"));
+    }
+
     [Fact]
     public async Task Game_Event_without_a_rule_does_not_connect()
     {

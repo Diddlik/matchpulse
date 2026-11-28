@@ -87,6 +87,8 @@
     (S.hostProblems || []).forEach((c) => {
       if (c === 'capture_failed') list.push({ title: t('p_capture'), detail: t('p_capture_d'), act: 'go', arg: 'log', action: t('to_log') });
       if (c === 'no_picture') list.push({ title: t('p_nopicture'), detail: t('p_nopicture_d'), act: 'go', arg: 'log', action: t('to_log') });
+      if (c === 'mpo_on') list.push({ title: t('p_mpo'), detail: t('p_mpo_d'), act: 'disableMpo', action: t('mpo_off') });
+      if (c === 'mpo_restart') list.push({ title: t('p_mpo_restart'), detail: t('p_mpo_restart_d') });
       if (c === 'config_invalid') list.push({ title: t('p_config'), detail: t('p_config_d') });
     });
     return list;
@@ -432,7 +434,7 @@
             ${rulesOf(p).map((r) => `
               <div class="rule">
                 <span class="small muted" style="width:40px">${esc(t('pl_when'))}</span>
-                <select class="select" aria-label="${esc(t('pl_event'))}" data-change="ruleEvent" data-id="${esc(r.id)}">${['match_started', 'kill', 'knockdown', 'death', 'match_ended'].map((e) => `<option value="${e}" ${r.event === e ? 'selected' : ''}>${esc(t('ev_' + e))}</option>`).join('')}</select>
+                <select class="select" aria-label="${esc(t('pl_event'))}" data-change="ruleEvent" data-id="${esc(r.id)}">${['match_started', 'kill', 'knockdown', 'death', 'match_ended', 'redsec_victory'].map((e) => `<option value="${e}" ${r.event === e ? 'selected' : ''}>${esc(t('ev_' + e))}</option>`).join('')}</select>
                 <span class="small muted">→</span>
                 ${p.id === 'sound' ? `
                 <select class="select" aria-label="${esc(t('so_sound'))}" data-change="soSound" data-id="${esc(r.id)}">${['ding', 'double', 'low', 'fanfare', 'file'].map((x) => `<option value="${x}" ${(x === 'file' ? soIsFile(r.sound) : r.sound === x) ? 'selected' : ''}>${esc(t('so_' + x))}</option>`).join('')}</select>
@@ -695,6 +697,7 @@
     setActive: (v) => { S.settings = Object.assign({}, S.settings, { active: v === '1' }); S.draft = Object.assign({}, S.draft, { active: v === '1' }); B.send('setActive', { active: v === '1' }); },
     installUpdate: () => B.send('installUpdate'),
     openReleasePage: () => B.send('openReleasePage'),
+    disableMpo: () => B.send('disableMpo'),
     refreshLog: () => { S.log = S.log.concat(S.pending); S.pending = []; }
   };
   const CHG = {

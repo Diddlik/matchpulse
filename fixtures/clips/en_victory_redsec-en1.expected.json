@@ -19,7 +19,8 @@
       "data": {
         "result": "victory",
         "reason": "end_screen",
-        "kills": "0"
+        "kills": "0",
+        "game": "redsec"
       }
     }
   ],

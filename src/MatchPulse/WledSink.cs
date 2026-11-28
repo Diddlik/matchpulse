@@ -59,7 +59,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
 
     public async Task SendAsync(GameEvent gameEvent, CancellationToken cancellationToken)
     {
-        foreach (var rule in device.Rules.Where(r => r.Event == gameEvent.Type))
+        foreach (var rule in device.Rules.Where(r => ObsSettings.Matches(r.Event, gameEvent)))
             await RunAsync(rule, cancellationToken);
     }
 

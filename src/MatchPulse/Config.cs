@@ -124,7 +124,12 @@ public sealed record Config(
 public sealed record ObsSettings(bool Enabled = false, string Host = "localhost", int Port = 4455, string Password = "", IReadOnlyList<ObsRule>? Rules = null,
     bool HighlightReel = false, double ClipSeconds = 10)
 {
-    public static readonly string[] Events = ["match_started", "kill", "knockdown", "death", "match_ended"];
+    /// <summary>Game Event types a rule can react to, plus <c>redsec_victory</c>: a <c>match_ended</c> of a won REDSEC Match.</summary>
+    public static readonly string[] Events = ["match_started", "kill", "knockdown", "death", "match_ended", "redsec_victory"];
+
+    /// <summary>Whether a rule for <paramref name="ruleEvent"/> runs for <paramref name="e"/>.</summary>
+    public static bool Matches(string ruleEvent, GameEvent e) => ruleEvent == e.Type
+        || ruleEvent == "redsec_victory" && e.Type == "match_ended" && e.Data.GetValueOrDefault("result") == "victory" && e.Data.GetValueOrDefault("game") == "redsec";
     public static readonly string[] Actions =
     [
         "start_recording", "stop_recording", "pause_recording", "resume_recording", "split_recording", "record_chapter",

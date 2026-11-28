@@ -26,12 +26,14 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     public async Task SendAsync(GameEvent gameEvent, CancellationToken cancellationToken)
     {
-        var rules = settings.Rules.Where(r => r.Event == gameEvent.Type).ToList();
-        foreach (var rule in rules.Where(r => r.DelaySeconds > 0))
-            Later(TimeSpan.FromSeconds(rule.DelaySeconds), session => RunAsync(session, rule, gameEvent), rule.Action == "save_replay");
+        var rules = settings.Rules.Where(r => ObsSettings.Matches(r.Event, gameEvent)).ToList();
+        // Replays saved later for match_ended (e.g. a delayed REDSEC victory) still go into its highlight video.
+        var delayedReplays = rules.Where(r => r.DelaySeconds > 0)
+            .Select(rule => (rule, task: Later(TimeSpan.FromSeconds(rule.DelaySeconds), session => RunAsync(session, rule, gameEvent), rule.Action == "save_replay")))
+            .Where(x => x.rule.Action == "save_replay").Select(x => x.task).ToList();
         if (gameEvent.Type == "match_started") lock (_lock) _replays.Clear();
         try { await RunNowAsync(rules.Where(r => r.DelaySeconds <= 0).ToList(), gameEvent, cancellationToken); }
-        finally { if (gameEvent is { Type: "match_ended", MatchId: { } matchId }) Reel(gameEvent.OccurredAt, matchId); }
+        finally { if (gameEvent is { Type: "match_ended", MatchId: { } matchId }) Reel(gameEvent.OccurredAt, matchId, delayedReplays); }
     }
 
     async Task RunNowAsync(List<ObsRule> now, GameEvent gameEvent, CancellationToken cancellationToken)
@@ -97,7 +99,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                 var (scene, item) = await SceneItemAsync(obs, rule.Param);
                 await SetEnabledAsync(obs, scene, item, true);
                 if (rule.DurationSeconds > 0)
-                    Later(TimeSpan.FromSeconds(rule.DurationSeconds), hide => SetEnabledAsync(hide, scene, item, false), false);
+                    _ = Later(TimeSpan.FromSeconds(rule.DurationSeconds), hide => SetEnabledAsync(hide, scene, item, false), false);
                 break;
             case "start_streaming": await obs.RequestAsync("StartStream", alreadyDone: true); break;
             case "stop_streaming": await obs.RequestAsync("StopStream", alreadyDone: true); break;
@@ -115,7 +117,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     static Task SetEnabledAsync(ObsSession obs, string scene, int item, bool enabled) =>
         obs.RequestAsync("SetSceneItemEnabled", new JsonObject { ["sceneName"] = scene, ["sceneItemId"] = item, ["sceneItemEnabled"] = enabled });
 
-    void Later(TimeSpan delay, Func<ObsSession, Task> action, bool replayEvents) => _ = Task.Run(async () =>
+    Task Later(TimeSpan delay, Func<ObsSession, Task> action, bool replayEvents) => Task.Run(async () =>
     {
         await Task.Delay(delay);
         try
@@ -131,13 +133,19 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     });
 
     // The Match ended: builds its highlight video in the background.
-    void Reel(DateTimeOffset endedAt, string matchId)
+    void Reel(DateTimeOffset endedAt, string matchId, List<Task> delayedReplays)
     {
-        List<HighlightReel.Replay> replays;
-        lock (_lock) { replays = [.. _replays]; _replays.Clear(); }
-        if (!settings.HighlightReel || replays.Count == 0) return;
+        if (!settings.HighlightReel)
+        {
+            lock (_lock) _replays.Clear();
+            return;
+        }
         _ = Task.Run(async () =>
         {
+            await Task.WhenAll(delayedReplays); // they report their own errors
+            List<HighlightReel.Replay> replays;
+            lock (_lock) { replays = [.. _replays]; _replays.Clear(); }
+            if (replays.Count == 0) return;
             try
             {
                 reelSaved?.Invoke(await HighlightReel.BuildAsync(replays, settings.ClipSeconds, endedAt, matchId));

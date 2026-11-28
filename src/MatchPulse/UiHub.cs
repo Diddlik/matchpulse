@@ -97,6 +97,7 @@ public sealed class UiHub : IEventSink
             else _since = DateTimeOffset.Now;
             _problems.Remove("capture_failed");
             _problems.Remove("no_picture");
+            _problems.Remove("mpo_on");
         }
         Send("state", State());
         Send("hostProblems", Problems());
@@ -192,6 +193,7 @@ public sealed class UiHub : IEventSink
             lock (_lock) added = _problems.Add("no_picture");
             if (added)
             {
+                if (Mpo.On()) lock (_lock) _problems.Add("mpo_on");
                 Send("hostProblems", Problems());
                 Problem?.Invoke("NoPicture", "log");
             }
@@ -237,6 +239,18 @@ public sealed class UiHub : IEventSink
             case "askLivePreview": Preview.Ask(); break;
             case "checkUpdates" when _updates is not null: _ = _updates.CheckAsync(); break;
             case "installUpdate" when _updates is not null: _ = _updates.InstallAsync(); break;
+            case "disableMpo":
+                _ = Task.Run(() =>
+                {
+                    if (!Mpo.TurnOff()) return;
+                    lock (_lock)
+                    {
+                        _problems.Remove("mpo_on");
+                        _problems.Add("mpo_restart");
+                    }
+                    Send("hostProblems", Problems());
+                });
+                break;
             case "openReleasePage" when (string?)_updates?.State()["releaseUrl"] is { } url:
                 Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
                 break;

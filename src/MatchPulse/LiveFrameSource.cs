@@ -73,7 +73,10 @@ public static class LiveFrameSource
             _duplication = duplication;
             var mode = duplication.Description.ModeDescription;
             (_width, _height) = ((int)mode.Width, (int)mode.Height);
-            _regions = [.. Cues.Select(c => c.Region(new Size(_width, _height))), .. extraRegions.Select(r => Cue.Pixels(r, new Size(_width, _height)))];
+            // Probes: a 4x4 grid of small boxes across the screen, so a menu or end screen with a still HUD but a moving picture counts as changed.
+            var probes = from y in Enumerable.Range(0, 4) from x in Enumerable.Range(0, 4)
+                         select new Rect((2 * x + 1) * _width / 8 - 16, (2 * y + 1) * _height / 8 - 16, 32, 32);
+            _regions = [.. Cues.Select(c => c.Region(new Size(_width, _height))), .. extraRegions.Select(r => Cue.Pixels(r, new Size(_width, _height))), .. probes];
             _staging = device.CreateTexture2D(new Texture2DDescription
             {
                 Width = mode.Width, Height = mode.Height, MipLevels = 1, ArraySize = 1,
@@ -153,7 +156,7 @@ public static class LiveFrameSource
             if (picture)
             {
                 // Protected or blind captures arrive all black. A game that bypasses the desktop leaves the still desktop behind it:
-                // new frames keep arriving (a clock, a pointer), but the Cue regions never change.
+                // new frames keep arriving (a clock, a pointer), but the Cue regions and probes never change.
                 // Over the regions only: a full frame (kill or live picture) is no change by itself.
                 var sum = _regions.Sum(r => { using var region = image[r]; var s = Cv2.Sum(region); return s.Val0 + s.Val1 + s.Val2; });
                 picture = sum != 0 && sum != _lastSum;
