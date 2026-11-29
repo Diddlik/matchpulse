@@ -33,7 +33,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             .Where(x => x.rule.Action == "save_replay").Select(x => x.task).ToList();
         if (gameEvent.Type == "match_started") lock (_lock) _replays.Clear();
         try { await RunNowAsync(rules.Where(r => r.DelaySeconds <= 0).ToList(), gameEvent, cancellationToken); }
-        finally { if (gameEvent is { Type: "match_ended", MatchId: { } matchId }) Reel(gameEvent.OccurredAt, matchId, delayedReplays); }
+        finally { if (gameEvent is { Type: "match_ended", MatchId: { } matchId }) Reel(gameEvent, matchId, delayedReplays); }
     }
 
     async Task RunNowAsync(List<ObsRule> now, GameEvent gameEvent, CancellationToken cancellationToken)
@@ -133,7 +133,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     });
 
     // The Match ended: builds its highlight video in the background.
-    void Reel(DateTimeOffset endedAt, string matchId, List<Task> delayedReplays)
+    void Reel(GameEvent ended, string matchId, List<Task> delayedReplays)
     {
         if (!settings.HighlightReel)
         {
@@ -148,7 +148,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             if (replays.Count == 0) return;
             try
             {
-                reelSaved?.Invoke(await HighlightReel.BuildAsync(replays, settings.ClipSeconds, endedAt, matchId));
+                reelSaved?.Invoke(await HighlightReel.BuildAsync(replays, settings.ClipSeconds, ended.OccurredAt, matchId, ObsTemplate.Fill(settings.ReelFolder, ended)));
                 later?.Invoke(this, null);
             }
             catch (Exception e)

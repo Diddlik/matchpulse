@@ -120,9 +120,10 @@ public sealed record Config(
 
 /// <summary>OBS plugin: OBS WebSocket (v5) connection and the rules "when Game Event, do action".
 /// The password is stored as typed, like OBS stores it in its own settings.
-/// <see cref="HighlightReel"/>: after each Match, join the last <see cref="ClipSeconds"/> of every replay saved in it into one video (needs ffmpeg).</summary>
+/// <see cref="HighlightReel"/>: after each Match, join the last <see cref="ClipSeconds"/> of every replay saved in it into one video (needs ffmpeg),
+/// written to <see cref="ReelFolder"/>: a folder under the replay folder (or an absolute path), filled like a rule's text, "" for the replay folder.</summary>
 public sealed record ObsSettings(bool Enabled = false, string Host = "localhost", int Port = 4455, string Password = "", IReadOnlyList<ObsRule>? Rules = null,
-    bool HighlightReel = false, double ClipSeconds = 10)
+    bool HighlightReel = false, double ClipSeconds = 10, string ReelFolder = "")
 {
     /// <summary>Game Event types a rule can react to, plus <c>redsec_victory</c>: a <c>match_ended</c> of a won REDSEC Match.</summary>
     public static readonly string[] Events = ["match_started", "kill", "knockdown", "death", "match_ended", "redsec_victory"];

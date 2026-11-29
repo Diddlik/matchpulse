@@ -142,7 +142,7 @@ Every rule can wait a few seconds first — for example, save the replay buffer 
 
 **Match names.** Before a match, MatchPulse reads the mode and map from the lobby (top left) with the OCR built into Windows, in the game language. New names appear under Settings → Match names, one per line; correct a misreading there, and later reads that are nearly the same are replaced by your spelling.
 
-**Highlight video**: turn on *Create a highlight video after each match* in the OBS plugin. With a rule like *kill → save replay buffer*, MatchPulse takes the last N seconds (default 10) of every replay saved in the match and joins them into `Highlights <date> <time>` in the replay folder. Replays that overlap are used once. It needs [ffmpeg](https://ffmpeg.org) on the PATH (`winget install Gyan.FFmpeg`) and OBS on the same PC. Cuts are made without re-encoding, so they fall on keyframes.
+**Highlight video**: turn on *Create a highlight video after each match* in the OBS plugin. With a rule like *kill → save replay buffer*, MatchPulse takes the last N seconds (default 10) of every replay saved in the match and joins them into `Highlights <date> <time>` in the replay folder, or in the *Subfolder* you set (for example `Highlights/{date}`; `{date}`, `{result}` and `{match}` are filled in, and an absolute path works too). Replays that overlap are used once. It needs [ffmpeg](https://ffmpeg.org) on the PATH (`winget install Gyan.FFmpeg`) and OBS on the same PC. Cuts are made without re-encoding, so they fall on keyframes.
 
 ## Stream overlay
 
