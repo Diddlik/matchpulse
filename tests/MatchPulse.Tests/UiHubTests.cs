@@ -122,6 +122,14 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Saved_picture_source_maps_to_the_config()
+    {
+        _hub.Receive("""{"type":"saveSettings","payload":{"captureSource":"obsVirtualCamera"}}""");
+
+        Assert.Equal("obsVirtualCamera", _config.CaptureSource);
+    }
+
+    [Fact]
     public void Diagnostic_snapshots_are_listed_newest_first_and_cleared()
     {
         Directory.CreateDirectory(_diagnostics);

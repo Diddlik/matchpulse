@@ -69,7 +69,7 @@ sealed class TrayApp : ApplicationContext
             {
                 Status.SetGameRunning(running);
                 _hub.SetGameRunning(running);
-            }, _hub.KillPicture, LearnMatchNames, _hub.Preview))
+            }, _hub.KillPicture, LearnMatchNames, _hub.Preview, _hub.SetCapture))
             { IsBackground = true, Name = "Game Watcher" };
         _watcher.Start();
         _hotkey = new Hotkey(() => SetActive(!Config.Active));
@@ -159,6 +159,21 @@ sealed class TrayApp : ApplicationContext
         }
     }
 
+    /// <summary>Picks the picture source (tray menu); the Game Watcher switches at once, the window follows.</summary>
+    void SetCaptureSource(string source)
+    {
+        if (source == Config.CaptureSource) return;
+        try
+        {
+            Apply(Config with { CaptureSource = source });
+            _hub.SettingsChanged();
+        }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            _log.LogError(e, "Could not switch the picture source to {Source}", source);
+        }
+    }
+
     /// <summary>Turns MatchPulse on or off (hotkey, tray menu); the window follows.</summary>
     void SetActive(bool active)
     {
@@ -231,6 +246,11 @@ sealed class TrayApp : ApplicationContext
             Checked = Config.Active,
             ShortcutKeyDisplayString = Config.ToggleHotkey,
         });
+        var sources = new ToolStripMenuItem(T("CaptureSource"));
+        foreach (var source in Config.CaptureSources)
+            sources.DropDownItems.Add(new ToolStripMenuItem(T("Source_" + source), null, (_, _) => SetCaptureSource(source)) { Checked = Config.CaptureSource == source });
+        sources.DropDownItems.Add(new ToolStripMenuItem(T("Source_gameCapture")) { Enabled = false, ToolTipText = T("Source_gameCapture_off") });
+        _tray.ContextMenuStrip.Items.Add(sources);
         _tray.ContextMenuStrip.Items.Add(T("Exit"), null, (_, _) => ExitThread());
         ShowState();
     }

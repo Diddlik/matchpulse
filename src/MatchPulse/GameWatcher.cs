@@ -27,8 +27,10 @@ public static class GameWatcher
     /// <c>match_started</c> carries the Match Name read in the lobby as <c>data.mode</c> and <c>data.map</c>; names not in
     /// <see cref="Config.MatchNames"/> yet are reported to <paramref name="newMatchNames"/>.
     /// <paramref name="preview"/> gets full frames while the live monitor's live picture is open.
+    /// <see cref="Config.CaptureSource"/> is read before each capture and once a second while capturing: a change switches the source at once.
+    /// <paramref name="capture"/> is told the source in use and its state (see <see cref="UiHub.SetCapture"/>).
     public static void Run(Func<Config> config, Action<GameEvent> dispatch, ILogger log, CancellationToken stop, Action<bool>? gameRunning = null, Action<GameEvent, string>? killPicture = null,
-        Action<IReadOnlyList<string>>? newMatchNames = null, LivePreview? preview = null)
+        Action<IReadOnlyList<string>>? newMatchNames = null, LivePreview? preview = null, Action<string, string>? capture = null)
     {
         log.LogInformation("Waiting for bf6.exe");
         while (!stop.IsCancellationRequested)
@@ -59,19 +61,35 @@ public static class GameWatcher
             var nameReads = new List<(DateTimeOffset At, string Mode, string Map)>();
             var nextNameRead = DateTimeOffset.MinValue;
             var inMatch = false;
+            GameEvent? lastEvent = null;
+            var protection = new CaptureProtectionLog(log);
             var paused = false;
             var blind = 0;
             CompositionNudge? nudge = null; // from the first missing picture until the game exits
+            var captureWindow = false; // switched at each missing picture: the monitor (Desktop Duplication) or the game window (Windows.Graphics.Capture)
+            string? shownSource = null, cameraProblem = null; // the last OBS Virtual Camera problem logged, so a repeated one is logged once
             while (!stop.IsCancellationRequested && IsGameRunning())
             {
+                var currentWindow = FindGameWindow();
+                if (currentWindow != 0)
+                {
+                    window = currentWindow;
+                    monitor = MonitorFromWindow(window, MonitorDefaultToNearest);
+                }
+                var active = config().Active;
+                ObserveProtection(currentWindow, active);
                 // Paused (Config.Active off): no capture and no Game Events; a running Match ends with reason "stopped".
-                if (!config().Active)
+                if (!active)
                 {
                     if (!paused)
                     {
                         paused = true;
                         log.LogInformation("MatchPulse paused: capture stopped");
-                        foreach (var gameEvent in detector.Stopped(DateTimeOffset.Now)) dispatch(gameEvent);
+                        foreach (var gameEvent in detector.Stopped(DateTimeOffset.Now))
+                        {
+                            lastEvent = gameEvent;
+                            dispatch(gameEvent);
+                        }
                         inMatch = false;
                     }
                     stop.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(500));
@@ -82,13 +100,35 @@ public static class GameWatcher
                     paused = false;
                     log.LogInformation("MatchPulse active again: capture resumed");
                 }
+                if (currentWindow == 0)
+                {
+                    stop.WaitHandle.WaitOne(Poll);
+                    continue;
+                }
+                var source = config().CaptureSource;
+                if (source != shownSource)
+                {
+                    shownSource = source;
+                    log.LogInformation("Picture source: {Source}", source);
+                    capture?.Invoke(source, "waiting"); // a failing source keeps showing its problem while it is retried
+                }
                 try
                 {
                     var nextCheck = DateTimeOffset.MinValue;
-                    foreach (var frame in LiveFrameSource.Read(monitor, checksPerSecond, stop, [MatchNames.Region, .. snapshots is null ? [] : DiagnosticSnapshots.Regions], () => pictures.Wanted || preview?.Wanted == true,
-                        () => GetForegroundWindow() == window))
+                    var first = true;
+                    var frames = source == "obsVirtualCamera"
+                        ? CameraFrameSource.Read(checksPerSecond, stop, size => log.LogInformation("OBS Virtual Camera: first picture {Width}x{Height}", size.Width, size.Height))
+                        : LiveFrameSource.Read(monitor, checksPerSecond, stop, [MatchNames.Region, .. snapshots is null ? [] : DiagnosticSnapshots.Regions], () => pictures.Wanted || preview?.Wanted == true,
+                            () => GetForegroundWindow() == window, captureWindow ? window : 0);
+                    foreach (var frame in frames)
                         using (frame.Image)
                         {
+                            if (first)
+                            {
+                                first = false;
+                                cameraProblem = null;
+                                capture?.Invoke(source, "ok");
+                            }
                             if (!config().Active) break;
                             if (pictures.Save(frame) is { } saved) killPicture?.Invoke(saved.Kill, saved.Path);
                             preview?.Offer(frame);
@@ -108,22 +148,38 @@ public static class GameWatcher
                                     nameReads.Clear();
                                 }
                                 else if (gameEvent.Type == "match_ended") inMatch = false;
+                                lastEvent = gameEvent;
                                 dispatch(gameEvent);
                                 if (gameEvent.Type == "kill" && config().LiveMonitor) pictures.Request(gameEvent);
                             }
                             if (frame.Timestamp < nextCheck) continue;
                             if (!IsGameRunning()) break;
-                            if (FindGameWindow() is var moved and not 0 && MonitorFromWindow(moved, MonitorDefaultToNearest) is var now && now != monitor)
+                            var observed = FindGameWindow();
+                            ObserveProtection(observed, true);
+                            if (observed != window || MonitorFromWindow(observed, MonitorDefaultToNearest) != monitor)
                             {
-                                log.LogInformation("bf6.exe moved to monitor {Monitor}: restarting capture", now);
-                                monitor = now;
+                                log.LogInformation("bf6.exe window or monitor changed: restarting capture");
+                                break;
+                            }
+                            if (config().CaptureSource != source)
+                            {
+                                log.LogInformation("Picture source changed to {Source}: switching", config().CaptureSource);
                                 break;
                             }
                             nextCheck = frame.Timestamp + TimeSpan.FromSeconds(1);
                         }
                 }
+                catch (CameraFrameSource.CameraException e)
+                {
+                    // The Player controls OBS: retry every few seconds, logging a repeated problem once.
+                    capture?.Invoke(source, e.State);
+                    if (cameraProblem != e.Message) log.LogWarning("{Problem}; retrying. Start the virtual camera in OBS with output type Source and the BF6 game source", e.Message);
+                    cameraProblem = e.Message;
+                    stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                }
                 catch (TimeoutException e)
                 {
+                    capture?.Invoke(source, "noPicture");
                     // First try quietly: put the Composition Nudge over the game (anew each time, it may have lost the top)
                     // and have Windows redraw the game window's frame (the window only, never the game process).
                     // Then warn once per game run; the capture keeps restarting quietly.
@@ -132,12 +188,14 @@ public static class GameWatcher
                     if (++blind == 1)
                         log.LogInformation("No picture from monitor {Monitor} while bf6.exe is in front ({Reason}): keeping the game composed, redrawing its window and restarting capture", monitor, e.Message);
                     else if (blind == 2)
-                        log.LogWarning("No picture from monitor {Monitor} for {Seconds} s while bf6.exe is in front ({Reason}); capture restarts. Exclusive fullscreen hides the game from screen capture: use borderless. Otherwise restart bf6.exe",
+                        log.LogWarning("No picture from monitor {Monitor} for {Seconds} s while bf6.exe is in front ({Reason}); capture restarts. See capture protection entries for the observed window state",
                             monitor, LiveFrameSource.NoPictureAfter.TotalSeconds, e.Message);
                     if (e is LiveFrameSource.NoPictureException missing)
                         using (missing.Screen)
                             if (blind <= 3) Diagnose(missing, window, log);
                     Redraw(window);
+                    captureWindow = !captureWindow;
+                    log.LogInformation("Capture switches to {Source}", captureWindow ? "the bf6 window" : "the monitor");
                     stop.WaitHandle.WaitOne(Poll);
                 }
                 catch (Exception e)
@@ -156,6 +214,23 @@ public static class GameWatcher
             log.LogInformation("bf6.exe exited: watching stopped");
             foreach (var gameEvent in detector.GameExited(DateTimeOffset.Now)) dispatch(gameEvent);
             gameRunning?.Invoke(false);
+
+            void ObserveProtection(IntPtr observed, bool active)
+            {
+                string state;
+                if (observed == 0) state = "no game window";
+                else if (!GetWindowDisplayAffinity(observed, out var affinity))
+                    state = $"unknown (Win32 error {Marshal.GetLastPInvokeError()})";
+                else state = affinity switch
+                {
+                    0 => "off (0x00)",
+                    1 => "monitor only (0x01)",
+                    0x11 => "excluded from capture (0x11)",
+                    _ => $"unknown affinity (0x{affinity:X})"
+                };
+                protection.Observe(observed, state, observed != 0 && GetForegroundWindow() == observed,
+                    active, inMatch, lastEvent);
+            }
         }
     }
 
@@ -237,6 +312,9 @@ public static class GameWatcher
 
     [DllImport("user32.dll")]
     static extern bool GetWindowRect(IntPtr window, out Rect rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
 
     [DllImport("user32.dll")]
     static extern bool IsIconic(IntPtr window);

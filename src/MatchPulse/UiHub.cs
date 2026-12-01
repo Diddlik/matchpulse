@@ -103,6 +103,18 @@ public sealed class UiHub : IEventSink
         Send("hostProblems", Problems());
     }
 
+    /// <summary>The picture source in use and its state (<c>waiting</c>, <c>ok</c>, <c>notFound</c>, <c>busy</c>, <c>noFrames</c>, <c>noPicture</c>), shown while the game runs.</summary>
+    public void SetCapture(string source, string state)
+    {
+        lock (_lock)
+        {
+            if ((string?)_capture?["source"] == source && (string?)_capture?["state"] == state) return;
+            _capture = new JsonObject { ["source"] = source, ["state"] = state };
+        }
+        Send("state", State());
+    }
+    JsonObject? _capture;
+
     /// <summary>The config file could not be read; defaults apply.</summary>
     public void ConfigInvalid()
     {
@@ -266,6 +278,7 @@ public sealed class UiHub : IEventSink
             {
                 ["appState"] = AppState(),
                 ["match"] = _match?.DeepClone(),
+                ["capture"] = _game ? _capture?.DeepClone() : null,
                 ["hostProblems"] = Problems(),
                 ["events"] = new JsonArray([.. _events.Select(e => e.DeepClone())]),
                 ["sinks"] = Sinks(config),
@@ -659,7 +672,7 @@ public sealed class UiHub : IEventSink
 
     JsonObject State()
     {
-        lock (_lock) return new JsonObject { ["appState"] = AppState(), ["match"] = _match?.DeepClone(), ["since"] = _since };
+        lock (_lock) return new JsonObject { ["appState"] = AppState(), ["match"] = _match?.DeepClone(), ["since"] = _since, ["capture"] = _game ? _capture?.DeepClone() : null };
     }
 
     string AppState() => _match is not null ? "match" : _game ? "game" : "off";
@@ -699,6 +712,7 @@ public sealed class UiHub : IEventSink
         ["theme"] = config.Theme,
         ["killMarkerColor"] = config.KillMarkerColor.ToUpperInvariant(),
         ["checksPerSecond"] = config.ChecksPerSecond,
+        ["captureSource"] = config.CaptureSource,
         ["matchEndWithoutHudSeconds"] = config.HudLostAfterSeconds,
         ["diagnosticMode"] = config.Diagnostics,
         ["notifyOnProblems"] = config.NotifyOnProblems,
@@ -717,6 +731,7 @@ public sealed class UiHub : IEventSink
         Theme = (string?)s["theme"] ?? config.Theme,
         KillMarkerColor = (string?)s["killMarkerColor"] ?? config.KillMarkerColor,
         ChecksPerSecond = (double?)s["checksPerSecond"] ?? config.ChecksPerSecond,
+        CaptureSource = (string?)s["captureSource"] ?? config.CaptureSource,
         HudLostAfterSeconds = (double?)s["matchEndWithoutHudSeconds"] ?? config.HudLostAfterSeconds,
         Diagnostics = (bool?)s["diagnosticMode"] ?? config.Diagnostics,
         NotifyOnProblems = (bool?)s["notifyOnProblems"] ?? config.NotifyOnProblems,

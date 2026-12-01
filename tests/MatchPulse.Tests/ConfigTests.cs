@@ -71,6 +71,28 @@ public class ConfigTests
         Assert.Equal("#00ff00", Config.Load(_path).KillMarkerColor);
     }
 
+    [Fact]
+    public void Picture_source_defaults_to_windows_and_is_loaded_from_the_file()
+    {
+        Assert.Equal("windows", Config.LoadOrDefault(_path).CaptureSource);
+        File.WriteAllText(Directory.CreateDirectory(Path.GetDirectoryName(_path)!).FullName + "/config.json",
+            """{ "webhooks": [], "captureSource": "obsVirtualCamera" }""");
+
+        Assert.Equal("obsVirtualCamera", Config.Load(_path).CaptureSource);
+    }
+
+    [Theory]
+    [InlineData("gameCapture")]
+    [InlineData("webcam")]
+    public void Unknown_picture_source_is_rejected_with_the_allowed_values(string source)
+    {
+        File.WriteAllText(Directory.CreateDirectory(Path.GetDirectoryName(_path)!).FullName + "/config.json",
+            $$"""{ "webhooks": [], "captureSource": "{{source}}" }""");
+
+        var e = Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+        Assert.Contains("\"captureSource\" must be one of windows, obsVirtualCamera", e.Message);
+    }
+
     [Theory]
     [InlineData("red")]
     [InlineData("FF0000")]

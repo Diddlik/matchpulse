@@ -148,6 +148,7 @@
         <div class="stack-s" style="flex:1 1 320px">
           <div class="row-flex"><span class="dot l ${st === 'off' ? '' : 'halo'}"></span><span style="font-size:24px;font-weight:600">${esc(t('st_' + st))}</span></div>
           <span class="muted">${esc(t('st_' + st + '_d'))}</span>
+          ${S.capture ? `<span class="small" role="status">${esc(t('src_' + S.capture.source))} · ${esc(t('cs_' + S.capture.state))}</span>` : ''}
           <div class="steps" style="margin-top:8px">${['off', 'game', 'match'].map((k) => `<span class="step s-${k} ${k === st ? 'on' : ''}"><span class="dot"></span>${esc(t('st_' + k))}</span>`).join('')}</div>
         </div>
         ${isMatch ? `<div style="flex:1 1 360px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px">
@@ -505,6 +506,7 @@
           </div>
         </section>
         <section class="card flush settings-group"><h2>${esc(t('sec_detect'))}</h2>
+          <div class="setting"><div class="text"><label for="cs">${esc(t('src'))}</label><span class="desc">${esc(t(d.captureSource === 'obsVirtualCamera' ? 'src_obsVirtualCamera_d' : 'src_d'))}</span></div><select id="cs" class="select" style="min-width:220px" data-change="draft" data-key="captureSource">${['windows', 'obsVirtualCamera', 'gameCapture'].map((v) => `<option value="${v}" ${d.captureSource === v ? 'selected' : ''} ${v === 'gameCapture' ? 'disabled' : ''}>${esc(t('src_' + v))}</option>`).join('')}</select></div>
           <div class="setting"><div class="text"><label for="rt">${esc(t('rate'))}</label><span class="desc">${esc(t('rate_d'))}</span></div><div class="row-flex"><input id="rt" class="range" type="range" min="5" max="10" step="1" value="${d.checksPerSecond}" data-input="rateLive" data-change="draftNum" data-key="checksPerSecond" style="width:180px"><strong class="num" id="rate-val" style="width:28px;text-align:right">${d.checksPerSecond}</strong></div></div>
           <div class="setting"><div class="text"><label for="hd">${esc(t('hud'))}</label><span class="desc">${esc(t('hud_d'))}</span></div><div class="row-flex" style="gap:8px"><input id="hd" class="input num" type="number" min="10" step="10" value="${d.matchEndWithoutHudSeconds}" data-change="draftNum" data-key="matchEndWithoutHudSeconds" style="width:90px"><span class="muted">${esc(t('seconds'))}</span></div></div>
           <div class="setting"><div class="text"><label for="dg">${esc(t('diag_mode'))}</label><span class="desc">${esc(t('diag_mode_d'))}</span></div><input id="dg" class="check" type="checkbox" ${d.diagnosticMode ? 'checked' : ''} data-change="draftBool" data-key="diagnosticMode"></div>
@@ -796,11 +798,11 @@
   // ---------- Nachrichten vom Host ----------
   const MSG = {
     snapshot: (p) => {
-      Object.assign(S, { appState: p.appState, match: p.match, hostProblems: p.hostProblems || [], events: p.events || [], sinks: p.sinks || [], plugins: p.plugins || [],
+      Object.assign(S, { appState: p.appState, match: p.match, capture: p.capture || null, hostProblems: p.hostProblems || [], events: p.events || [], sinks: p.sinks || [], plugins: p.plugins || [],
         settings: p.settings, draft: clone(p.settings), hexDraft: p.settings.killMarkerColor, diagnostics: p.diagnostics || [], highlights: p.highlights || [], log: p.log || [], update: p.update || null, loaded: true });
       const lastKill = S.events.slice().reverse().find((e) => e.type === 'kill'); if (lastKill) S.selEvent = evKey(lastKill);
     },
-    state: (p) => { S.appState = p.appState; S.match = p.match; S.since = p.since; },
+    state: (p) => { S.appState = p.appState; S.match = p.match; S.since = p.since; S.capture = p.capture || null; },
     gameEvent: (ev) => { S.events = S.events.concat([ev]); if (ev.type === 'kill') S.liveIdx = -1; },
     livePreview: (p) => { if (S.livePreview) S.preview = p; },
     killHighlight: (h) => { S.highlights = S.highlights.concat([h]); S.liveIdx = -1; },

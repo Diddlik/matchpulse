@@ -9,6 +9,7 @@ namespace MatchPulse;
 /// <c>killMarkerColor</c> is the Kill Marker colour set in the game settings, as <c>#RRGGBB</c>.
 /// <c>"liveMonitor": true</c> saves a full-screen picture of each kill (see <see cref="KillPictures"/>).
 /// <c>"diagnostics": true</c> saves a snapshot of every unconfirmed Kill case (see <see cref="DiagnosticSnapshots"/>).
+/// <c>captureSource</c>: <c>windows</c> (default) or <c>obsVirtualCamera</c>, see <see cref="CaptureSources"/>.
 /// <c>matchNames</c>: the Match Names (modes and maps) known so far; a name read is replaced by a known one nearly the same (see <see cref="MatchNames"/>).
 /// Each script is a command line run through <c>cmd.exe /s /c "command"</c> once per Game Event.
 /// </summary>
@@ -34,13 +35,18 @@ public sealed record Config(
     OverlaySettings? Overlay = null,
     bool Active = true,
     string ToggleHotkey = "Ctrl+Alt+M",
-    IReadOnlyList<string>? MatchNames = null)
+    IReadOnlyList<string>? MatchNames = null,
+    string CaptureSource = "windows")
 {
     public static readonly string DefaultPath =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MatchPulse", "config.json");
 
     public static readonly string[] Languages = ["de", "en"];
     public static readonly string[] Themes = ["system", "light", "dark"];
+
+    /// <summary>Where the live picture comes from: Windows screen capture or the OBS Virtual Camera.
+    /// <c>gameCapture</c> (own game capture without OBS Studio) is not available yet.</summary>
+    public static readonly string[] CaptureSources = ["windows", "obsVirtualCamera"];
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
@@ -90,6 +96,8 @@ public sealed record Config(
         if (HudLostAfterSeconds <= 0) throw new InvalidDataException($"{path}: \"hudLostAfterSeconds\" must be positive.");
         if (!Languages.Contains(GameLanguage)) throw new InvalidDataException($"{path}: \"gameLanguage\" must be de or en.");
         if (!Themes.Contains(Theme)) throw new InvalidDataException($"{path}: \"theme\" must be system, light or dark.");
+        if (!CaptureSources.Contains(CaptureSource))
+            throw new InvalidDataException($"{path}: \"captureSource\" must be one of {string.Join(", ", CaptureSources)}.");
         if (!Languages.Contains(UiLanguage)) throw new InvalidDataException($"{path}: \"uiLanguage\" must be de or en.");
         if (Obs.Port is < 1 or > 65535) throw new InvalidDataException($"{path}: OBS port must be between 1 and 65535.");
         if (Obs.Rules.Any(r => r is null || !ObsSettings.Events.Contains(r.Event) || !ObsSettings.Actions.Contains(r.Action)))
