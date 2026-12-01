@@ -68,6 +68,8 @@ public static class GameWatcher
             CompositionNudge? nudge = null; // from the first missing picture until the game exits
             var captureWindow = false; // switched at each missing picture: the monitor (Desktop Duplication) or the game window (Windows.Graphics.Capture)
             string? shownSource = null, cameraProblem = null; // the last OBS Virtual Camera problem logged, so a repeated one is logged once
+            var nextVirtualCamera = DateTimeOffset.MinValue; // OBS asked to start its virtual camera at most this often
+            string? virtualCameraProblem = null;
             while (!stop.IsCancellationRequested && IsGameRunning())
             {
                 var currentWindow = FindGameWindow();
@@ -116,6 +118,7 @@ public static class GameWatcher
                 {
                     var nextCheck = DateTimeOffset.MinValue;
                     var first = true;
+                    if (source == "obsVirtualCamera") StartVirtualCamera();
                     var frames = source == "obsVirtualCamera"
                         ? CameraFrameSource.Read(checksPerSecond, stop, size => log.LogInformation("OBS Virtual Camera: first picture {Width}x{Height}", size.Width, size.Height))
                         : LiveFrameSource.Read(monitor, checksPerSecond, stop, [MatchNames.Region, .. snapshots is null ? [] : DiagnosticSnapshots.Regions], () => pictures.Wanted || preview?.Wanted == true,
@@ -161,6 +164,7 @@ public static class GameWatcher
                                 log.LogInformation("bf6.exe window or monitor changed: restarting capture");
                                 break;
                             }
+                            if (source == "obsVirtualCamera") StartVirtualCamera();
                             if (config().CaptureSource != source)
                             {
                                 log.LogInformation("Picture source changed to {Source}: switching", config().CaptureSource);
@@ -214,6 +218,28 @@ public static class GameWatcher
             log.LogInformation("bf6.exe exited: watching stopped");
             foreach (var gameEvent in detector.GameExited(DateTimeOffset.Now)) dispatch(gameEvent);
             gameRunning?.Invoke(false);
+
+            // With the OBS connection on (OBS plugin), starts the virtual camera when it is off; it is never stopped, OBS stays the Player's.
+            // In the background, at most every 10 s, so the checks go on; a repeated failure is logged once.
+            void StartVirtualCamera()
+            {
+                var obs = config().Obs;
+                if (!obs.Enabled || DateTimeOffset.Now < nextVirtualCamera) return;
+                nextVirtualCamera = DateTimeOffset.Now + TimeSpan.FromSeconds(10);
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        if (await ObsSink.StartVirtualCameraAsync(obs, stop)) log.LogInformation("OBS virtual camera started");
+                        virtualCameraProblem = null;
+                    }
+                    catch (Exception e) when (e is not OperationCanceledException || !stop.IsCancellationRequested)
+                    {
+                        if (virtualCameraProblem != e.Message) log.LogWarning("OBS virtual camera could not be started ({Reason})", e.Message);
+                        virtualCameraProblem = e.Message;
+                    }
+                });
+            }
 
             void ObserveProtection(IntPtr observed, bool active)
             {

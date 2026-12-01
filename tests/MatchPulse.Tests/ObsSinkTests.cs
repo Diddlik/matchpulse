@@ -162,6 +162,17 @@ public sealed class ObsSinkTests : IDisposable
         Assert.Equal(["StartRecord", "SaveReplayBuffer", "StartReplayBuffer"], _obs.Requests.Select(r => r.Type));
     }
 
+    [Theory]
+    [InlineData(false, true, new[] { "GetVirtualCamStatus", "StartVirtualCam" })]
+    [InlineData(true, false, new[] { "GetVirtualCamStatus" })]
+    public async Task Virtual_camera_is_started_only_when_it_is_off(bool active, bool started, string[] requests)
+    {
+        _obs.VirtualCameraActive = active;
+
+        Assert.Equal(started, await ObsSink.StartVirtualCameraAsync(Settings(), default));
+        Assert.Equal(requests, _obs.Requests.Select(r => r.Type));
+    }
+
     [Fact]
     public async Task Test_returns_the_OBS_version()
     {
@@ -200,6 +211,7 @@ public sealed class ObsSinkTests : IDisposable
         public List<(string Type, JsonNode? Data)> Requests { get; } = [];
         public Dictionary<string, int> Fail { get; } = [];
         public string? ReplayPath { get; set; }
+        public bool VirtualCameraActive { get; set; }
 
         async Task AcceptAsync()
         {
@@ -241,6 +253,7 @@ public sealed class ObsSinkTests : IDisposable
                                 "GetVersion" => new JsonObject { ["obsVersion"] = "31.0.0" },
                                 "GetCurrentProgramScene" => new JsonObject { ["currentProgramSceneName"] = "Game" },
                                 "GetSceneItemId" => new JsonObject { ["sceneItemId"] = 7 },
+                                "GetVirtualCamStatus" => new JsonObject { ["outputActive"] = VirtualCameraActive },
                                 _ => null,
                             },
                         },

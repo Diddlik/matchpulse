@@ -32,7 +32,7 @@ Das Log enthält Quelle, Zustandswechsel, Auflösung des ersten gültigen Bilds 
 1. Der Spieler wählt in OBS am Zahnrad der virtuellen Kamera den Ausgabetyp **Quelle**, wählt seine BF6-Spielquelle und startet die virtuelle Kamera. Das vollständige HUD muss im Bild sein. OBS-WebSocket, Aufnahme und Streaming sind dafür optional. [OBS-Anleitung](https://obsproject.com/kb/virtual-camera-guide)
 2. MatchPulse ermittelt das Windows-Videogerät anhand seiner Geräteidentität. Ein wechselnder Kameraindex darf nie dazu führen, dass eine physische Webcam geöffnet wird. Der Leser übernimmt das ausgehandelte Format, erhält das Seitenverhältnis und konvertiert die Frames für die Erkennung.
 3. Fehlt das Gerät, zeigt die Oberfläche „OBS Virtual Camera nicht gefunden“. Bei belegtem Gerät oder ausbleibenden Frames zeigt sie den ermittelten Zustand und verweist auf die Kameraausgabe in OBS. Ein geliefertes Platzhalterbild kann ein gültiger Videoframe sein. Die Live-Vorschau ermöglicht die Sichtprüfung der gewählten OBS-Quelle.
-4. Nach Kamera-Stopp und erneutem Start versucht der Watcher die Verbindung in begrenzter Frequenz erneut. Bei Pause, Spielende oder Quellenwechsel gibt er das Gerät frei. Der Nutzer behält die Kontrolle über OBS und dessen Ausgaben.
+4. Nach Kamera-Stopp und erneutem Start versucht der Watcher die Verbindung in begrenzter Frequenz erneut. Bei Pause, Spielende oder Quellenwechsel gibt er das Gerät frei. Ist die OBS-Verbindung (OBS-WebSocket) eingeschaltet, startet MatchPulse die virtuelle Kamera selbst, wenn sie aus ist, höchstens alle 10 Sekunden. MatchPulse stoppt sie nie; Ausgabetyp und Quelle bleiben die Einstellung des Nutzers in OBS.
 
 ## Variante B – Spielaufnahme ohne OBS Studio
 

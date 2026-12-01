@@ -55,6 +55,15 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         return (string?)(await session.RequestAsync("GetVersion"))?["obsVersion"] ?? "?";
     }
 
+    /// <summary>Starts the OBS virtual camera unless it runs; true when it was started. Throws when OBS cannot be reached.</summary>
+    public static async Task<bool> StartVirtualCameraAsync(ObsSettings settings, CancellationToken cancellationToken)
+    {
+        await using var session = await ObsSession.ConnectAsync(settings, false, cancellationToken);
+        if ((bool?)(await session.RequestAsync("GetVirtualCamStatus"))?["outputActive"] == true) return false;
+        await session.RequestAsync("StartVirtualCam", alreadyDone: true);
+        return true;
+    }
+
     async Task RunAsync(ObsSession obs, ObsRule rule, GameEvent e)
     {
         if (rule.Action is "switch_scene" or "set_text" or "show_source" && rule.Param is "")
