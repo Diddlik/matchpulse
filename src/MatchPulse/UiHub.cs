@@ -76,6 +76,24 @@ public sealed class UiHub : IEventSink
     /// <summary>The window asks for a page in a window of its own (the live monitor).</summary>
     public event Action<string>? WindowRequested;
 
+    /// <summary>Text the window wants on the clipboard (the log, see <see cref="LogTail"/>).</summary>
+    public event Action<string>? CopyRequested;
+
+    /// <summary>The last <paramref name="lines"/> lines of <c>matchpulse.log</c>, exception details included; read while the log is written.</summary>
+    public string LogTail(int lines = 1000)
+    {
+        var path = Path.Combine(_dataFolder, "matchpulse.log");
+        if (!File.Exists(path)) return "";
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        var tail = new Queue<string>(lines);
+        while (reader.ReadLine() is { } line)
+        {
+            if (tail.Count == lines) tail.Dequeue();
+            tail.Enqueue(line);
+        }
+        return string.Join(Environment.NewLine, tail);
+    }
+
     /// <summary>A problem the Player should be told about outside the window: problem key and the page that shows it.</summary>
     public event Action<string, string>? Problem;
 
@@ -189,7 +207,7 @@ public sealed class UiHub : IEventSink
         }
         Send("log", new JsonArray(line));
 
-        if (message.StartsWith("Capture of monitor", StringComparison.Ordinal))
+        if (message.StartsWith("Capture of ", StringComparison.Ordinal))
         {
             bool added;
             lock (_lock) added = _problems.Add("capture_failed");
@@ -223,6 +241,7 @@ public sealed class UiHub : IEventSink
         switch ((string?)message["type"])
         {
             case "ready": Send("snapshot", Snapshot()); break;
+            case "copyLog": CopyRequested?.Invoke(LogTail()); break;
             case "saveSettings": Apply(SettingsFrom(_config(), payload!.AsObject())); break;
             case "saveSinks": Apply(SinksFrom(_config(), payload!.AsArray())); break;
             case "sendTestEvent": SendTestEvent(payload!["sinkIds"]!.AsArray().Select(n => (string)n!).ToHashSet()); break;

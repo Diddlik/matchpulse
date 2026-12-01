@@ -43,6 +43,7 @@ sealed class TrayApp : ApplicationContext
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _hub = new UiHub(() => Config, Apply, c => Program.Sinks(c, _http), Path.GetDirectoryName(configPath)!);
         _hub.WindowRequested += page => _ui.Post(_ => ShowLiveWindow(), null);
+        _hub.CopyRequested += text => _ui.Post(_ => { if (text != "") Clipboard.SetText(text); }, null); // the clipboard needs the UI (STA) thread
         file.Written += _hub.Logged;
         try
         {

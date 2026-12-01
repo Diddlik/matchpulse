@@ -17,14 +17,18 @@ public static class CameraFrameSource
     /// <summary>How long the camera may deliver nothing before <see cref="CameraException"/> ("noFrames").</summary>
     public static readonly TimeSpan NoFramesAfter = TimeSpan.FromSeconds(10);
 
-    /// <summary>The camera cannot be read. <see cref="State"/>: <c>notFound</c>, <c>busy</c> or <c>noFrames</c>.</summary>
+    /// <summary>Size asked of the camera when OBS does not tell its output size.</summary>
+    public static readonly Size DefaultSize = new(1920, 1080);
+
+    /// <summary>The camera cannot be read. <see cref="State"/>: <c>notFound</c>, <c>busy</c>, <c>noFrames</c> or <c>wrongSize</c>.</summary>
     public sealed class CameraException(string state, string message) : Exception(message)
     {
         public string State => state;
     }
 
+    /// <param name="size">Asked of the camera: the OBS output size. Without it DirectShow picks 640x480, too small for the HUD.</param>
     /// <param name="firstPicture">Told the size of the first picture after opening.</param>
-    public static IEnumerable<Frame> Read(double checksPerSecond, CancellationToken stop, Action<Size>? firstPicture = null)
+    public static IEnumerable<Frame> Read(double checksPerSecond, CancellationToken stop, Size size, Action<Size>? firstPicture = null)
     {
         if (checksPerSecond is < 5 or > 10)
             throw new ArgumentOutOfRangeException(nameof(checksPerSecond), checksPerSecond, "Must be between 5 and 10.");
@@ -35,6 +39,8 @@ public static class CameraFrameSource
         // The device list may have changed between finding and opening: only the OBS camera at that index is read.
         if (FindIndex() != index) throw new CameraException("notFound", "OBS Virtual Camera moved while opening");
         if (!camera.IsOpened()) throw new CameraException("busy", "OBS Virtual Camera could not be opened");
+        camera.Set(VideoCaptureProperties.FrameWidth, size.Width);
+        camera.Set(VideoCaptureProperties.FrameHeight, size.Height);
         camera.Set(VideoCaptureProperties.BufferSize, 1);
 
         var lastPicture = DateTimeOffset.Now;
@@ -52,14 +58,26 @@ public static class CameraFrameSource
             else
             {
                 lastPicture = DateTimeOffset.Now;
-                if (first) firstPicture?.Invoke(image.Size());
-                first = false;
+                if (first)
+                {
+                    first = false;
+                    firstPicture?.Invoke(image.Size());
+                    if (!Usable(image.Size()))
+                    {
+                        var got = image.Size();
+                        image.Dispose();
+                        throw new CameraException("wrongSize", $"OBS Virtual Camera delivers {got.Width}x{got.Height}; the HUD needs 16:9 at 1280x720 or more");
+                    }
+                }
                 yield return new Frame(lastPicture, image) { Full = true };
             }
             var wait = next - DateTimeOffset.Now;
             if (wait > TimeSpan.Zero) stop.WaitHandle.WaitOne(wait);
         }
     }
+
+    /// <summary>16:9 and at least 1280x720: the Cue regions and templates fit.</summary>
+    public static bool Usable(Size size) => size.Width >= 1280 && size.Height >= 720 && Math.Abs((double)size.Width / size.Height - 16.0 / 9) < 0.02;
 
     /// <summary>The OBS Virtual Camera's position among the DirectShow video inputs, in the order OpenCV's DSHOW backend numbers them; null when missing.</summary>
     public static int? FindIndex()

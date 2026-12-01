@@ -122,6 +122,21 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Copy_log_hands_the_last_lines_of_the_log_file_to_the_clipboard()
+    {
+        Directory.CreateDirectory(_data);
+        File.WriteAllLines(Path.Combine(_data, "matchpulse.log"), Enumerable.Range(1, 1005).Select(i => $"line {i}"));
+        string? copied = null;
+        _hub.CopyRequested += text => copied = text;
+
+        _hub.Receive("""{"type":"copyLog","payload":null}""");
+
+        var lines = copied!.Split(Environment.NewLine);
+        Assert.Equal(1000, lines.Length);
+        Assert.Equal(("line 6", "line 1005"), (lines[0], lines[^1]));
+    }
+
+    [Fact]
     public void Saved_picture_source_maps_to_the_config()
     {
         _hub.Receive("""{"type":"saveSettings","payload":{"captureSource":"obsVirtualCamera"}}""");

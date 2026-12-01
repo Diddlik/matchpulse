@@ -174,6 +174,12 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
+    public async Task Output_size_is_read_from_the_OBS_video_settings()
+    {
+        Assert.Equal((2560, 1440), await ObsSink.OutputSizeAsync(Settings(), default));
+    }
+
+    [Fact]
     public async Task Test_returns_the_OBS_version()
     {
         Assert.Equal("31.0.0", await ObsSink.TestAsync(Settings(), default));
@@ -254,6 +260,7 @@ public sealed class ObsSinkTests : IDisposable
                                 "GetCurrentProgramScene" => new JsonObject { ["currentProgramSceneName"] = "Game" },
                                 "GetSceneItemId" => new JsonObject { ["sceneItemId"] = 7 },
                                 "GetVirtualCamStatus" => new JsonObject { ["outputActive"] = VirtualCameraActive },
+                                "GetVideoSettings" => new JsonObject { ["outputWidth"] = 2560, ["outputHeight"] = 1440 },
                                 _ => null,
                             },
                         },

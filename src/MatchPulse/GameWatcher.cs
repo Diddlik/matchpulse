@@ -120,7 +120,7 @@ public static class GameWatcher
                     var first = true;
                     if (source == "obsVirtualCamera") StartVirtualCamera();
                     var frames = source == "obsVirtualCamera"
-                        ? CameraFrameSource.Read(checksPerSecond, stop, size => log.LogInformation("OBS Virtual Camera: first picture {Width}x{Height}", size.Width, size.Height))
+                        ? CameraFrameSource.Read(checksPerSecond, stop, CameraSize(), size => log.LogInformation("OBS Virtual Camera: first picture {Width}x{Height}", size.Width, size.Height))
                         : LiveFrameSource.Read(monitor, checksPerSecond, stop, [MatchNames.Region, .. snapshots is null ? [] : DiagnosticSnapshots.Regions], () => pictures.Wanted || preview?.Wanted == true,
                             () => GetForegroundWindow() == window, captureWindow ? window : 0);
                     foreach (var frame in frames)
@@ -204,7 +204,8 @@ public static class GameWatcher
                 }
                 catch (Exception e)
                 {
-                    log.LogWarning(e, "Capture of monitor {Monitor} failed; retrying", monitor);
+                    if (source == "obsVirtualCamera") log.LogWarning(e, "Capture of OBS Virtual Camera failed; retrying");
+                    else log.LogWarning(e, "Capture of monitor {Monitor} failed; retrying", monitor);
                     stop.WaitHandle.WaitOne(Poll);
                 }
             }
@@ -239,6 +240,23 @@ public static class GameWatcher
                         virtualCameraProblem = e.Message;
                     }
                 });
+            }
+
+            // The OBS output size when the OBS connection is on and tells it, else the default.
+            OpenCvSharp.Size CameraSize()
+            {
+                var obs = config().Obs;
+                if (obs.Enabled)
+                    try
+                    {
+                        var (width, height) = ObsSink.OutputSizeAsync(obs, stop).GetAwaiter().GetResult();
+                        if (width > 0 && height > 0) return new(width, height);
+                    }
+                    catch (Exception e) when (e is not OperationCanceledException)
+                    {
+                        log.LogInformation("OBS output size unknown ({Reason}): asking the camera for {Width}x{Height}", e.Message, CameraFrameSource.DefaultSize.Width, CameraFrameSource.DefaultSize.Height);
+                    }
+                return CameraFrameSource.DefaultSize;
             }
 
             void ObserveProtection(IntPtr observed, bool active)

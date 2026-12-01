@@ -585,6 +585,7 @@
       <div class="row-flex"><h1 class="grow">${esc(t('nav_log'))}</h1>
         ${seg([['all', t('f_all')], ['events', t('lf_events')], ['warn', t('lf_warn')]], S.logFilter, 'logFilter')}
         <label class="row-flex" style="gap:8px;min-height:40px"><input class="check" type="checkbox" style="width:18px;height:18px" ${S.autoRefresh ? 'checked' : ''} data-change="autoRefresh"><span>${esc(t('auto'))}</span></label>
+        <button type="button" class="btn" data-act="copyLog">${esc(t('copy_log'))}</button>
         ${S.autoRefresh ? '' : `<button type="button" class="btn primary" data-act="refreshLog">${esc(S.pending.length ? t('refresh_n', { n: S.pending.length }) : t('refresh'))}</button>`}
       </div>
       <section class="log">${rows.map((l) => `<div class="log-line ${esc(l.level)}"><span class="muted num">${esc(time(l.at))}</span><span class="lvl">${esc(l.level)}</span><span class="wrap-any">${esc(l.message)}</span></div>`).join('')}</section>`;
@@ -701,6 +702,7 @@
     installUpdate: () => B.send('installUpdate'),
     openReleasePage: () => B.send('openReleasePage'),
     disableMpo: () => B.send('disableMpo'),
+    copyLog: () => { B.send('copyLog'); toast(t('copy_log_done')); },
     refreshLog: () => { S.log = S.log.concat(S.pending); S.pending = []; }
   };
   const CHG = {

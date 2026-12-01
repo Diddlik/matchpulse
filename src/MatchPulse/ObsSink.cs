@@ -64,6 +64,14 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         return true;
     }
 
+    /// <summary>The OBS output (scaled) size, which the virtual camera sends. Throws when OBS cannot be reached.</summary>
+    public static async Task<(int Width, int Height)> OutputSizeAsync(ObsSettings settings, CancellationToken cancellationToken)
+    {
+        await using var session = await ObsSession.ConnectAsync(settings, false, cancellationToken);
+        var video = await session.RequestAsync("GetVideoSettings");
+        return ((int?)video?["outputWidth"] ?? 0, (int?)video?["outputHeight"] ?? 0);
+    }
+
     async Task RunAsync(ObsSession obs, ObsRule rule, GameEvent e)
     {
         if (rule.Action is "switch_scene" or "set_text" or "show_source" && rule.Param is "")
