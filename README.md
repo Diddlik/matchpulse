@@ -27,7 +27,7 @@ MatchPulse runs quietly in the tray while you play. It watches the game on scree
 - **OBS plugin**: start and stop recording, save the replay buffer, chapter markers, scenes, texts, overlays, streaming
 - **Highlight video** of every match, cut from the saved replays, and a **stream overlay** (match timer, kill counter, kill animation) as an OBS browser source
 - **MQTT** and **Home Assistant** (auto-discovered device with sensors and triggers), Node-RED and other automation tools
-- **WLED lights** that flash on a kill, and **sounds** for every event
+- **WLED** and **Philips Hue lights** that flash on a kill, and **sounds** for every event
 - **Webhooks and scripts** for anything else
 - **Live monitor**: a picture of every kill, also in a window of its own for a second screen
 - **Auto-update**, German and English, light and dark
@@ -148,9 +148,11 @@ Every rule can wait a few seconds first — for example, save the replay buffer 
 
 Turn on **Plugins → Stream overlay** and add `http://localhost:4466/` in OBS as a *Browser* source (for example 1920 × 1080). The page has a transparent background and shows the match timer, the kill count and a big *KILL* pop on every kill. Add `?color=00ff88` to change the accent colour. The port can be changed in the plugin.
 
-## WLED and sound
+## WLED, Hue and sound
 
 **WLED** — under **Plugins → WLED**, add one or more WLED controllers (name and address). Each controller has its own rules: *flash* a colour (solid, blink or strobe) for a moment, *load a preset*, *set a colour*, or turn the lights *on* or *off*. After a flash MatchPulse puts the lights back the way they were; several kills in a row restore the state from before the first.
+
+**Philips Hue** — under **Plugins → Philips Hue**, add your Hue Bridge (its address is in the Hue app under *Settings → Bridges*), press the button on top of the bridge and click *Pair* within 30 seconds. *Test* then loads the bridge's rooms, zones and scenes. Each rule acts on one room or zone, or on all lights: *flash* a colour (solid or blink) for a moment, *recall a scene*, *set a colour*, or turn the lights *on* or *off*. After a flash MatchPulse puts every light back the way it was. MatchPulse talks to the bridge on your network only, through its local API.
 
 **Sound** — under **Plugins → Sound**, pick a built-in sound (ding, double ding, low tone, fanfare) or your own WAV or MP3 file for any event, with its own volume. Sounds play on the Windows default output device without holding anything up; ▶ next to each rule plays it as a test.
 

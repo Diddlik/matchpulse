@@ -100,6 +100,7 @@ static class Program
             .. config.Obs is { Enabled: true, Rules.Count: > 0 } ? [new ObsSink(config.Obs, later, reelSaved)] : Array.Empty<IEventSink>(),
             .. config.Mqtt.Enabled ? [new MqttSink(config.Mqtt, config.HomeAssistant, later)] : Array.Empty<IEventSink>(),
             .. config.Wled.Enabled ? config.Wled.Devices.Where(d => d.Rules.Count > 0 && d.Host.Trim() != "").Select(d => new WledSink(http, d, later)) : [],
+            .. config.Hue.Enabled ? config.Hue.Bridges.Where(b => b.Rules.Count > 0 && b.Host.Trim() != "" && b.AppKey != "").Select(b => new HueSink(http, b, later)) : [],
             .. config.Sound is { Enabled: true, Rules.Count: > 0 } ? [new SoundSink(config.Sound)] : Array.Empty<IEventSink>(),
         ];
 

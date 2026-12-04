@@ -36,7 +36,8 @@ public sealed record Config(
     bool Active = true,
     string ToggleHotkey = "Ctrl+Alt+M",
     IReadOnlyList<string>? MatchNames = null,
-    string CaptureSource = "windows")
+    string CaptureSource = "windows",
+    HueSettings? Hue = null)
 {
     public static readonly string DefaultPath =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MatchPulse", "config.json");
@@ -61,6 +62,8 @@ public sealed record Config(
     public HomeAssistantSettings HomeAssistant { get; init; } = HomeAssistant ?? new HomeAssistantSettings();
 
     public WledSettings Wled { get; init; } = Wled ?? new WledSettings();
+
+    public HueSettings Hue { get; init; } = Hue ?? new HueSettings();
 
     public SoundSettings Sound { get; init; } = Sound ?? new SoundSettings();
 
@@ -117,6 +120,11 @@ public sealed record Config(
         if (Wled.Devices.SelectMany(d => d.Rules).Any(r => r is null || !ObsSettings.Events.Contains(r.Event) || !WledSettings.Actions.Contains(r.Action) || !WledSettings.Effects.Contains(r.Effect)
                 || !Regex.IsMatch(r.Color ?? "", "^#[0-9A-Fa-f]{6}$") || r.DurationSeconds is < 0.1 or > 30 || r.Preset is < 1 or > 250))
             throw new InvalidDataException($"{path}: a WLED rule has an unknown event, action or effect, a colour not like #FF0000, a flash outside 0.1-30 s or a preset outside 1-250.");
+        if (Hue.Bridges.Any(b => b is null || string.IsNullOrWhiteSpace(b.Id) || b.AppKey is null) || Hue.Bridges.DistinctBy(b => b.Id).Count() != Hue.Bridges.Count)
+            throw new InvalidDataException($"{path}: each Hue Bridge needs its own id.");
+        if (Hue.Bridges.SelectMany(b => b.Rules).Any(r => r is null || !ObsSettings.Events.Contains(r.Event) || !HueSettings.Actions.Contains(r.Action) || !HueSettings.Effects.Contains(r.Effect)
+                || !Regex.IsMatch(r.Color ?? "", "^#[0-9A-Fa-f]{6}$") || r.DurationSeconds is < 0.1 or > 30 || string.IsNullOrWhiteSpace(r.Group) || r.Scene is null))
+            throw new InvalidDataException($"{path}: a Hue rule has an unknown event, action or effect, no room, a colour not like #FF0000 or a flash outside 0.1-30 s.");
         if (Sound.Rules.Any(r => r is null || !ObsSettings.Events.Contains(r.Event) || string.IsNullOrWhiteSpace(r.Sound) || r.Volume is < 0 or > 100))
             throw new InvalidDataException($"{path}: a sound rule has an unknown event, no sound or a volume outside 0-100.");
         if (ToggleHotkey is null || ToggleHotkey != "" && Hotkey.Parse(ToggleHotkey) is null)

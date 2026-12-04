@@ -43,6 +43,7 @@
     mqtt: 'M5 19a1 1 0 1 0 0-.01M5 13a6 6 0 0 1 6 6M5 7a12 12 0 0 1 12 12',
     homeassistant: 'M3 11l9-7 9 7M5 9.5V20h14V9.5M10 20v-5h4v5',
     wled: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
+    hue: 'M12 2v2M4.9 4.9l1.4 1.4M2 12h2M19.1 4.9l-1.4 1.4M22 12h-2M9 20h6M10 23h4M12 7a5 5 0 0 0-3 9c.6.5 1 1 1 2h4c0-1 .4-1.5 1-2a5 5 0 0 0-3-9z',
     sound: 'M4 9h4l5-4v14l-5-4H4zM16.5 9a4 4 0 0 1 0 6',
     overlay: 'M3 5h18v14H3zM6 8h5v3H6zM14 15h4'
   };
@@ -61,7 +62,7 @@
     selEvent: null, evFilter: 'all', copied: false,
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
-    autoRefresh: true, logFilter: 'all', plugSel: 'obs', newApp: '', liveIdx: -1, toast: '',
+    autoRefresh: true, logFilter: 'all', plugSel: 'obs', devSel: {}, newApp: '', liveIdx: -1, toast: '',
     livePreview: false, preview: null
   };
 
@@ -309,7 +310,7 @@
     const p = S.plugins.find((x) => x.id === S.plugSel) || S.plugins[0];
     if (!p) return `<h1>${esc(t('nav_plugins'))}</h1>`;
     const s = plugStatus(p);
-    const actions = p.id === 'wled' ? ['flash', 'preset', 'color', 'on', 'off'] : p.id === 'obs' ? ['start_recording', 'stop_recording', 'pause_recording', 'resume_recording', 'split_recording', 'record_chapter', 'start_replay_buffer', 'stop_replay_buffer', 'save_replay', 'switch_scene', 'set_text', 'show_source', 'start_streaming', 'stop_streaming'] : ['duck', 'restore'];
+    const actions = p.id === 'wled' ? ['flash', 'preset', 'color', 'on', 'off'] : p.id === 'hue' ? ['flash', 'scene', 'color', 'on', 'off'] : p.id === 'obs' ? ['start_recording', 'stop_recording', 'pause_recording', 'resume_recording', 'split_recording', 'record_chapter', 'start_replay_buffer', 'stop_replay_buffer', 'save_replay', 'switch_scene', 'set_text', 'show_source', 'start_streaming', 'stop_streaming'] : ['duck', 'restore'];
     const paramPh = { switch_scene: 'a_scene_ph', set_text: 'ph_source', show_source: 'ph_source', record_chapter: 'ph_chapter', save_replay: 'ph_replay_name' };
     return `
       <h1>${esc(t('nav_plugins'))}</h1>
@@ -360,18 +361,21 @@
               </div>
               ${p.enabled && p.status === 'error' ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(p.lastError || '')}</div>` : ''}
               <span class="small muted">${esc(t('ov_hint'))}</span>
-            </div>` : p.id === 'wled' ? (() => { const d = wlDev(p); return `
+            </div>` : p.devices ? (() => { const d = wlDev(p); const hue = p.id === 'hue'; return `
             <div class="stack" style="gap:12px">
-              <div class="row-flex"><h3 class="grow">${esc(t('wl_devices'))}</h3><button type="button" class="btn s" data-act="addWlDev">${esc(t('wl_add_device'))}</button></div>
-              ${p.devices.length ? `<div class="row-flex" style="gap:8px">${p.devices.map((x) => `<button type="button" class="btn s" aria-pressed="${x === d}" style="${x === d ? 'border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)' : ''}" data-act="wlDevSel" data-arg="${esc(x.id)}"><span class="status-text ${p.enabled ? plugCls(x.status) : 'st-idle'}" style="font-weight:inherit"><span class="dot"></span>${esc(x.name || x.host || 'WLED')}</span></button>`).join('')}</div>` : `<p class="small muted">${esc(t('wl_no_devices'))}</p>`}
+              <div class="row-flex"><h3 class="grow">${esc(t(hue ? 'hu_devices' : 'wl_devices'))}</h3><button type="button" class="btn s" data-act="addWlDev">${esc(t(hue ? 'hu_add_device' : 'wl_add_device'))}</button></div>
+              ${p.devices.length ? `<div class="row-flex" style="gap:8px">${p.devices.map((x) => `<button type="button" class="btn s" aria-pressed="${x === d}" style="${x === d ? 'border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)' : ''}" data-act="wlDevSel" data-arg="${esc(x.id)}"><span class="status-text ${p.enabled ? plugCls(x.status) : 'st-idle'}" style="font-weight:inherit"><span class="dot"></span>${esc(x.name || x.host || t('pl_' + p.id))}</span></button>`).join('')}</div>` : `<p class="small muted">${esc(t(hue ? 'hu_no_devices' : 'wl_no_devices'))}</p>`}
               ${d ? `<div class="row-flex" style="align-items:flex-end">
-                <label class="field" style="flex:1 1 160px"><span>${esc(t('wl_name'))}</span><input class="input" type="text" placeholder="WLED" value="${esc(d.name)}" data-change="wl" data-key="name"></label>
-                <label class="field" style="flex:1 1 220px"><span>${esc(t('wl_host'))}</span><input class="input mono" type="text" placeholder="192.168.1.50" value="${esc(d.host)}" data-change="wl" data-key="host"></label>
-                <button type="button" class="btn" data-act="testPlugin" data-arg="wled">${esc(t('obs_test'))}</button>
+                <label class="field" style="flex:1 1 160px"><span>${esc(t('wl_name'))}</span><input class="input" type="text" placeholder="${esc(t('pl_' + p.id))}" value="${esc(d.name)}" data-change="wl" data-key="name"></label>
+                <label class="field" style="flex:1 1 220px"><span>${esc(t(hue ? 'hu_host' : 'wl_host'))}</span><input class="input mono" type="text" placeholder="192.168.1.50" value="${esc(d.host)}" data-change="wl" data-key="host"></label>
+                ${hue ? `<button type="button" class="btn${d.paired ? '' : ' primary'}" data-act="pairHue" ${d.host ? '' : 'disabled'}>${esc(t(d.paired ? 'hu_repair' : 'hu_pair'))}</button>` : ''}
+                <button type="button" class="btn" data-act="testPlugin" data-arg="${p.id}">${esc(t('obs_test'))}</button>
                 <button type="button" class="btn danger" data-act="removeWlDev">${esc(t('remove'))}</button>
               </div>
-              ${p.enabled && (d.status === 'error' || d.status === 'ruleFailed') ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(d.lastError || t('wl_err'))}</div>` : ''}` : ''}
-              <span class="small muted">${esc(t('wl_hint'))}</span>
+              ${p.enabled && (d.status === 'error' || d.status === 'ruleFailed') ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(d.lastError || t(hue ? 'hu_err' : 'wl_err'))}</div>` : ''}
+              ${hue && !d.paired ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('hu_unpaired'))}</span></div>` : ''}` : ''}
+              ${hue ? `<ol class="small muted" style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:4px">${[1, 2, 3, 4, 5].map((n) => `<li>${esc(t('hu_step' + n))}</li>`).join('')}</ol>`
+                : `<span class="small muted">${esc(t('wl_hint'))}</span>`}
             </div>`; })() : p.id === 'sound' ? `
             <div class="stack" style="gap:12px">
               <span class="small muted">${esc(t('so_hint'))}</span>
@@ -431,8 +435,8 @@
               </div>
               <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.restoreOnExit ? 'checked' : ''} data-change="restoreOnExit"><span>${esc(t('au_restore'))}</span></label>
             </div>`}
-          ${p.id === 'mqtt' || p.id === 'homeassistant' || p.id === 'overlay' || (p.id === 'wled' && !wlDev(p)) ? `<span class="small muted">${esc(t('pl_apply'))}</span>` : `<div class="stack" style="gap:10px;padding-top:16px;border-top:1px solid var(--border)">
-            <div class="row-flex"><h3 class="grow">${esc(p.id === 'wled' ? t('wl_rules_of', { n: wlDev(p).name || wlDev(p).host || 'WLED' }) : t('pl_rules'))}</h3><button type="button" class="btn s" data-act="addRule">${esc(t('pl_add_rule'))}</button></div>
+          ${p.id === 'mqtt' || p.id === 'homeassistant' || p.id === 'overlay' || (p.devices && !wlDev(p)) ? `<span class="small muted">${esc(t('pl_apply'))}</span>` : `<div class="stack" style="gap:10px;padding-top:16px;border-top:1px solid var(--border)">
+            <div class="row-flex"><h3 class="grow">${esc(p.devices ? t('wl_rules_of', { n: wlDev(p).name || wlDev(p).host || t('pl_' + p.id) }) : t('pl_rules'))}</h3><button type="button" class="btn s" data-act="addRule">${esc(t('pl_add_rule'))}</button></div>
             ${rulesOf(p).map((r) => `
               <div class="rule">
                 <span class="small muted" style="width:40px">${esc(t('pl_when'))}</span>
@@ -446,13 +450,15 @@
                   <button type="button" class="icon-btn" aria-label="${esc(t('pl_remove_rule'))}" data-act="removeRule" data-arg="${esc(r.id)}">${X_ICON}</button></span>
               </div>` : ''}${p.id === 'sound' ? '' : `
                 <select class="select" aria-label="${esc(t('pl_action'))}" data-change="ruleAction" data-id="${esc(r.id)}">${actions.map((a) => `<option value="${a}" ${r.action === a ? 'selected' : ''}>${esc(t('a_' + a))}</option>`).join('')}</select>
-                ${p.id === 'wled' && (r.action === 'flash' || r.action === 'color') ? `<input type="color" aria-label="${esc(t('pick_color'))}" value="${esc((r.color || '#FF0000').toLowerCase())}" data-change="wlColor" data-id="${esc(r.id)}" style="width:48px;height:36px;padding:2px;border-radius:6px;border:1px solid var(--border);background:var(--surface2)">` : ''}
-                ${p.id === 'wled' && r.action === 'flash' ? `<select class="select" aria-label="${esc(t('wl_effect'))}" data-change="wlEffect" data-id="${esc(r.id)}">${['solid', 'blink', 'strobe'].map((x) => `<option value="${x}" ${r.effect === x ? 'selected' : ''}>${esc(t('wl_fx_' + x))}</option>`).join('')}</select>
+                ${p.id === 'hue' && r.action !== 'scene' ? huSelect('huGroup', r, r.group, [{ id: '0', name: t('hu_all') }].concat((wlDev(p).rooms || []).filter((x) => x.id !== '0')), 'hu_room') : ''}
+                ${p.id === 'hue' && r.action === 'scene' ? huSelect('huScene', r, r.scene, wlDev(p).scenes || [], 'hu_scene') : ''}
+                ${p.devices && (r.action === 'flash' || r.action === 'color') ? `<input type="color" aria-label="${esc(t('pick_color'))}" value="${esc((r.color || '#FF0000').toLowerCase())}" data-change="wlColor" data-id="${esc(r.id)}" style="width:48px;height:36px;padding:2px;border-radius:6px;border:1px solid var(--border);background:var(--surface2)">` : ''}
+                ${p.devices && r.action === 'flash' ? `<select class="select" aria-label="${esc(t('wl_effect'))}" data-change="wlEffect" data-id="${esc(r.id)}">${(p.id === 'hue' ? ['solid', 'blink'] : ['solid', 'blink', 'strobe']).map((x) => `<option value="${x}" ${r.effect === x ? 'selected' : ''}>${esc(t('wl_fx_' + x))}</option>`).join('')}</select>
                   <label class="row-flex small muted" style="gap:6px">${esc(t('pl_for'))}<input class="input num" type="number" min="0.1" max="30" step="0.5" style="width:70px" value="${r.durationSeconds}" data-change="wlDuration" data-id="${esc(r.id)}">s</label>` : ''}
                 ${p.id === 'wled' && r.action === 'preset' ? `<label class="row-flex small muted" style="gap:6px">${esc(t('wl_preset'))}<input class="input num" type="number" min="1" max="250" style="width:70px" value="${r.preset}" data-change="wlPreset" data-id="${esc(r.id)}"></label>` : ''}
-                ${p.id === 'wled' ? `<span class="row-flex" style="gap:6px;flex-wrap:nowrap;margin-left:auto"><button type="button" class="icon-btn" aria-label="${esc(t('pl_try'))}" title="${esc(t('pl_try'))}" data-act="testRule" data-arg="${esc(r.id)}"><svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg></button>
+                ${p.devices ? `<span class="row-flex" style="gap:6px;flex-wrap:nowrap;margin-left:auto"><button type="button" class="icon-btn" aria-label="${esc(t('pl_try'))}" title="${esc(t('pl_try'))}" data-act="testRule" data-arg="${esc(r.id)}"><svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg></button>
                   <button type="button" class="icon-btn" aria-label="${esc(t('pl_remove_rule'))}" data-act="removeRule" data-arg="${esc(r.id)}">${X_ICON}</button></span>
-              </div>` : ''}${p.id === 'wled' ? '' : `
+              </div>` : ''}${p.devices ? '' : `
                 ${paramPh[r.action] ? `<input class="input" type="text" style="flex:1 1 140px" placeholder="${esc(t(paramPh[r.action]))}" aria-label="${esc(t(paramPh[r.action]))}" value="${esc(r.param)}" data-change="ruleParam" data-id="${esc(r.id)}">` : ''}
                 ${r.action === 'set_text' ? `<input class="input" type="text" style="flex:1 1 140px" placeholder="${esc(t('ph_text'))}" aria-label="${esc(t('ph_text'))}" value="${esc(r.text || '')}" data-change="ruleText" data-id="${esc(r.id)}">` : ''}
                 ${r.action === 'show_source' ? `<label class="row-flex small muted" style="gap:6px">${esc(t('pl_for'))}<input class="input num" type="number" min="0" max="60" step="0.5" style="width:70px" value="${r.durationSeconds || 0}" data-change="ruleDuration" data-id="${esc(r.id)}">s</label>` : ''}
@@ -629,9 +635,13 @@
 
   // ---------- Aktionen ----------
   const curPlug = () => S.plugins.find((x) => x.id === S.plugSel) || S.plugins[0];
-  const wlDev = (p) => p.devices.find((d) => d.id === S.wlDev) || p.devices[0];
-  // WLED keeps the rules per device: the selected device's.
-  const rulesOf = (p) => (p.id === 'wled' ? (wlDev(p) || { rules: [] }).rules : p.rules);
+  const wlDev = (p) => p.devices.find((d) => d.id === S.devSel[p.id]) || p.devices[0];
+  // WLED and Hue keep the rules per device: the selected device's.
+  const rulesOf = (p) => (p.devices ? (wlDev(p) || { rules: [] }).rules : p.rules);
+  // A Hue room or scene list from the bridge's last test; a saved choice the list does not know stays selectable.
+  const huSelect = (chg, r, value, list, label) => `<select class="select" aria-label="${esc(t(label))}" data-change="${chg}" data-id="${esc(r.id)}">${
+    (value && !list.some((x) => x.id === value) ? [{ id: value, name: value }] : !value ? [{ id: '', name: '–' }] : []).concat(list)
+      .map((x) => `<option value="${esc(x.id)}" ${x.id === value ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`;
   const savePlug = (p) => { S.plugins = S.plugins.map((x) => (x.id === p.id ? p : x)); B.send('savePlugin', p); };
   const editPlug = (fn, id) => { const p = clone(id ? S.plugins.find((x) => x.id === id) : curPlug()); fn(p); savePlug(p); };
   const saveSinks = () => B.send('saveSinks', S.sinks);
@@ -668,13 +678,15 @@
     },
     plugSel: (id) => { S.plugSel = id; },
     plugOn: (id) => editPlug((p) => { p.enabled = true; }, id),
-    testPlugin: (id) => B.send('testPlugin', id === 'wled' ? { id, device: wlDev(curPlug()).id } : { id }),
-    wlDevSel: (id) => { S.wlDev = id; },
-    addWlDev: () => { const id = uid('d'); editPlug((p) => { p.devices.push({ id, name: 'WLED ' + (p.devices.length + 1), host: '', status: 'disconnected', lastError: null, rules: [] }); }, 'wled'); S.wlDev = id; },
-    removeWlDev: () => editPlug((p) => { const d = wlDev(p); p.devices = p.devices.filter((x) => x.id !== d.id); S.wlDev = null; }, 'wled'),
+    testPlugin: (id) => B.send('testPlugin', id === 'wled' || id === 'hue' ? { id, device: wlDev(curPlug()).id } : { id }),
+    pairHue: () => B.send('pairHue', { device: wlDev(curPlug()).id }),
+    wlDevSel: (id) => { S.devSel[curPlug().id] = id; },
+    addWlDev: () => { const id = uid('d'); editPlug((p) => { p.devices.push({ id, name: t('pl_' + p.id) + ' ' + (p.devices.length + 1), host: '', status: 'disconnected', lastError: null, rules: [] }); }); S.devSel[curPlug().id] = id; },
+    removeWlDev: () => editPlug((p) => { const d = wlDev(p); p.devices = p.devices.filter((x) => x.id !== d.id); S.devSel[p.id] = null; }),
     addApp: () => { const n = S.newApp.trim(); if (!n) return; editPlug((p) => { p.config.apps.push({ name: n, volume: 30 }); }); S.newApp = ''; },
     removeApp: (i) => editPlug((p) => { p.config.apps.splice(Number(i), 1); }),
     addRule: () => editPlug((p) => { rulesOf(p).push(p.id === 'wled' ? { id: uid('r'), event: 'kill', action: 'flash', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, preset: 1 }
+      : p.id === 'hue' ? { id: uid('r'), event: 'kill', action: 'flash', group: '0', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, scene: '' }
       : p.id === 'sound' ? { id: uid('r'), event: 'kill', sound: 'ding', volume: 80 }
       : { id: uid('r'), event: 'kill', action: p.id === 'obs' ? 'save_replay' : 'duck', param: '', text: '', delaySeconds: 0, durationSeconds: 0 }); }),
     testRule: (id) => B.send('testRule', { id: curPlug().id, ruleId: id }),
@@ -727,10 +739,12 @@
     mq: (v, el) => editPlug((p) => { p.config[el.dataset.key] = el.dataset.key === 'password' ? v : v.trim(); }, 'mqtt'),
     mqNum: (v, el) => editPlug((p) => { p.config[el.dataset.key] = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'mqtt'),
     ha: (v, el) => editPlug((p) => { p.config[el.dataset.key] = v.trim(); }, 'homeassistant'),
-    wl: (v, el) => editPlug((p) => { wlDev(p)[el.dataset.key] = v.trim(); }, 'wled'),
-    wlColor: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).color = v.toUpperCase(); }, 'wled'),
-    wlEffect: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).effect = v; }, 'wled'),
-    wlDuration: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).durationSeconds = Math.min(30, Math.max(0.1, Number(v) || 1.5)); }, 'wled'),
+    wl: (v, el) => editPlug((p) => { wlDev(p)[el.dataset.key] = v.trim(); if (el.dataset.key === 'host' && p.id === 'hue') wlDev(p).paired = false; }), // a new address needs pairing again
+    wlColor: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).color = v.toUpperCase(); }),
+    wlEffect: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).effect = v; }),
+    wlDuration: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).durationSeconds = Math.min(30, Math.max(0.1, Number(v) || 1.5)); }),
+    huGroup: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).group = v; }, 'hue'),
+    huScene: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).scene = v; }, 'hue'),
     wlPreset: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).preset = Math.min(250, Math.max(1, Math.round(Number(v) || 1))); }, 'wled'),
     soSound: (v, el) => editPlug((p) => { p.rules.find((r) => r.id === el.dataset.id).sound = v; }, 'sound'),
     soFile: (v, el) => editPlug((p) => { p.rules.find((r) => r.id === el.dataset.id).sound = v.trim().replace(/^"|"$/g, '') || 'file'; }, 'sound'),
@@ -810,7 +824,7 @@
     killHighlight: (h) => { S.highlights = S.highlights.concat([h]); S.liveIdx = -1; },
     sinks: (list) => { S.sinks = list; },
     pluginStatus: ({ id, status, lastError, devices }) => { S.plugins = S.plugins.map((p) => (p.id === id ? Object.assign({}, p, { status, lastError: lastError || null },
-      devices && p.devices ? { devices: p.devices.map((d) => Object.assign({}, d, devices[d.id] || {})) } : {}) : p)); if (status !== 'error' && id !== 'sound') toast(t(id === 'obs' ? 'obs_ok' : id === 'homeassistant' ? 'ha_ok' : id === 'wled' ? 'wl_ok' : 'mq_ok')); },
+      devices && p.devices ? { devices: p.devices.map((d) => Object.assign({}, d, devices[d.id] || {})) } : {}) : p)); if (status !== 'error' && id !== 'sound') toast(t(id === 'obs' ? 'obs_ok' : id === 'homeassistant' ? 'ha_ok' : id === 'wled' ? 'wl_ok' : id === 'hue' ? 'hu_ok' : 'mq_ok')); },
     settings: (s) => { const wasDirty = dirty(); S.settings = s; if (!wasDirty) { S.draft = clone(s); S.hexDraft = s.killMarkerColor; } },
     diagnostics: (list) => { S.diagnostics = list; },
     hostProblems: (list) => { S.hostProblems = list; },

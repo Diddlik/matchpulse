@@ -87,7 +87,8 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `saveSinks` | Liste der Ziele (gilt sofort) |
 | `sendTestEvent` | `{ sinkIds: [...] }` |
 | `savePlugin` | ein Plugin (gilt sofort) |
-| `testPlugin` | `{ id }` |
+| `testPlugin` | `{ id }` (WLED und Hue: `{ id, device }`) |
+| `pairHue` | `{ device }`: koppelt die Hue Bridge, deren Knopf gerade gedrückt wurde |
 | `setLiveMonitor` | `{ enabled }` |
 | `askLivePreview` | – (jede Sekunde, solange das Live-Bild offen ist; ohne sie endet `livePreview` nach 3 s) |
 | `openLiveWindow`, `openDiagnosticsFolder`, `clearDiagnostics`, `disableMpo` | – |

@@ -46,6 +46,13 @@
                      { id: 'w2', event: 'match_ended', action: 'preset', color: '#FF0000', effect: 'solid', durationSeconds: 1.5, preset: 3 } ] },
           { id: 'd2', name: 'Shelf', host: '192.168.1.51', status: 'connected', lastError: null,
             rules: [ { id: 'w3', event: 'death', action: 'color', color: '#0000FF', effect: 'solid', durationSeconds: 1.5, preset: 1 } ] } ] },
+      { id: 'hue', enabled: true, status: 'connected', lastError: null, config: {}, rules: [],
+        devices: [
+          { id: 'h1', name: 'Hue Bridge', host: '192.168.1.60', paired: true, status: 'connected', lastError: null,
+            rooms: [{ id: '0', name: '*' }, { id: '1', name: 'Arbeitszimmer' }, { id: '2', name: 'Wohnzimmer' }],
+            scenes: [{ id: 'abc', name: 'Arbeitszimmer · Konzentrieren' }, { id: 'def', name: 'Wohnzimmer · Entspannen' }],
+            rules: [ { id: 'h1r', event: 'kill', action: 'flash', group: '1', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, scene: '' },
+                     { id: 'h2r', event: 'match_ended', action: 'scene', group: '0', color: '#FF0000', effect: 'solid', durationSeconds: 1.5, scene: 'abc' } ] } ] },
       { id: 'sound', enabled: true, status: 'ready', lastError: null, config: {},
         rules: [ { id: 's1', event: 'kill', sound: 'ding', volume: 70 }, { id: 's2', event: 'death', sound: 'low', volume: 60 } ] },
       { id: 'overlay', enabled: true, status: 'ready', lastError: null, config: { port: 4466, url: 'http://localhost:4466/' } }

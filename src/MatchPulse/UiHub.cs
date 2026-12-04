@@ -32,8 +32,10 @@ public sealed class UiHub : IEventSink
     JsonObject? _match;
     DateTimeOffset _since = DateTimeOffset.Now; // outside a Match, the live monitor shows kills from here on
     readonly Dictionary<string, (string Status, string? Error)> _plugins = new() { ["obs"] = ("disconnected", null), ["mqtt"] = ("disconnected", null), ["homeassistant"] = ("disconnected", null),
-        ["wled"] = ("disconnected", null), ["sound"] = ("ready", null), ["overlay"] = ("disconnected", null) };
-    readonly Dictionary<string, (string Status, string? Error)> _wled = []; // per WLED device id; "wled" above is the worst of them
+        ["wled"] = ("disconnected", null), ["hue"] = ("disconnected", null), ["sound"] = ("ready", null), ["overlay"] = ("disconnected", null) };
+    // Per device of the WLED and Hue plugins, by device id; the plugin's entry above is the worst of them.
+    readonly Dictionary<string, Dictionary<string, (string Status, string? Error)>> _devices = new() { ["wled"] = [], ["hue"] = [] };
+    readonly Dictionary<string, (JsonArray Rooms, JsonArray Scenes)> _hueLists = []; // per Hue Bridge id, from its last test
     static readonly HttpClient PluginHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
 
     sealed record SinkHealth(DateTimeOffset? LastSuccessAt, DateTimeOffset? LastFailureAt, string? Code, string? Message);
@@ -166,6 +168,7 @@ public sealed class UiHub : IEventSink
     {
         if (sink is ObsSink) { PluginResult("obs", error); return; }
         if (sink is WledSink wled) { PluginResult("wled", error, wled.Device.Id); return; }
+        if (sink is HueSink hue) { PluginResult("hue", error, hue.Bridge.Id); return; }
         if (sink is SoundSink) { PluginResult("sound", error); return; }
         if (sink is MqttSink mqtt)
         {
@@ -261,6 +264,9 @@ public sealed class UiHub : IEventSink
             case "testPlugin" when (string?)payload!["id"] == "homeassistant": _ = TestHomeAssistantAsync(_config()); break;
             case "savePlugin" when (string?)payload!["id"] == "wled": Apply(_config() with { Wled = WledFrom(payload!.AsObject()) }); break;
             case "testPlugin" when (string?)payload!["id"] == "wled": _ = TestWledAsync((string?)payload["device"]); break;
+            case "savePlugin" when (string?)payload!["id"] == "hue": Apply(_config() with { Hue = HueFrom(payload!.AsObject(), _config().Hue) }); break;
+            case "testPlugin" when (string?)payload!["id"] == "hue": _ = TestHueAsync((string?)payload["device"]); break;
+            case "pairHue": _ = PairHueAsync((string?)payload!["device"]); break;
             case "savePlugin" when (string?)payload!["id"] == "overlay": Apply(_config() with { Overlay = OverlayFrom(payload!.AsObject()) }); break;
             case "savePlugin" when (string?)payload!["id"] == "sound": Apply(_config() with { Sound = SoundFrom(payload!.AsObject()) }); break;
             case "testRule": _ = TestRuleAsync((string?)payload!["id"], (string?)payload["ruleId"]); break;
@@ -301,7 +307,7 @@ public sealed class UiHub : IEventSink
                 ["hostProblems"] = Problems(),
                 ["events"] = new JsonArray([.. _events.Select(e => e.DeepClone())]),
                 ["sinks"] = Sinks(config),
-                ["plugins"] = new JsonArray(Obs(config.Obs), Mqtt(config.Mqtt), HomeAssistantPlugin(config), Wled(config.Wled), SoundPlugin(config.Sound), OverlayPlugin(config.Overlay)),
+                ["plugins"] = new JsonArray(Obs(config.Obs), Mqtt(config.Mqtt), HomeAssistantPlugin(config), Wled(config.Wled), Hue(config.Hue), SoundPlugin(config.Sound), OverlayPlugin(config.Overlay)),
                 ["settings"] = Settings(config),
                 ["highlights"] = Highlights(),
                 ["diagnostics"] = Diagnostics(),
@@ -465,7 +471,7 @@ public sealed class UiHub : IEventSink
         foreach (var device in settings.Devices.Where(d => d.Host != ""))
         {
             string? before;
-            lock (_lock) before = _wled.GetValueOrDefault(device.Id).Status;
+            lock (_lock) before = _devices["wled"].GetValueOrDefault(device.Id).Status;
             try
             {
                 await WledSink.TestAsync(PluginHttp, device.Host, CancellationToken.None);
@@ -496,6 +502,11 @@ public sealed class UiHub : IEventSink
                 deviceId = device.Id;
                 await new WledSink(PluginHttp, device, (_, e) => PluginResult("wled", e, device.Id)).RunAsync(device.Rules.First(r => r.Id == ruleId), CancellationToken.None);
             }
+            else if (plugin == "hue" && config.Hue.Bridges.FirstOrDefault(b => b.Rules.Any(r => r.Id == ruleId)) is { } bridge)
+            {
+                deviceId = bridge.Id;
+                await new HueSink(PluginHttp, bridge, (_, e) => PluginResult("hue", e, bridge.Id)).RunAsync(bridge.Rules.First(r => r.Id == ruleId), CancellationToken.None);
+            }
             else return;
             PluginResult(plugin, null, deviceId);
         }
@@ -519,8 +530,8 @@ public sealed class UiHub : IEventSink
                 ["devices"] = new JsonArray([.. w.Devices.Select(d => (JsonNode)new JsonObject
                 {
                     ["id"] = d.Id, ["name"] = d.Name, ["host"] = d.Host,
-                    ["status"] = _wled.GetValueOrDefault(d.Id).Status ?? "disconnected",
-                    ["lastError"] = _wled.GetValueOrDefault(d.Id).Error,
+                    ["status"] = _devices["wled"].GetValueOrDefault(d.Id).Status ?? "disconnected",
+                    ["lastError"] = _devices["wled"].GetValueOrDefault(d.Id).Error,
                     ["rules"] = new JsonArray([.. d.Rules.Select(r => (JsonNode)new JsonObject
                     {
                         ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["color"] = r.Color,
@@ -530,6 +541,135 @@ public sealed class UiHub : IEventSink
                 ["rules"] = new JsonArray(),
             };
     }
+
+    // ---------- Hue plugin ----------
+
+    /// <summary>The Test button of one bridge (or of all): also loads its rooms and scenes for the rule lists.</summary>
+    async Task TestHueAsync(string? bridgeId)
+    {
+        foreach (var bridge in _config().Hue.Bridges.Where(b => bridgeId is null || b.Id == bridgeId))
+            try
+            {
+                var name = await LoadHueAsync(bridge);
+                Logged(DateTimeOffset.Now, LogLevel.Information, $"Hue {name} reached at {bridge.Host}");
+                PluginResult("hue", null, bridge.Id);
+            }
+            catch (Exception e)
+            {
+                Logged(DateTimeOffset.Now, LogLevel.Warning, $"Hue test at {bridge.Host} failed: {e.Message}");
+                PluginResult("hue", e, bridge.Id);
+            }
+    }
+
+    async Task<string> LoadHueAsync(HueBridge bridge)
+    {
+        var (name, rooms, scenes) = await HueSink.TestAsync(PluginHttp, bridge, CancellationToken.None);
+        lock (_lock) _hueLists[bridge.Id] = (rooms, scenes);
+        return name;
+    }
+
+    /// <summary>The Pair button: the link button on the bridge was pressed; saves the app key the bridge hands out.</summary>
+    async Task PairHueAsync(string? bridgeId)
+    {
+        if (_config().Hue.Bridges.FirstOrDefault(b => b.Id == bridgeId) is not { } bridge) return;
+        try
+        {
+            var key = await HueSink.PairAsync(PluginHttp, bridge.Host, CancellationToken.None);
+            var config = _config();
+            Apply(config with { Hue = config.Hue with { Bridges = [.. config.Hue.Bridges.Select(b => b.Id == bridge.Id ? b with { AppKey = key } : b)] } });
+            Logged(DateTimeOffset.Now, LogLevel.Information, $"Paired with the Hue Bridge at {bridge.Host}");
+            await TestHueAsync(bridge.Id);
+        }
+        catch (Exception e)
+        {
+            Logged(DateTimeOffset.Now, LogLevel.Warning, $"Pairing with the Hue Bridge at {bridge.Host} failed: {e.Message}");
+            PluginResult("hue", e, bridge.Id);
+        }
+    }
+
+    /// <summary>Periodic reachability check, like <see cref="CheckWledAsync"/>. Reports only changes.</summary>
+    public async Task CheckHueAsync()
+    {
+        var settings = _config().Hue;
+        if (!settings.Enabled) return;
+        foreach (var bridge in settings.Bridges.Where(b => b.Host != "" && b.AppKey != ""))
+        {
+            string? before;
+            lock (_lock) before = _devices["hue"].GetValueOrDefault(bridge.Id).Status;
+            try
+            {
+                await LoadHueAsync(bridge);
+                if (before is "connected" or "ruleFailed") continue; // keep a failed rule visible
+                Logged(DateTimeOffset.Now, LogLevel.Information, $"Hue {bridge.Name} reached at {bridge.Host}");
+                PluginResult("hue", null, bridge.Id);
+            }
+            catch (Exception e)
+            {
+                if (before == "error") continue;
+                Logged(DateTimeOffset.Now, LogLevel.Warning, $"Hue {bridge.Name} at {bridge.Host} not reachable: {e.Message}");
+                PluginResult("hue", e, bridge.Id);
+            }
+        }
+    }
+
+    // What the host knows about a bridge beyond its settings. The app key stays in the host.
+    JsonObject HueState(HueBridge b)
+    {
+        lock (_lock)
+        {
+            var lists = _hueLists.GetValueOrDefault(b.Id);
+            return new JsonObject
+            {
+                ["paired"] = b.AppKey != "",
+                ["status"] = _devices["hue"].GetValueOrDefault(b.Id).Status ?? "disconnected",
+                ["lastError"] = _devices["hue"].GetValueOrDefault(b.Id).Error,
+                ["rooms"] = lists.Rooms?.DeepClone(),
+                ["scenes"] = lists.Scenes?.DeepClone(),
+            };
+        }
+    }
+
+    JsonObject Hue(HueSettings h)
+    {
+        lock (_lock)
+            return new JsonObject
+            {
+                ["id"] = "hue",
+                ["enabled"] = h.Enabled,
+                ["status"] = _plugins["hue"].Status,
+                ["lastError"] = _plugins["hue"].Error,
+                ["config"] = new JsonObject(),
+                ["devices"] = new JsonArray([.. h.Bridges.Select(b =>
+                {
+                    var d = HueState(b);
+                    d["id"] = b.Id;
+                    d["name"] = b.Name;
+                    d["host"] = b.Host;
+                    d["rules"] = new JsonArray([.. b.Rules.Select(r => (JsonNode)new JsonObject
+                    {
+                        ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["group"] = r.Group, ["color"] = r.Color,
+                        ["effect"] = r.Effect, ["durationSeconds"] = r.DurationSeconds, ["scene"] = r.Scene,
+                    })]);
+                    return (JsonNode)d;
+                })]),
+                ["rules"] = new JsonArray(),
+            };
+    }
+
+    /// <summary>The window never sees the app key: a bridge keeps the one from <paramref name="current"/> while its address stays.</summary>
+    public static HueSettings HueFrom(JsonObject p, HueSettings current) => new(
+        (bool?)p["enabled"] ?? false,
+        [.. (p["devices"]?.AsArray() ?? []).Select(d =>
+        {
+            var id = (string?)d!["id"] ?? Guid.NewGuid().ToString("N");
+            var host = ((string?)d["host"] ?? "").Trim();
+            return new HueBridge(id, ((string?)d["name"] ?? "").Trim(), host,
+                current.Bridges.FirstOrDefault(b => b.Id == id && b.Host == host)?.AppKey ?? "",
+                [.. (d["rules"]?.AsArray() ?? []).Select(r => new HueRule(
+                    (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
+                    (string?)r["group"] ?? "0", ((string?)r["color"] ?? "#FF0000").ToUpperInvariant(), (string?)r["effect"] ?? "blink",
+                    (double?)r["durationSeconds"] ?? 1.5, (string?)r["scene"] ?? ""))]);
+        })]);
 
     JsonObject SoundPlugin(SoundSettings s)
     {
@@ -559,7 +699,7 @@ public sealed class UiHub : IEventSink
         [.. p["rules"]!.AsArray().Select(r => new SoundRule(
             (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", ((string?)r["sound"] ?? "ding").Trim().Trim('"'), (int?)r["volume"] ?? 80))]);
 
-    /// <param name="device">The WLED device the result is for; the plugin's status is then the worst of its devices.</param>
+    /// <param name="device">The WLED or Hue device the result is for; the plugin's status is then the worst of its devices.</param>
     void PluginResult(string id, Exception? error, string? device = null)
     {
         bool newFailure;
@@ -567,35 +707,41 @@ public sealed class UiHub : IEventSink
         JsonObject? devices = null;
         lock (_lock)
         {
-            newFailure = error is not null && (device is null ? _plugins[id].Status : _wled.GetValueOrDefault(device).Status) != "error";
-            // Reached, but a rule failed (OBS answered with an error code, WLED with an HTTP status): not a connection problem.
-            var ruleFailed = error is ObsException { Code: not null } or HttpRequestException { StatusCode: not null };
+            newFailure = error is not null && (device is null ? _plugins[id].Status : _devices[id].GetValueOrDefault(device).Status) != "error";
+            // Reached, but a rule failed (OBS answered with an error code, WLED with an HTTP status, Hue with an error other
+            // than "not paired"): not a connection problem.
+            var ruleFailed = error is ObsException { Code: not null } or HttpRequestException { StatusCode: not null } or HueException { Type: not (1 or 101) };
             state = (error is null ? (id is "sound" or "overlay" ? "ready" : "connected") : ruleFailed ? "ruleFailed" : "error",
                 error is null ? null : PluginMessage(id, error));
             if (device is null) _plugins[id] = state;
             else
             {
-                _wled[device] = state;
-                var all = _config().Wled.Devices.Select(d => (d.Name, State: _wled.GetValueOrDefault(d.Id))).ToList();
+                var map = _devices[id];
+                map[device] = state;
+                var config = _config();
+                var all = (id == "hue" ? config.Hue.Bridges.Select(b => (b.Id, b.Name)) : config.Wled.Devices.Select(d => (d.Id, d.Name)))
+                    .Select(d => (d.Name, State: map.GetValueOrDefault(d.Id))).ToList();
                 var bad = all.Where(d => d.State.Status is "error" or "ruleFailed").OrderBy(d => d.State.Status).FirstOrDefault(); // "error" first
                 state = _plugins[id] = bad.Name is not null ? (bad.State.Status, $"{bad.Name}: {bad.State.Error}")
                     : (all.Count > 0 && all.All(d => d.State.Status == "connected") ? "connected" : "disconnected", null);
-                devices = new JsonObject([.. _wled.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)new JsonObject { ["status"] = kv.Value.Status, ["lastError"] = kv.Value.Error }))]);
+                devices = id == "hue" ? new JsonObject([.. config.Hue.Bridges.Select(b => KeyValuePair.Create(b.Id, (JsonNode?)HueState(b)))])
+                    : new JsonObject([.. map.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)new JsonObject { ["status"] = kv.Value.Status, ["lastError"] = kv.Value.Error }))]);
             }
         }
         Send("pluginStatus", new JsonObject { ["id"] = id, ["status"] = state.Status, ["lastError"] = state.Error, ["devices"] = devices });
         if (newFailure && id is not ("homeassistant" or "overlay"))
-            Problem?.Invoke(id switch { "obs" => "ObsFailed", "mqtt" => "MqttFailed", "wled" => "WledFailed", _ => "SoundFailed" }, "plugins");
+            Problem?.Invoke(id switch { "obs" => "ObsFailed", "mqtt" => "MqttFailed", "wled" => "WledFailed", "hue" => "HueFailed", _ => "SoundFailed" }, "plugins");
     }
 
     static string PluginMessage(string id, Exception e) => e switch
     {
-        ObsException or MqttRefusedException => e.Message,
+        ObsException or MqttRefusedException or HueException => e.Message,
         HttpRequestException { StatusCode: not null } => e.Message,
         WebSocketException or OperationCanceledException or System.Net.Sockets.SocketException or HttpRequestException => id switch
         {
             "obs" => "OBS is not reachable.",
             "wled" => "The WLED controller is not reachable.",
+            "hue" => "The Hue Bridge is not reachable.",
             _ => "The MQTT broker is not reachable.",
         },
         _ when e.InnerException is System.Net.Sockets.SocketException => "The MQTT broker is not reachable.",

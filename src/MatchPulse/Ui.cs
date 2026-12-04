@@ -14,6 +14,7 @@ static class Ui
         ["NoPicture"] = ("MatchPulse bekommt kein Bild vom Spiel. Stelle BF6 auf randloses Fenster oder starte BF6 neu.", "MatchPulse gets no picture of the game. Set BF6 to borderless or restart BF6."),
         ["MqttFailed"] = ("MQTT: Ereignis nicht gesendet. Klicken für Details.", "MQTT: an event was not sent. Click for details."),
         ["WledFailed"] = ("WLED hat eine Regel nicht ausgeführt. Klicken für Details.", "WLED did not run a rule. Click for details."),
+        ["HueFailed"] = ("Hue hat eine Regel nicht ausgeführt. Klicken für Details.", "Hue did not run a rule. Click for details."),
         ["SoundFailed"] = ("Ein Sound konnte nicht abgespielt werden. Klicken für Details.", "A sound could not be played. Click for details."),
         ["ObsFailed"] = ("OBS hat eine Regel nicht ausgeführt. Klicken für Details.", "OBS did not run a rule. Click for details."),
         ["UpdateAvailable"] = ("Eine neue Version von MatchPulse ist verfügbar. Klicken zum Installieren.", "A new version of MatchPulse is available. Click to install."),

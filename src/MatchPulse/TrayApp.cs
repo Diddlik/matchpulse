@@ -128,7 +128,7 @@ sealed class TrayApp : ApplicationContext
         };
         // First check shortly after start (if enabled), then once a minute for the daily check and a waiting install.
         _updateTimer = new System.Threading.Timer(_ => _ = updates.Tick(), null, TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1));
-        _pluginTimer = new System.Threading.Timer(_ => { _ = _hub.CheckWledAsync(); _ = _hub.CheckObsAsync(); }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(30));
+        _pluginTimer = new System.Threading.Timer(_ => { _ = _hub.CheckWledAsync(); _ = _hub.CheckHueAsync(); _ = _hub.CheckObsAsync(); }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(30));
 
         // "Updated to version X" once after an update.
         var marker = Path.Combine(_hub.DataFolder, "version.txt");
