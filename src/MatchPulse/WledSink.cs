@@ -41,8 +41,16 @@ public sealed record WledRule(string Id, string Event, string Action, string Col
 public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSink, Exception?>? later = null) : IEventSink
 {
     static readonly Dictionary<string, int> EffectIds = new() { ["solid"] = 0, ["blink"] = 1, ["strobe"] = 23 };
-    JsonNode? _restore; // the state before the running flash
-    int _flash;         // which flash may restore
+
+    // Per controller, not per sink: sinks are rebuilt on every settings change and the ▶ button makes its own, and a
+    // flash that saved another flash's colours as "before" would leave the lights blinking.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Flashing> Controllers = new(StringComparer.OrdinalIgnoreCase);
+
+    sealed class Flashing
+    {
+        public JsonNode? Restore; // the state before the running flash
+        public int Latest;        // which flash may restore
+    }
 
     public WledDevice Device => device;
 
@@ -83,14 +91,24 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
 
     async Task FlashAsync(WledRule rule, CancellationToken cancellationToken)
     {
-        var flash = Interlocked.Increment(ref _flash);
-        // Save the state only when no flash is running, so back-to-back kills restore what was there before the first.
-        _restore ??= Restorable(await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken));
-        await PostAsync(Solid(rule.Color, rule.Effect), cancellationToken);
+        var slot = Controllers.GetOrAdd(Url, _ => new());
+        int flash;
+        bool save;
+        lock (slot) { flash = ++slot.Latest; save = slot.Restore is null; }
+        // Scheduled first: this flash replaced the restore of the one before, even if reading or sending fails.
+        var sent = new TaskCompletionSource();
         _ = Task.Run(async () =>
         {
+            // From when the flash arrived: a slow answer must not let the restore overtake it.
+            await sent.Task;
             await Task.Delay(TimeSpan.FromSeconds(rule.DurationSeconds));
-            if (flash != Volatile.Read(ref _flash) || _restore is not { } restore) return; // a newer flash restores
+            JsonNode? restore;
+            lock (slot)
+            {
+                if (flash != slot.Latest) return; // a newer flash restores
+                restore = slot.Restore;
+            }
+            if (restore is null) return;
             try
             {
                 await PostAsync(restore.AsObject(), CancellationToken.None);
@@ -102,9 +120,24 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             }
             finally
             {
-                _restore = null;
+                // A flash that started meanwhile still needs the saved state.
+                lock (slot) if (flash == slot.Latest) slot.Restore = null;
             }
         });
+        try
+        {
+            // Save the state only when no flash is running, so back-to-back kills restore what was there before the first.
+            if (save)
+            {
+                var state = Restorable(await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken));
+                lock (slot) slot.Restore ??= state;
+            }
+            await PostAsync(Solid(rule.Color, rule.Effect), cancellationToken);
+        }
+        finally
+        {
+            sent.SetResult();
+        }
     }
 
     // The parts of a state that a flash changes: power, brightness, preset and each segment's colours and effect.

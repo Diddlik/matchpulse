@@ -36,8 +36,15 @@ public sealed class HueException(int? type, string message) : Exception(message)
 /// </summary>
 public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink, Exception?>? later = null) : IEventSink
 {
-    readonly Dictionary<string, JsonObject> _restore = []; // light id → its state before the running flash
-    int _flash;                                             // which flash may restore
+    // Per bridge, not per sink: sinks are rebuilt on every settings change and the ▶ button makes its own, and a
+    // flash that saved another flash's colours as "before" would leave the lights blinking.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Flashing> Bridges = new(StringComparer.OrdinalIgnoreCase);
+
+    sealed class Flashing
+    {
+        public readonly Dictionary<string, JsonObject> Restore = []; // light id → its state before the running flash
+        public int Latest;                                           // which flash may restore
+    }
 
     public HueBridge Bridge => bridge;
 
@@ -97,23 +104,21 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
 
     async Task FlashAsync(HueRule rule, CancellationToken cancellationToken)
     {
-        var flash = Interlocked.Increment(ref _flash);
-        var ids = (await GetAsync($"groups/{rule.Group}", cancellationToken))["lights"]?.AsArray().Select(l => (string)l!).ToHashSet() ?? [];
-        var lights = (await GetAsync("lights", cancellationToken)).AsObject();
-        // Keep the state from before the first of back-to-back flashes.
-        lock (_restore)
-            foreach (var (id, light) in lights.Where(l => ids.Contains(l.Key)))
-                _restore.TryAdd(id, Restorable(light?["state"]));
-        await PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, rule.Effect), cancellationToken);
+        var slot = Bridges.GetOrAdd(BaseUrl(bridge.Host), _ => new());
+        int flash;
+        lock (slot) flash = ++slot.Latest;
+        // Scheduled first: this flash replaced the restore of the one before, even if reading or sending fails.
+        var sent = new TaskCompletionSource();
         _ = Task.Run(async () =>
         {
+            // From when the flash arrived: a slow answer must not let the restore overtake it.
+            await sent.Task;
             await Task.Delay(TimeSpan.FromSeconds(rule.DurationSeconds));
-            if (flash != Volatile.Read(ref _flash)) return; // a newer flash restores
             KeyValuePair<string, JsonObject>[] restore;
-            lock (_restore)
+            lock (slot)
             {
-                restore = [.. _restore];
-                _restore.Clear();
+                if (flash != slot.Latest) return; // a newer flash restores
+                restore = [.. slot.Restore];
             }
             try
             {
@@ -124,7 +129,26 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             {
                 later?.Invoke(this, e);
             }
+            finally
+            {
+                // A flash that started meanwhile still needs the saved states.
+                lock (slot) if (flash == slot.Latest) slot.Restore.Clear();
+            }
         });
+        try
+        {
+            var ids = (await GetAsync($"groups/{rule.Group}", cancellationToken))["lights"]?.AsArray().Select(l => (string)l!).ToHashSet() ?? [];
+            var lights = (await GetAsync("lights", cancellationToken)).AsObject();
+            // Keep the state from before the first of back-to-back flashes.
+            lock (slot)
+                foreach (var (id, light) in lights.Where(l => ids.Contains(l.Key)))
+                    slot.Restore.TryAdd(id, Restorable(light?["state"]));
+            await PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, rule.Effect), cancellationToken);
+        }
+        finally
+        {
+            sent.SetResult();
+        }
     }
 
     // Power, brightness and colour in the light's own colour mode; on and off in the same command, so an off light

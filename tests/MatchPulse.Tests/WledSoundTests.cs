@@ -46,6 +46,24 @@ public sealed class WledSoundTests
     }
 
     [Fact]
+    public async Task A_flash_from_a_new_sink_during_a_flash_still_restores_the_lights_from_before()
+    {
+        // Sinks are rebuilt on every settings change, and the ▶ button makes its own.
+        var controller = new Controller();
+        var later = new List<Exception?>();
+        WledSink Sink() => new(new HttpClient(controller), Wled(new WledRule("r1", "kill", "flash", DurationSeconds: 0.3)), (_, e) => later.Add(e));
+
+        await Sink().SendAsync(Event("kill"), default);
+        await Sink().SendAsync(Event("kill"), default);
+        for (var i = 0; i < 100 && later.Count == 0; i++) await Task.Delay(20);
+        await Task.Delay(400);
+
+        Assert.Equal(1, controller.StateReads);
+        Assert.Single(later);
+        Assert.Equal(80, (int)controller.Posted.Last()["bri"]!);
+    }
+
+    [Fact]
     public async Task Preset_and_off_and_events_without_a_rule()
     {
         var controller = new Controller();

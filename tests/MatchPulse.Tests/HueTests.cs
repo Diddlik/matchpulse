@@ -33,6 +33,23 @@ public sealed class HueTests
     }
 
     [Fact]
+    public async Task A_flash_from_a_new_sink_during_a_flash_still_restores_the_lights_from_before()
+    {
+        // Sinks are rebuilt on every settings change, and the ▶ button makes its own.
+        var bridge = new FakeBridge();
+        var later = new List<Exception?>();
+        HueSink Sink() => new(new HttpClient(bridge), Bridge(new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.3)), (_, e) => later.Add(e));
+
+        await Sink().SendAsync(Event("kill"), default);
+        await Sink().SendAsync(Event("kill"), default);
+        for (var i = 0; i < 100 && later.Count == 0; i++) await Task.Delay(20);
+        await Task.Delay(400);
+
+        Assert.Single(later);
+        Assert.Equal(120, (int)bridge.Put.Last(p => p.Path == "lights/1/state").Body["bri"]!);
+    }
+
+    [Fact]
     public async Task Scene_and_off_and_events_without_a_rule()
     {
         var bridge = new FakeBridge();
@@ -81,6 +98,7 @@ public sealed class HueTests
     {
         public bool LinkPressed { get; init; }
         public List<(string Path, JsonNode Body)> Put { get; } = [];
+        bool _flashing; // light 1 shows the flash until it is restored
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -92,7 +110,10 @@ public sealed class HueTests
             {
                 Assert.NotNull(request.Content!.Headers.ContentLength);
                 var body = JsonNode.Parse(await request.Content.ReadAsStringAsync(cancellationToken))!;
-                lock (Put) Put.Add((url["http://192.168.1.60/api/key/".Length..], body));
+                var path = url["http://192.168.1.60/api/key/".Length..];
+                lock (Put) Put.Add((path, body));
+                if (path == "groups/1/action" && body["alert"] is not null) _flashing = true;
+                if (path == "lights/1/state") _flashing = false;
                 return Json("""[{"success":{}}]""");
             }
             return Json(url[url.IndexOf("/api", StringComparison.Ordinal)..] switch
@@ -101,7 +122,7 @@ public sealed class HueTests
                 "/api/key/groups/1" => """{"name":"Desk","lights":["1","2"],"type":"Room"}""",
                 "/api/key/groups" => """{"1":{"name":"Desk","type":"Room"},"2":{"name":"Living","type":"Room"},"3":{"name":"Entertainment","type":"Entertainment"}}""",
                 "/api/key/scenes" => """{"abc":{"name":"Bright","group":"1"},"x":{"name":"Old","type":"LightScene"}}""",
-                "/api/key/lights" => """{"1":{"state":{"on":true,"bri":120,"ct":366,"xy":[0.4,0.4],"colormode":"ct"}},"2":{"state":{"on":false,"bri":254,"xy":[0.3,0.3],"colormode":"xy"}},"3":{"state":{"on":true,"bri":1}}}""",
+                "/api/key/lights" => """{"1":{"state":{"on":true,"bri":""" + (_flashing ? 254 : 120) + ""","ct":366,"xy":[0.4,0.4],"colormode":"ct"}},"2":{"state":{"on":false,"bri":254,"xy":[0.3,0.3],"colormode":"xy"}},"3":{"state":{"on":true,"bri":1}}}""",
                 var other => throw new InvalidOperationException(other),
             });
         }
