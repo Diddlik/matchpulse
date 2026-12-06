@@ -44,6 +44,10 @@ public sealed class MatchDetector
     readonly Hysteresis _mpHud = new(Cue.MpScoreBlue.K);
     readonly Hysteresis _victory = new(Cue.EndVictory.K);
     readonly Hysteresis _defeat = new(Cue.EndDefeat.K);
+    // The in-match HUD shows through the REDSEC end screen: no Match starts while it shows or shortly after
+    // (2026-12-06 23:23:55: three Matches of 0.5 s after a victory).
+    static readonly TimeSpan EndScreenQuiet = TimeSpan.FromSeconds(10);
+    DateTimeOffset? _endScreenSeenAt;
 
     // Kill Badges currently confirmed in the Score Popup, and the runs of checks showing more or fewer than that.
     // Fewer must persist longer, so a badge missed on a bright background for a check or two is not counted again.
@@ -126,7 +130,8 @@ public sealed class MatchDetector
 
         if (_matchId is null)
         {
-            var redsecStart = _hud.Update(hud, frame.Timestamp);
+            if (hud && RedsecEndScreen(frame.Image)) _endScreenSeenAt = frame.Timestamp;
+            var redsecStart = _hud.Update(hud && !(frame.Timestamp - _endScreenSeenAt < EndScreenQuiet), frame.Timestamp);
             var mpStart = _mpHud.Update(mpHud, frame.Timestamp);
             if ((redsecStart ?? mpStart) is { } startedAt)
             {
@@ -197,6 +202,7 @@ public sealed class MatchDetector
         if ((victory ?? defeat) is { } endedAt)
         {
             _log.LogInformation("Cue {Cue} seen at {At:O}", _multiplayerMatch ? (victory is null ? "mp_end_red_emblem" : "mp_end_blue_emblem") : (victory is null ? Cue.EndDefeat : Cue.EndVictory).Name, endedAt);
+            if (!_multiplayerMatch) _endScreenSeenAt = frame.Timestamp;
             return EndMatch(endedAt, victory is null ? "defeat" : "victory", "end_screen");
         }
         if (frame.Timestamp - _hudSeenAt > _hudLostAfter)
@@ -206,6 +212,10 @@ public sealed class MatchDetector
         }
         return null;
     }
+
+    bool RedsecEndScreen(Mat image) =>
+        MaskScore(image, Cue.EndVictory, VictoryGold, _endVictory) >= Cue.EndVictory.Threshold
+        || MaskScore(image, Cue.EndDefeat, DefeatRed, _endDefeat) >= Cue.EndDefeat.Threshold;
 
     void Kills(Frame frame, List<GameEvent> events)
     {

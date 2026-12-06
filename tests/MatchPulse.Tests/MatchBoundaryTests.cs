@@ -102,6 +102,17 @@ public class MatchBoundaryTests
         Assert.Equal(1, kill.Sequence);
     }
 
+    [Fact]
+    public void In_match_HUD_through_the_victory_screen_does_not_start_another_Match()
+    {
+        // 2026-12-06 23:23:55: the HUD showed through the victory screen and started three Matches of 0.5 s.
+        var events = Run(new MatchDetector(), Hud(10), Victory(10), Hud(5), NoHud(20), Hud(10));
+
+        Assert.Equal(["match_started", "match_ended", "match_started"], events.Select(e => e.Type));
+        Assert.Equal("victory", events[1].Data["result"]);
+        Assert.Equal(Start.AddSeconds(45), events[2].OccurredAt);
+    }
+
     static List<GameEvent> Run(MatchDetector detector, params Mat[][] segments)
     {
         var i = 0;
@@ -111,6 +122,14 @@ public class MatchBoundaryTests
     static Mat[] Hud(int checks) => Enumerable.Repeat(Frame(hud: true), checks).ToArray();
 
     static Mat[] NoHud(int checks) => Enumerable.Repeat(Frame(hud: false), checks).ToArray();
+
+    static Mat[] Victory(int checks)
+    {
+        var frame = Frame(hud: true);
+        using var emblem = Cv2.ImRead(Path.Combine(Cues, "end_victory.png"));
+        emblem.CopyTo(frame[new Rect(1110, 315, emblem.Width, emblem.Height)]);
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
 
     static Mat Frame(bool hud)
     {

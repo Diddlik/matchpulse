@@ -830,9 +830,6 @@ public sealed class UiHub : IEventSink
     /// <summary>The stream overlay (re)started: null when it listens.</summary>
     public void OverlayResult(Exception? error) => PluginResult("overlay", error);
 
-    /// <summary>A highlight video was written.</summary>
-    public void ReelSaved(string path) => Logged(DateTimeOffset.Now, LogLevel.Information, $"Highlight video {path}");
-
     // ---------- JSON shapes ----------
 
     JsonObject State()

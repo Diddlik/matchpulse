@@ -20,7 +20,8 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     public ObsSettings Settings => settings;
 
     readonly Lock _lock = new();
-    readonly List<HighlightReel.Replay> _replays = []; // saved in this Match
+    // Per Match: the next Match may start before a highlight video has taken its replays (2026-12-06 23:23:55).
+    readonly Dictionary<string, List<HighlightReel.Replay>> _replays = [];
 
     const int ReplayBufferOff = 501; // OBS: OutputNotRunning
 
@@ -31,7 +32,6 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         var delayedReplays = rules.Where(r => r.DelaySeconds > 0)
             .Select(rule => (rule, task: Later(TimeSpan.FromSeconds(rule.DelaySeconds), session => RunAsync(session, rule, gameEvent), rule.Action == "save_replay")))
             .Where(x => x.rule.Action == "save_replay").Select(x => x.task).ToList();
-        if (gameEvent.Type == "match_started") lock (_lock) _replays.Clear();
         try { await RunNowAsync(rules.Where(r => r.DelaySeconds <= 0).ToList(), gameEvent, cancellationToken); }
         finally { if (gameEvent is { Type: "match_ended", MatchId: { } matchId }) Reel(gameEvent, matchId, delayedReplays); }
     }
@@ -102,7 +102,12 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                 if (rule.Param is "" && !settings.HighlightReel) break;
                 var saved = await obs.WaitForReplayAsync();
                 if (rule.Param is not "") saved = RenameReplay(saved, ObsTemplate.Fill(rule.Param, e));
-                if (settings.HighlightReel && e.MatchId is not null) lock (_lock) _replays.Add(new(saved, DateTimeOffset.Now));
+                if (settings.HighlightReel && e.MatchId is { } match)
+                    lock (_lock)
+                    {
+                        if (!_replays.TryGetValue(match, out var list)) _replays[match] = list = [];
+                        list.Add(new(saved, DateTimeOffset.Now));
+                    }
                 break;
             case "switch_scene": await obs.RequestAsync("SetCurrentProgramScene", new JsonObject { ["sceneName"] = rule.Param }); break;
             case "set_text":
@@ -154,15 +159,15 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     {
         if (!settings.HighlightReel)
         {
-            lock (_lock) _replays.Clear();
+            lock (_lock) _replays.Remove(matchId);
             return;
         }
         _ = Task.Run(async () =>
         {
             await Task.WhenAll(delayedReplays); // they report their own errors
-            List<HighlightReel.Replay> replays;
-            lock (_lock) { replays = [.. _replays]; _replays.Clear(); }
-            if (replays.Count == 0) return;
+            List<HighlightReel.Replay>? replays;
+            lock (_lock) _replays.Remove(matchId, out replays);
+            if (replays is null) return;
             try
             {
                 reelSaved?.Invoke(await HighlightReel.BuildAsync(replays, settings.ClipSeconds, ended.OccurredAt, matchId, ObsTemplate.Fill(settings.ReelFolder, ended)));

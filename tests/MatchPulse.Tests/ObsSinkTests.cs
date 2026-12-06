@@ -103,6 +103,30 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
+    public async Task Next_Match_starting_at_once_does_not_take_the_replays_of_the_highlight_video()
+    {
+        // 2026-12-06 23:23:55: the next match_started cleared the replays before the highlight video took them.
+        var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
+        try
+        {
+            _obs.ReplayPath = Path.Combine(folder, "Replay 2026-11-23 20-00-01.mkv");
+            File.WriteAllText(_obs.ReplayPath, "");
+            var later = new List<Exception?>();
+            var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay")) with { HighlightReel = true }, (_, e) => { lock (later) later.Add(e); });
+
+            await sink.SendAsync(Event("kill", sequence: 2), default);
+            await sink.SendAsync(Event("match_ended", sequence: 3), default);
+            await sink.SendAsync(new GameEvent("match_started", "m2", 1, Start, new Dictionary<string, string>()), default);
+            // Only the highlight video reports here (no delayed rules): built, or failed on the empty file, but attempted.
+            await Until(() => later.Count == 1);
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
     public async Task Rules_for_the_Game_Event_run_as_OBS_requests_after_authenticating()
     {
         var sink = new ObsSink(Settings("secret",

@@ -89,7 +89,14 @@ sealed class TrayApp : ApplicationContext
     /// <summary>The Event Dispatcher; its Event Sinks are replaced when settings are saved.</summary>
     public EventDispatcher Dispatcher { get; }
 
-    IEnumerable<IEventSink> Sinks() => [Status, _hub, _overlay, .. Program.Sinks(Config, _http, _hub.Delivered, _hub.ReelSaved)];
+    IEnumerable<IEventSink> Sinks() => [Status, _hub, _overlay, .. Program.Sinks(Config, _http, Later, path => _log.LogInformation("Highlight video {Path}", path))];
+
+    // Results of delayed rules and highlight videos: the Event Dispatcher does not see them, so they are logged here.
+    void Later(IEventSink sink, Exception? error)
+    {
+        if (error is not null) _log.LogWarning(error, "Event Sink {Sink} failed later", sink);
+        _hub.Delivered(sink, error);
+    }
 
     // Called by the UiHub on a worker thread; throws InvalidDataException for invalid settings.
     void Apply(Config config)
