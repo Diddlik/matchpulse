@@ -55,7 +55,9 @@
                      { id: 'h2r', event: 'match_ended', action: 'scene', group: '0', color: '#FF0000', effect: 'solid', durationSeconds: 1.5, scene: 'abc' } ] } ] },
       { id: 'sound', enabled: true, status: 'ready', lastError: null, config: {},
         rules: [ { id: 's1', event: 'kill', sound: 'ding', volume: 70 }, { id: 's2', event: 'death', sound: 'low', volume: 60 } ] },
-      { id: 'overlay', enabled: true, status: 'ready', lastError: null, config: { port: 4466, url: 'http://localhost:4466/' } }
+      { id: 'overlay', enabled: true, status: 'ready', lastError: null, config: { port: 4466, url: 'http://localhost:4466/' } },
+      { id: 'matchnote', enabled: false, status: 'disconnected', lastError: null, config: { monitor: 'auto', width: 280, fontSize: 14, opacity: 0.9 },
+        monitors: [ { id: '\\\\.\\DISPLAY1', number: 1, width: 2560, height: 1440, primary: true }, { id: '\\\\.\\DISPLAY2', number: 2, width: 1920, height: 1080, primary: false } ] }
 
     ],
     settings: {

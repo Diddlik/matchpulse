@@ -45,7 +45,8 @@
     wled: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
     hue: 'M12 2v2M4.9 4.9l1.4 1.4M2 12h2M19.1 4.9l-1.4 1.4M22 12h-2M9 20h6M10 23h4M12 7a5 5 0 0 0-3 9c.6.5 1 1 1 2h4c0-1 .4-1.5 1-2a5 5 0 0 0-3-9z',
     sound: 'M4 9h4l5-4v14l-5-4H4zM16.5 9a4 4 0 0 1 0 6',
-    overlay: 'M3 5h18v14H3zM6 8h5v3H6zM14 15h4'
+    overlay: 'M3 5h18v14H3zM6 8h5v3H6zM14 15h4',
+    matchnote: 'M2 4h20v13H2zM8 21h8M12 17v4M13 7h6v4h-6z'
   };
   const icon = (name, size) => `<svg width="${size || 18}" height="${size || 18}" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   const X_ICON = '<svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1.4"/></svg>';
@@ -361,6 +362,22 @@
               </div>
               ${p.enabled && p.status === 'error' ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(p.lastError || '')}</div>` : ''}
               <span class="small muted">${esc(t('ov_hint'))}</span>
+            </div>` : p.id === 'matchnote' ? `
+            <div class="stack" style="gap:12px">
+              <span class="small muted">${esc(t('mn_intro'))}</span>
+              <label class="field" style="max-width:380px"><span>${esc(t('mn_monitor'))}</span><select class="select" data-change="mn" data-key="monitor">
+                <option value="auto">${esc(t('mn_auto'))}</option>
+                ${p.monitors.map((m) => `<option value="${esc(m.id)}" ${p.config.monitor === m.id ? 'selected' : ''}>${esc(t(m.primary ? 'mn_monitor_primary' : 'mn_monitor_n', { n: m.number, w: m.width, h: m.height }))}</option>`).join('')}
+                ${p.config.monitor !== 'auto' && !p.monitors.some((m) => m.id === p.config.monitor) ? `<option value="${esc(p.config.monitor)}" selected>${esc(t('mn_missing'))}</option>` : ''}
+              </select></label>
+              ${[['width', 200, 600, 10, p.config.width, ' px'], ['fontSize', 10, 32, 1, p.config.fontSize, ' pt'], ['opacity', 30, 100, 5, Math.round(p.config.opacity * 100), ' %']].map(([k, min, max, step, v, unit]) => `
+              <label class="row-flex" style="gap:10px"><span style="flex:0 0 140px">${esc(t('mn_' + k))}</span>
+                <input class="range" type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-input="mnLive" data-change="mn" data-key="${k}" data-unit="${unit}" style="width:200px">
+                <span class="num" style="width:60px;text-align:right;font-weight:600" id="mn-${k}">${v}${unit}</span></label>`).join('')}
+              <div class="row-flex" style="gap:10px">${S.notePreview
+                ? `<button type="button" class="btn primary" data-act="noteDone">${esc(t('mn_done'))}</button><span class="small muted">${esc(t('mn_drag'))}</span>`
+                : `<button type="button" class="btn" data-act="notePreview">${esc(t('mn_position'))}</button>`}</div>
+              <div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('mn_fullscreen'))}</span></div>
             </div>` : p.devices ? (() => { const d = wlDev(p); const hue = p.id === 'hue'; return `
             <div class="stack" style="gap:12px">
               <div class="row-flex"><h3 class="grow">${esc(t(hue ? 'hu_devices' : 'wl_devices'))}</h3><button type="button" class="btn s" data-act="addWlDev">${esc(t(hue ? 'hu_add_device' : 'wl_add_device'))}</button></div>
@@ -435,7 +452,7 @@
               </div>
               <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.restoreOnExit ? 'checked' : ''} data-change="restoreOnExit"><span>${esc(t('au_restore'))}</span></label>
             </div>`}
-          ${p.id === 'mqtt' || p.id === 'homeassistant' || p.id === 'overlay' || (p.devices && !wlDev(p)) ? `<span class="small muted">${esc(t('pl_apply'))}</span>` : `<div class="stack" style="gap:10px;padding-top:16px;border-top:1px solid var(--border)">
+          ${p.id === 'mqtt' || p.id === 'homeassistant' || p.id === 'overlay' || p.id === 'matchnote' || (p.devices && !wlDev(p)) ? `<span class="small muted">${esc(t('pl_apply'))}</span>` : `<div class="stack" style="gap:10px;padding-top:16px;border-top:1px solid var(--border)">
             <div class="row-flex"><h3 class="grow">${esc(p.devices ? t('wl_rules_of', { n: wlDev(p).name || wlDev(p).host || t('pl_' + p.id) }) : t('pl_rules'))}</h3><button type="button" class="btn s" data-act="addRule">${esc(t('pl_add_rule'))}</button></div>
             ${rulesOf(p).map((r) => `
               <div class="rule">
@@ -715,7 +732,9 @@
     openReleasePage: () => B.send('openReleasePage'),
     disableMpo: () => B.send('disableMpo'),
     copyLog: () => { B.send('copyLog'); toast(t('copy_log_done')); },
-    refreshLog: () => { S.log = S.log.concat(S.pending); S.pending = []; }
+    refreshLog: () => { S.log = S.log.concat(S.pending); S.pending = []; },
+    notePreview: () => { S.notePreview = true; B.send('matchNotePreview'); },
+    noteDone: () => { S.notePreview = false; B.send('matchNoteDone'); }
   };
   const CHG = {
     draft: (v, el) => setDraft(el.dataset.key, v),
@@ -735,6 +754,7 @@
     obsReel: (v, el) => editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsClip: (v) => editPlug((p) => { p.config.clipSeconds = Math.min(60, Math.max(3, Number(v) || 10)); }, 'obs'),
+    mn: (v, el) => editPlug((p) => { const k = el.dataset.key; p.config[k] = k === 'monitor' ? v : k === 'opacity' ? Number(v) / 100 : Number(v); }, 'matchnote'),
     ovPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; p.config.url = 'http://localhost:' + p.config.port + '/'; }, 'overlay'),
     mq: (v, el) => editPlug((p) => { p.config[el.dataset.key] = el.dataset.key === 'password' ? v : v.trim(); }, 'mqtt'),
     mqNum: (v, el) => editPlug((p) => { p.config[el.dataset.key] = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'mqtt'),
@@ -764,7 +784,8 @@
     addTarget: (v) => { S.addTarget = v; },
     newApp: (v) => { S.newApp = v; },
     rateLive: (v) => { $('rate-val').textContent = v; },
-    appVolLive: (v, el) => { $('vol-' + el.dataset.idx).textContent = v + ' %'; }
+    appVolLive: (v, el) => { $('vol-' + el.dataset.idx).textContent = v + ' %'; },
+    mnLive: (v, el) => { $('mn-' + el.dataset.key).textContent = v + el.dataset.unit; }
   };
 
   document.addEventListener('click', (e) => {

@@ -20,6 +20,31 @@ public class ConfigTests
     }
 
     [Fact]
+    public void Match_Note_is_off_by_default_at_the_top_right_of_the_automatic_monitor()
+    {
+        var note = Config.LoadOrDefault(_path).MatchNote;
+
+        Assert.False(note.Enabled);
+        Assert.Equal("auto", note.Monitor);
+        Assert.Equal(280, note.Width);
+        Assert.Equal(14, note.FontSize);
+        Assert.Equal(0.9, note.Opacity);
+        Assert.True(note.X > 0.9 && note.Y < 0.1);
+    }
+
+    [Fact]
+    public void Match_Note_values_out_of_range_are_clamped_when_loaded()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+        File.WriteAllText(_path, """{ "webhooks": [], "matchNote": { "enabled": true, "monitor": null, "x": 1.5, "y": -1, "width": 2000, "fontSize": 4, "opacity": 0.1 } }""");
+
+        var note = Config.Load(_path).MatchNote;
+
+        Assert.Equal(("auto", 1.0, 0.0, 600, 10, 0.3), (note.Monitor, note.X, note.Y, note.Width, note.FontSize, note.Opacity));
+        Assert.Equal((200, 32, 1.0), (new MatchNoteSettings(Width: 10, FontSize: 99, Opacity: 3).Width, new MatchNoteSettings(FontSize: 99).FontSize, new MatchNoteSettings(Opacity: 3).Opacity));
+    }
+
+    [Fact]
     public void Missing_config_file_gives_defaults()
     {
         var config = Config.LoadOrDefault(_path);

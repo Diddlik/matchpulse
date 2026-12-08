@@ -72,6 +72,20 @@ public sealed class UiHub : IEventSink
     }
     UpdateService? _updates;
 
+    /// <summary>The connected monitors, for the Match Note's monitor list; set by the tray app.</summary>
+    public Func<IReadOnlyList<NoteMonitor>> Monitors { get; set; } = () => [];
+
+    /// <summary>The window asks to show (true) or close (false) the draggable Match Note preview.</summary>
+    public event Action<bool>? MatchNotePreview;
+
+    (double X, double Y)? _notePosition; // where the preview was dragged, saved by matchNoteDone
+
+    /// <summary>The Match Note preview was dragged to <paramref name="x"/>, <paramref name="y"/> (fractions of the monitor).</summary>
+    public void MatchNoteMoved(double x, double y)
+    {
+        lock (_lock) _notePosition = (x, y);
+    }
+
     /// <summary>A message for the window: type and payload.</summary>
     public event Action<string, JsonNode?>? Post;
 
@@ -268,6 +282,17 @@ public sealed class UiHub : IEventSink
             case "testPlugin" when (string?)payload!["id"] == "hue": _ = TestHueAsync((string?)payload["device"]); break;
             case "pairHue": _ = PairHueAsync((string?)payload!["device"]); break;
             case "savePlugin" when (string?)payload!["id"] == "overlay": Apply(_config() with { Overlay = OverlayFrom(payload!.AsObject()) }); break;
+            case "savePlugin" when (string?)payload!["id"] == "matchnote": Apply(_config() with { MatchNote = MatchNoteFrom(payload!.AsObject(), _config().MatchNote) }); break;
+            case "matchNotePreview":
+                lock (_lock) _notePosition = null;
+                MatchNotePreview?.Invoke(true);
+                break;
+            case "matchNoteDone":
+                (double X, double Y)? position;
+                lock (_lock) position = _notePosition;
+                if (position is var (x, y)) Apply(_config() with { MatchNote = _config().MatchNote with { X = x, Y = y } });
+                MatchNotePreview?.Invoke(false);
+                break;
             case "savePlugin" when (string?)payload!["id"] == "sound": Apply(_config() with { Sound = SoundFrom(payload!.AsObject()) }); break;
             case "testRule": _ = TestRuleAsync((string?)payload!["id"], (string?)payload["ruleId"]); break;
             case "setActive": Apply(_config() with { Active = (bool?)payload!["active"] ?? true }); break;
@@ -307,7 +332,7 @@ public sealed class UiHub : IEventSink
                 ["hostProblems"] = Problems(),
                 ["events"] = new JsonArray([.. _events.Select(e => e.DeepClone())]),
                 ["sinks"] = Sinks(config),
-                ["plugins"] = new JsonArray(Obs(config.Obs), Mqtt(config.Mqtt), HomeAssistantPlugin(config), Wled(config.Wled), Hue(config.Hue), SoundPlugin(config.Sound), OverlayPlugin(config.Overlay)),
+                ["plugins"] = new JsonArray(Obs(config.Obs), Mqtt(config.Mqtt), HomeAssistantPlugin(config), Wled(config.Wled), Hue(config.Hue), SoundPlugin(config.Sound), OverlayPlugin(config.Overlay), MatchNotePlugin(config.MatchNote)),
                 ["settings"] = Settings(config),
                 ["highlights"] = Highlights(),
                 ["diagnostics"] = Diagnostics(),
@@ -826,6 +851,25 @@ public sealed class UiHub : IEventSink
     }
 
     public static OverlaySettings OverlayFrom(JsonObject p) => new((bool?)p["enabled"] ?? false, (int?)p["config"]!["port"] ?? 0);
+
+    JsonObject MatchNotePlugin(MatchNoteSettings n) => new()
+    {
+        ["id"] = "matchnote",
+        ["enabled"] = n.Enabled,
+        ["status"] = n.Enabled ? "ready" : "disconnected",
+        ["lastError"] = null,
+        ["config"] = new JsonObject { ["monitor"] = n.Monitor, ["width"] = n.Width, ["fontSize"] = n.FontSize, ["opacity"] = n.Opacity },
+        ["monitors"] = new JsonArray([.. Monitors().Select((m, i) => (JsonNode)new JsonObject
+            { ["id"] = m.Id, ["number"] = i + 1, ["width"] = m.Bounds.Width, ["height"] = m.Bounds.Height, ["primary"] = m.Primary })]),
+    };
+
+    /// <summary>The Match Note from the window; the position is set only by the preview, so it is kept from <paramref name="current"/>.</summary>
+    public static MatchNoteSettings MatchNoteFrom(JsonObject p, MatchNoteSettings current)
+    {
+        var c = p["config"]!;
+        return new((bool?)p["enabled"] ?? false, (string?)c["monitor"], current.X, current.Y,
+            (int?)c["width"] ?? 280, (int?)c["fontSize"] ?? 14, (double?)c["opacity"] ?? 0.9);
+    }
 
     /// <summary>The stream overlay (re)started: null when it listens.</summary>
     public void OverlayResult(Exception? error) => PluginResult("overlay", error);

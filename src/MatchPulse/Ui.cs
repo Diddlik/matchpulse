@@ -31,6 +31,10 @@ static class Ui
         [nameof(TrayState.GameNotRunning)] = ("Spiel läuft nicht", "Game not running"),
         [nameof(TrayState.GameRunning)] = ("Spiel läuft", "Game running"),
         [nameof(TrayState.MatchRunning)] = ("Match läuft", "Match running"),
+        ["MatchEnded"] = ("Match beendet", "Match ended"),
+        ["Victory"] = ("Sieg", "Victory"),
+        ["Defeat"] = ("Niederlage", "Defeat"),
+        ["Kills"] = ("Kills", "Kills"),
     };
 
     public static string T(string language, string key) => language == "de" ? Texts[key].De : Texts[key].En;

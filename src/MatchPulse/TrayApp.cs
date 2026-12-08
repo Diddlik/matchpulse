@@ -30,6 +30,9 @@ sealed class TrayApp : ApplicationContext
     readonly SynchronizationContext _ui;
     readonly UiHub _hub;
     readonly OverlayServer _overlay = new();
+    readonly MatchNote _note = new();
+    MatchNoteForm? _noteForm, _notePreview;
+    MatchNoteView? _noteView; // what the Match Note shows, null when hidden
     readonly CancellationTokenSource _stop = new();
     readonly Thread _watcher;
     MainWindow? _window, _liveWindow;
@@ -43,6 +46,9 @@ sealed class TrayApp : ApplicationContext
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _hub = new UiHub(() => Config, Apply, c => Program.Sinks(c, _http), Path.GetDirectoryName(configPath)!);
         _hub.WindowRequested += page => _ui.Post(_ => ShowLiveWindow(), null);
+        _hub.Monitors = Monitors;
+        _hub.MatchNotePreview += open => _ui.Post(_ => ShowNotePreview(open), null);
+        _note.Changed += view => _ui.Post(_ => ShowNote(view), null);
         _hub.CopyRequested += text => _ui.Post(_ => { if (text != "") Clipboard.SetText(text); }, null); // the clipboard needs the UI (STA) thread
         file.Written += _hub.Logged;
         try
@@ -89,7 +95,7 @@ sealed class TrayApp : ApplicationContext
     /// <summary>The Event Dispatcher; its Event Sinks are replaced when settings are saved.</summary>
     public EventDispatcher Dispatcher { get; }
 
-    IEnumerable<IEventSink> Sinks() => [Status, _hub, _overlay, .. Program.Sinks(Config, _http, Later, path => _log.LogInformation("Highlight video {Path}", path))];
+    IEnumerable<IEventSink> Sinks() => [Status, _hub, _overlay, _note, .. Program.Sinks(Config, _http, Later, path => _log.LogInformation("Highlight video {Path}", path))];
 
     // Results of delayed rules and highlight videos: the Event Dispatcher does not see them, so they are logged here.
     void Later(IEventSink sink, Exception? error)
@@ -103,11 +109,17 @@ sealed class TrayApp : ApplicationContext
     {
         config.Save(_configPath);
         var before = Config;
+        if (!config.Active) _note.Pause(); // before the Game Watcher sees it and ends the Match
         Config = config;
         _ui.Post(_ =>
         {
             if (before.Active != config.Active) ShowActive();
             if (before.ToggleHotkey != config.ToggleHotkey) RegisterHotkey();
+            if (before.MatchNote != config.MatchNote || before.UiLanguage != config.UiLanguage || before.Theme != config.Theme)
+            {
+                ShowNote(_noteView);
+                if (_notePreview is { IsDisposed: false }) ShowNotePreview(true);
+            }
         }, null);
         _overlay.Configure(config.Overlay);
         Dispatcher.ReplaceSinks(Sinks());
@@ -234,6 +246,48 @@ sealed class TrayApp : ApplicationContext
         _liveWindow.Show();
     }
 
+    // The Match Note on the monitor the settings choose; hidden when off, paused or outside a Match.
+    void ShowNote(MatchNoteView? view)
+    {
+        _noteView = view;
+        if (view is null || !Config.MatchNote.Enabled || !Config.Active)
+        {
+            _noteForm?.Close();
+            return;
+        }
+        if (_noteForm is not { IsDisposed: false })
+        {
+            _noteForm = new MatchNoteForm(preview: false);
+            var form = _noteForm;
+            form.FormClosed += (_, _) => { if (_noteForm == form && _noteView?.Result is not null) _noteView = null; }; // faded out after the result
+        }
+        _noteForm.Show(view, Config, NoteMonitor());
+    }
+
+    // "Set position": a draggable Match Note with example content; "Done" in the window closes it.
+    void ShowNotePreview(bool open)
+    {
+        if (!open)
+        {
+            _notePreview?.Close();
+            return;
+        }
+        if (_notePreview is not { IsDisposed: false })
+        {
+            _notePreview = new MatchNoteForm(preview: true);
+            _notePreview.Moved += _hub.MatchNoteMoved;
+        }
+        _notePreview.Show(new MatchNoteView("RAPID ROYALE – TRIOS", "MIRAK-TAL: FLUSSUFER", 3, DateTimeOffset.Now.AddMinutes(-4), null), Config, NoteMonitor());
+    }
+
+    Rectangle NoteMonitor()
+    {
+        var game = GameWatcher.FindGameWindow();
+        return MatchNote.Choose(Monitors(), Config.MatchNote.Monitor, game == 0 ? null : Screen.FromHandle(game).DeviceName).Bounds;
+    }
+
+    static NoteMonitor[] Monitors() => [.. Screen.AllScreens.Select(s => new NoteMonitor(s.DeviceName, s.Bounds, s.Primary))];
+
     void Notify(string key, string page)
     {
         if (!Config.NotifyOnProblems) return;
@@ -277,6 +331,8 @@ sealed class TrayApp : ApplicationContext
         _hotkey?.Dispose();
         _window?.Close();
         _liveWindow?.Close();
+        _noteForm?.Close();
+        _notePreview?.Close();
         _tray.Visible = false;
         _tray.Dispose();
         _stop.Cancel();

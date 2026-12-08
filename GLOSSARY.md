@@ -16,6 +16,10 @@ _Avoid_: round, session, game
 The mode and map of a Match, as the lobby shows them top left before it starts (for example "RAPID ROYALE – TRIOS" and "MIRAK-TAL: FLUSSUFER"). Read with OCR; the Player corrects misread names in a list.
 _Avoid_: title, lobby name
 
+**Match Note**:
+The visible note about the running Match on one of the Player's monitors: Match Name, Kills, duration and, at the end, victory or defeat. By default on the second monitor, otherwise over the game.
+_Avoid_: overlay (that is the OBS page), toast, popup
+
 **Player**:
 The person running MatchPulse. Game Events are only about what the Player does or experiences.
 _Avoid_: user, me, self

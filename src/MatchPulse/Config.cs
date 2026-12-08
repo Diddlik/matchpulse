@@ -37,7 +37,8 @@ public sealed record Config(
     string ToggleHotkey = "Ctrl+Alt+M",
     IReadOnlyList<string>? MatchNames = null,
     string CaptureSource = "windows",
-    HueSettings? Hue = null)
+    HueSettings? Hue = null,
+    MatchNoteSettings? MatchNote = null)
 {
     public static readonly string DefaultPath =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MatchPulse", "config.json");
@@ -68,6 +69,8 @@ public sealed record Config(
     public SoundSettings Sound { get; init; } = Sound ?? new SoundSettings();
 
     public OverlaySettings Overlay { get; init; } = Overlay ?? new OverlaySettings();
+
+    public MatchNoteSettings MatchNote { get; init; } = MatchNote ?? new MatchNoteSettings();
 
     public static Config LoadOrDefault(string path) => File.Exists(path) ? Load(path) : new Config([]);
 
@@ -169,3 +172,17 @@ public sealed record MqttSettings(bool Enabled = false, string Host = "localhost
 
 /// <summary>Stream overlay: a local page for an OBS browser source (see <see cref="OverlayServer"/>).</summary>
 public sealed record OverlaySettings(bool Enabled = false, int Port = 4466);
+
+/// <summary>Match Note: the note about the running Match on one of the Player's monitors (see <see cref="MatchNote"/>).
+/// <see cref="Monitor"/>: <c>auto</c> or a monitor's device name. <see cref="X"/>, <see cref="Y"/>: position as a fraction
+/// (0-1) of the free space on the monitor, so it survives resolution changes. Values out of range are clamped.</summary>
+public sealed record MatchNoteSettings(bool Enabled = false, string? Monitor = "auto", double X = 0.98, double Y = 0.03,
+    int Width = 280, int FontSize = 14, double Opacity = 0.9)
+{
+    public string Monitor { get; init; } = string.IsNullOrWhiteSpace(Monitor) ? "auto" : Monitor;
+    public double X { get; init; } = Math.Clamp(X, 0, 1);
+    public double Y { get; init; } = Math.Clamp(Y, 0, 1);
+    public int Width { get; init; } = Math.Clamp(Width, 200, 600);
+    public int FontSize { get; init; } = Math.Clamp(FontSize, 10, 32);
+    public double Opacity { get; init; } = Math.Clamp(Opacity, 0.3, 1);
+}

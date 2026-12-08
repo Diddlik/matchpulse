@@ -90,6 +90,8 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `testPlugin` | `{ id }` (WLED und Hue: `{ id, device }`) |
 | `pairHue` | `{ device }`: koppelt die Hue Bridge, deren Knopf gerade gedrückt wurde |
 | `setLiveMonitor` | `{ enabled }` |
+| `matchNotePreview` | – (zeigt die Match-Notiz als verschiebbare Vorschau auf dem gewählten Monitor) |
+| `matchNoteDone` | – (speichert die Position der Vorschau und schließt sie) |
 | `askLivePreview` | – (jede Sekunde, solange das Live-Bild offen ist; ohne sie endet `livePreview` nach 3 s) |
 | `openLiveWindow`, `openDiagnosticsFolder`, `clearDiagnostics`, `disableMpo` | – |
 
@@ -120,6 +122,8 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
   "log": [ { "at": "…", "level": "INFO | EVENT | WARN | ERROR", "message": "…" } ]
 }
 ```
+
+Match-Notiz (`id: "matchnote"`, nach dem Stream-Overlay): `config: { monitor: "auto" | Gerätename, width: 200–600, fontSize: 10–32, opacity: 0.3–1 }`, dazu `monitors: [ { id, number, width, height, primary } ]` (die angeschlossenen Monitore). `savePlugin` ändert die Position nicht; die setzt nur `matchNoteDone`.
 
 Plugin-Aktionen: OBS `start_recording`, `stop_recording`, `save_replay`, `switch_scene` (`param` = Name der Szene). Audio `duck` (senkt die Programme auf ihre `volume` in Prozent), `restore`.
 

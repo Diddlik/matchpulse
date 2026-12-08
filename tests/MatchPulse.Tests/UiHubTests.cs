@@ -200,4 +200,55 @@ public sealed class UiHubTests : IDisposable
         Assert.Equal(["EVENT", "WARN"], snapshot["log"]!.AsArray().Select(l => (string?)l!["level"]));
         Assert.Equal(["capture_failed"], snapshot["hostProblems"]!.AsArray().Select(p => (string?)p));
     }
+
+    [Fact]
+    public void Match_Note_is_listed_after_the_stream_overlay_with_the_connected_monitors()
+    {
+        _hub.Monitors = () => [new NoteMonitor("DISPLAY1", new System.Drawing.Rectangle(0, 0, 2560, 1440), true), new NoteMonitor("DISPLAY2", new System.Drawing.Rectangle(2560, 0, 1920, 1080), false)];
+
+        var plugins = _hub.Snapshot()["plugins"]!.AsArray();
+        var note = plugins[^1]!;
+
+        Assert.Equal("overlay", (string?)plugins[^2]!["id"]);
+        Assert.Equal("matchnote", (string?)note["id"]);
+        Assert.False((bool?)note["enabled"]);
+        Assert.Equal(("auto", 280, 14, 0.9), ((string?)note["config"]!["monitor"], (int?)note["config"]!["width"], (int?)note["config"]!["fontSize"], (double?)note["config"]!["opacity"]));
+        Assert.Equal(["DISPLAY1", "DISPLAY2"], note["monitors"]!.AsArray().Select(m => (string?)m!["id"]));
+        Assert.Equal((2, 1920, 1080, false), ((int?)note["monitors"]![1]!["number"], (int?)note["monitors"]![1]!["width"], (int?)note["monitors"]![1]!["height"], (bool?)note["monitors"]![1]!["primary"]));
+    }
+
+    [Fact]
+    public void Saving_the_Match_Note_keeps_its_position()
+    {
+        _config = _config with { MatchNote = new MatchNoteSettings(X: 0.25, Y: 0.75) };
+
+        _hub.Receive("""{"type":"savePlugin","payload":{"id":"matchnote","enabled":true,"config":{"monitor":"DISPLAY2","width":400,"fontSize":20,"opacity":0.5}}}""");
+
+        Assert.Equal(new MatchNoteSettings(true, "DISPLAY2", 0.25, 0.75, 400, 20, 0.5), _config.MatchNote);
+    }
+
+    [Fact]
+    public void Set_position_opens_the_preview_and_Done_saves_where_it_was_dragged()
+    {
+        var preview = new List<bool>();
+        _hub.MatchNotePreview += preview.Add;
+
+        _hub.Receive("""{"type":"matchNotePreview","payload":null}""");
+        _hub.MatchNoteMoved(0.1, 0.6);
+        _hub.Receive("""{"type":"matchNoteDone","payload":null}""");
+
+        Assert.Equal([true, false], preview);
+        Assert.Equal((0.1, 0.6), (_config.MatchNote.X, _config.MatchNote.Y));
+    }
+
+    [Fact]
+    public void Done_without_dragging_keeps_the_position()
+    {
+        _config = _config with { MatchNote = new MatchNoteSettings(X: 0.25, Y: 0.75) };
+
+        _hub.Receive("""{"type":"matchNotePreview","payload":null}""");
+        _hub.Receive("""{"type":"matchNoteDone","payload":null}""");
+
+        Assert.Equal((0.25, 0.75), (_config.MatchNote.X, _config.MatchNote.Y));
+    }
 }

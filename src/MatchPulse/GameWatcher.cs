@@ -303,7 +303,7 @@ public static class GameWatcher
     }
 
     // MainWindowHandle enumerates top-level windows by process id; 0 while the game has no window yet.
-    static IntPtr FindGameWindow()
+    internal static IntPtr FindGameWindow()
     {
         var processes = Process.GetProcessesByName("bf6");
         try
