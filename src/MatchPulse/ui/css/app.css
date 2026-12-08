@@ -135,6 +135,8 @@ pre.json { margin: 0; padding: 16px; border-radius: var(--radius-m); background:
 /* Side by side (220 + 560 px), the menu stays put while the page scrolls. */
 @media (min-width: 800px) {
   .sidebar { position: sticky; top: 0; align-self: flex-start; height: 100vh; overflow-y: auto; }
+  /* Plugins: the settings of the chosen plugin stay put while the list scrolls; long settings scroll on their own. */
+  .pane-sticky { position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow-y: auto; }
 }
 
 @media (max-width: 640px) {

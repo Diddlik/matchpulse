@@ -328,7 +328,7 @@
               <label class="row-flex small" style="gap:8px;min-height:36px"><input class="check" type="checkbox" ${x.enabled ? 'checked' : ''} data-change="plugEnabled" data-id="${x.id}"><span>${esc(t('pl_enabled'))}</span></label>
             </div>
           </section>`; }).join('')}</div>
-        <section class="card" style="flex:3 1 520px;min-width:0;gap:18px">
+        <section class="card pane-sticky" style="flex:3 1 520px;min-width:0;gap:18px">
           <div class="row-flex"><h2 class="grow" style="font-size:18px">${esc(t('pl_' + p.id))}</h2><span class="status-text ${plugCls(s)}"><span class="dot"></span>${esc(psLabel(p.id, s))}</span></div>
           ${!p.enabled ? `<div class="notice row-flex"><span class="small" style="flex:1 1 260px">${esc(t('pl_off_note'))}</span><button type="button" class="btn s primary" data-act="plugOn" data-arg="${p.id}">${esc(t('turn_on'))}</button></div>` : ''}
           ${p.id === 'obs' ? `
