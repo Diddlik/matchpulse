@@ -3,8 +3,8 @@ using System.Globalization;
 
 namespace MatchPulse;
 
-/// <summary>What the Match Note shows: Match Name, Kills, start (for the duration) and, once ended, the result.</summary>
-public sealed record MatchNoteView(string? Mode, string? Map, int Kills, DateTimeOffset StartedAt, string? Result);
+/// <summary>What the Match Note shows: Match Name, Kills, start (for the duration) and, once ended, the result and end.</summary>
+public sealed record MatchNoteView(string? Mode, string? Map, int Kills, DateTimeOffset StartedAt, string? Result, DateTimeOffset? EndedAt = null);
 
 /// <summary>A connected monitor: its device name (the <see cref="MatchNoteSettings.Monitor"/> value) and bounds.</summary>
 public sealed record NoteMonitor(string Id, Rectangle Bounds, bool Primary);
@@ -35,7 +35,7 @@ public sealed class MatchNote : IEventSink
                     _view = _view with { Kills = kills };
                     break;
                 case "match_ended" when _view is { Result: null }:
-                    _view = _view with { Result = e.Data.GetValueOrDefault("result") ?? "" };
+                    _view = _view with { Result = e.Data.GetValueOrDefault("result") ?? "", EndedAt = e.OccurredAt };
                     break;
                 default:
                     return Task.CompletedTask;

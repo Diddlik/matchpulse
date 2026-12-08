@@ -34,6 +34,7 @@ public sealed class MatchNoteTests
 
         Assert.Equal([0, 1, 2, 2], _shown.Select(v => v!.Kills));
         Assert.Equal("victory", _shown[^1]!.Result);
+        Assert.Equal(Start.AddMinutes(4), _shown[^1]!.EndedAt);
     }
 
     [Fact]

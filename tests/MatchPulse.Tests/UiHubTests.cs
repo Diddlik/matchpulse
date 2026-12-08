@@ -234,11 +234,33 @@ public sealed class UiHubTests : IDisposable
         _hub.MatchNotePreview += preview.Add;
 
         _hub.Receive("""{"type":"matchNotePreview","payload":null}""");
-        _hub.MatchNoteMoved(0.1, 0.6);
+        _hub.MatchNoteMoved(null, 0.1, 0.6);
         _hub.Receive("""{"type":"matchNoteDone","payload":null}""");
 
         Assert.Equal([true, false], preview);
-        Assert.Equal((0.1, 0.6), (_config.MatchNote.X, _config.MatchNote.Y));
+        Assert.Equal(("auto", 0.1, 0.6), (_config.MatchNote.Monitor, _config.MatchNote.X, _config.MatchNote.Y));
+    }
+
+    [Fact]
+    public void Done_after_dragging_to_another_monitor_saves_that_monitor()
+    {
+        _hub.Receive("""{"type":"matchNotePreview","payload":null}""");
+        _hub.MatchNoteMoved("DISPLAY2", 0.1, 0.6);
+        _hub.Receive("""{"type":"matchNoteDone","payload":null}""");
+
+        Assert.Equal(("DISPLAY2", 0.1, 0.6), (_config.MatchNote.Monitor, _config.MatchNote.X, _config.MatchNote.Y));
+    }
+
+    [Fact]
+    public void A_reloaded_window_closes_the_preview()
+    {
+        var preview = new List<bool>();
+        _hub.MatchNotePreview += preview.Add;
+
+        _hub.Receive("""{"type":"matchNotePreview","payload":null}""");
+        _hub.Receive("""{"type":"ready","payload":null}""");
+
+        Assert.Equal([true, false], preview);
     }
 
     [Fact]

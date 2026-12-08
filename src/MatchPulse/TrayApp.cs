@@ -33,6 +33,7 @@ sealed class TrayApp : ApplicationContext
     readonly MatchNote _note = new();
     MatchNoteForm? _noteForm, _notePreview;
     MatchNoteView? _noteView; // what the Match Note shows, null when hidden
+    (DateTimeOffset StartedAt, Rectangle Bounds)? _noteMonitor; // chosen once per Match and on settings changes: finding the game window is slow
     readonly CancellationTokenSource _stop = new();
     readonly Thread _watcher;
     MainWindow? _window, _liveWindow;
@@ -117,6 +118,7 @@ sealed class TrayApp : ApplicationContext
             if (before.ToggleHotkey != config.ToggleHotkey) RegisterHotkey();
             if (before.MatchNote != config.MatchNote || before.UiLanguage != config.UiLanguage || before.Theme != config.Theme)
             {
+                _noteMonitor = null;
                 ShowNote(_noteView);
                 if (_notePreview is { IsDisposed: false }) ShowNotePreview(true);
             }
@@ -235,6 +237,7 @@ sealed class TrayApp : ApplicationContext
             return;
         }
         _window = new MainWindow(_hub, AppIcon, page);
+        _window.FormClosed += (_, _) => _notePreview?.Close();
         _window.Show();
     }
 
@@ -261,7 +264,8 @@ sealed class TrayApp : ApplicationContext
             var form = _noteForm;
             form.FormClosed += (_, _) => { if (_noteForm == form && _noteView?.Result is not null) _noteView = null; }; // faded out after the result
         }
-        _noteForm.Show(view, Config, NoteMonitor());
+        if (_noteMonitor?.StartedAt != view.StartedAt) _noteMonitor = (view.StartedAt, NoteMonitor());
+        _noteForm.Show(view, Config, _noteMonitor.Value.Bounds);
     }
 
     // "Set position": a draggable Match Note with example content; "Done" in the window closes it.

@@ -11,7 +11,7 @@ namespace MatchPulse;
 /// </summary>
 sealed class MatchNoteForm : Form
 {
-    const int WsExTopmost = 0x8, WsExTransparent = 0x20, WsExToolWindow = 0x80, WsExNoActivate = 0x08000000, WmNcHitTest = 0x84, HtCaption = 2;
+    const int WsExTopmost = 0x8, WsExTransparent = 0x20, WsExToolWindow = 0x80, WsExLayered = 0x80000, WsExNoActivate = 0x08000000, WmNcHitTest = 0x84, HtCaption = 2;
     static readonly TimeSpan ResultShown = TimeSpan.FromSeconds(10);
     readonly bool _preview;
     readonly System.Windows.Forms.Timer _timer = new() { Interval = 15 };
@@ -22,7 +22,6 @@ sealed class MatchNoteForm : Form
     Point _target;
     DateTime? _fadeAt;
     double _opacity;
-    TimeSpan? _ended; // the duration, frozen at the end
     long _second;
     Font? _font;
 
@@ -34,18 +33,19 @@ sealed class MatchNoteForm : Form
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
         DoubleBuffered = true;
+        // Click-through needs a layered window, which WinForms drops at Opacity 1 unless a transparency key is set.
+        if (!preview) TransparencyKey = Color.FromArgb(1, 0, 1);
         _timer.Tick += (_, _) => Tick();
     }
 
-    /// <summary>The preview was dragged: the new position as fractions of the monitor.</summary>
-    public event Action<double, double>? Moved;
+    /// <summary>The preview was dragged: the monitor it is on (null: the one it was shown on) and the position as fractions of it.</summary>
+    public event Action<string?, double, double>? Moved;
 
     /// <summary>Shows <paramref name="view"/> with <paramref name="config"/>'s Match Note settings, language and theme on <paramref name="monitor"/>.</summary>
     public void Show(MatchNoteView view, Config config, Rectangle monitor)
     {
         var settings = config.MatchNote;
         var newMatch = _view?.StartedAt != view.StartedAt;
-        if (newMatch || view.Result is null) _ended = null;
         _view = view;
         _language = config.UiLanguage;
         _dark = config.Theme == "dark" || config.Theme == "system" && Registry.GetValue(
@@ -68,8 +68,7 @@ sealed class MatchNoteForm : Form
             Location = _preview ? _target : MatchNote.SlideFrom(monitor, target);
             if (!Visible) Show();
         }
-        else if (_fadeAt is null) Opacity = _opacity;
-        if (_preview) Location = _target;
+        else if (_fadeAt is null) Opacity = _opacity; // a shown preview keeps where it was dragged
         _timer.Start();
         Invalidate();
     }
@@ -81,7 +80,7 @@ sealed class MatchNoteForm : Form
         get
         {
             var p = base.CreateParams;
-            p.ExStyle |= WsExTopmost | WsExToolWindow | WsExNoActivate | (_preview ? 0 : WsExTransparent);
+            p.ExStyle |= WsExTopmost | WsExToolWindow | WsExNoActivate | (_preview ? 0 : WsExTransparent | WsExLayered);
             return p;
         }
     }
@@ -96,8 +95,9 @@ sealed class MatchNoteForm : Form
     protected override void OnResizeEnd(EventArgs e)
     {
         base.OnResizeEnd(e);
-        var (x, y) = MatchNote.Fractions(_monitor, Bounds);
-        Moved?.Invoke(x, y);
+        var screen = Screen.FromRectangle(Bounds);
+        var (x, y) = MatchNote.Fractions(screen.Bounds, Bounds);
+        Moved?.Invoke(screen.Bounds == _monitor ? null : screen.DeviceName, x, y);
     }
 
     void Tick()
@@ -131,7 +131,7 @@ sealed class MatchNoteForm : Form
         using (var bar = new SolidBrush(accent)) e.Graphics.FillRectangle(bar, 0, 0, 4, Height);
 
         var status = _view.Result switch { null => T("MatchRunning"), "victory" => T("Victory"), "defeat" => T("Defeat"), _ => T("MatchEnded") };
-        var duration = _view.Result is null ? DateTimeOffset.Now - _view.StartedAt : _ended ??= DateTimeOffset.Now - _view.StartedAt; // stops once ended
+        var duration = (_view.EndedAt ?? DateTimeOffset.Now) - _view.StartedAt;
         TextRenderer.DrawText(e.Graphics, status, bold, new Rectangle(pad, pad, width, line), accent, TextFormatFlags.Left | TextFormatFlags.NoPadding);
         TextRenderer.DrawText(e.Graphics, duration.ToString(duration.TotalHours >= 1 ? @"h\:mm\:ss" : @"m\:ss"), Font, new Rectangle(pad, pad, width, line), muted,
             TextFormatFlags.Right | TextFormatFlags.NoPadding);

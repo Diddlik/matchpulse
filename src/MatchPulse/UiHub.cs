@@ -78,12 +78,13 @@ public sealed class UiHub : IEventSink
     /// <summary>The window asks to show (true) or close (false) the draggable Match Note preview.</summary>
     public event Action<bool>? MatchNotePreview;
 
-    (double X, double Y)? _notePosition; // where the preview was dragged, saved by matchNoteDone
+    (string? Monitor, double X, double Y)? _notePosition; // where the preview was dragged, saved by matchNoteDone
 
-    /// <summary>The Match Note preview was dragged to <paramref name="x"/>, <paramref name="y"/> (fractions of the monitor).</summary>
-    public void MatchNoteMoved(double x, double y)
+    /// <summary>The Match Note preview was dragged to <paramref name="x"/>, <paramref name="y"/> (fractions of the monitor),
+    /// onto <paramref name="monitor"/> when that is another monitor than the one it was shown on, else null.</summary>
+    public void MatchNoteMoved(string? monitor, double x, double y)
     {
-        lock (_lock) _notePosition = (x, y);
+        lock (_lock) _notePosition = (monitor, x, y);
     }
 
     /// <summary>A message for the window: type and payload.</summary>
@@ -257,7 +258,10 @@ public sealed class UiHub : IEventSink
         var payload = message["payload"];
         switch ((string?)message["type"])
         {
-            case "ready": Send("snapshot", Snapshot()); break;
+            case "ready": // a (re)loaded window has no preview open
+                MatchNotePreview?.Invoke(false);
+                Send("snapshot", Snapshot());
+                break;
             case "copyLog": CopyRequested?.Invoke(LogTail()); break;
             case "saveSettings": Apply(SettingsFrom(_config(), payload!.AsObject())); break;
             case "saveSinks": Apply(SinksFrom(_config(), payload!.AsArray())); break;
@@ -288,9 +292,10 @@ public sealed class UiHub : IEventSink
                 MatchNotePreview?.Invoke(true);
                 break;
             case "matchNoteDone":
-                (double X, double Y)? position;
+                (string? Monitor, double X, double Y)? position;
                 lock (_lock) position = _notePosition;
-                if (position is var (x, y)) Apply(_config() with { MatchNote = _config().MatchNote with { X = x, Y = y } });
+                if (position is var (monitor, x, y))
+                    Apply(_config() with { MatchNote = _config().MatchNote with { Monitor = monitor ?? _config().MatchNote.Monitor, X = x, Y = y } });
                 MatchNotePreview?.Invoke(false);
                 break;
             case "savePlugin" when (string?)payload!["id"] == "sound": Apply(_config() with { Sound = SoundFrom(payload!.AsObject()) }); break;
