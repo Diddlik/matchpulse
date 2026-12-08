@@ -286,7 +286,10 @@ public sealed class UiHub : IEventSink
             case "testPlugin" when (string?)payload!["id"] == "hue": _ = TestHueAsync((string?)payload["device"]); break;
             case "pairHue": _ = PairHueAsync((string?)payload!["device"]); break;
             case "savePlugin" when (string?)payload!["id"] == "overlay": Apply(_config() with { Overlay = OverlayFrom(payload!.AsObject()) }); break;
-            case "savePlugin" when (string?)payload!["id"] == "matchnote": Apply(_config() with { MatchNote = MatchNoteFrom(payload!.AsObject(), _config().MatchNote) }); break;
+            case "savePlugin" when (string?)payload!["id"] == "matchnote":
+                Apply(_config() with { MatchNote = MatchNoteFrom(payload!.AsObject(), _config().MatchNote) });
+                Send("pluginStatus", new JsonObject { ["id"] = "matchnote", ["status"] = _config().MatchNote.Enabled ? "ready" : "disconnected" }); // no server to report it, unlike the overlay
+                break;
             case "matchNotePreview":
                 lock (_lock) _notePosition = null;
                 MatchNotePreview?.Invoke(true);

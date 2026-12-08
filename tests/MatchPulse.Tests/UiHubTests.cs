@@ -228,6 +228,15 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Turning_the_Match_Note_on_or_off_sends_its_status()
+    {
+        _hub.Receive("""{"type":"savePlugin","payload":{"id":"matchnote","enabled":true,"config":{"monitor":"auto","width":280,"fontSize":14,"opacity":0.9}}}""");
+        _hub.Receive("""{"type":"savePlugin","payload":{"id":"matchnote","enabled":false,"config":{"monitor":"auto","width":280,"fontSize":14,"opacity":0.9}}}""");
+
+        Assert.Equal(["ready", "disconnected"], _posted.Where(p => p.Type == "pluginStatus" && (string?)p.Payload!["id"] == "matchnote").Select(p => (string?)p.Payload!["status"]));
+    }
+
+    [Fact]
     public void Set_position_opens_the_preview_and_Done_saves_where_it_was_dragged()
     {
         var preview = new List<bool>();
