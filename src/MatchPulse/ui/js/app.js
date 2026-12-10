@@ -64,7 +64,7 @@
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
     autoRefresh: true, logFilter: 'all', plugSel: 'obs', devSel: {}, newApp: '', liveIdx: -1, toast: '',
-    livePreview: false, preview: null, ffmpeg: null, ffInstalling: false
+    livePreview: false, preview: null, ffmpeg: null
   };
 
   // ---------- Abgeleitete Werte ----------
@@ -352,7 +352,7 @@
                 </div>
                 ${p.config.highlightReel && !p.rules.some((r) => r.action === 'save_replay') ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('obs_reel_norule'))}</span></div>` : ''}
                 ${p.config.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span>${S.ffmpeg.winget
-                  ? `<button type="button" class="btn s" data-act="installFfmpeg" ${S.ffInstalling ? 'disabled' : ''}>${esc(t(S.ffInstalling ? 'obs_reel_installing' : 'obs_reel_install'))}</button>`
+                  ? `<button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>`
                   : `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>`}</div>` : ''}
                 <span class="small muted">${esc(t('obs_reel_d'))}</span>
               </div>
@@ -741,7 +741,7 @@
     refreshLog: () => { S.log = S.log.concat(S.pending); S.pending = []; },
     notePreview: () => { S.notePreview = true; B.send('matchNotePreview'); },
     noteDone: () => { S.notePreview = false; B.send('matchNoteDone'); },
-    installFfmpeg: () => { S.ffInstalling = true; B.send('installFfmpeg'); },
+    installFfmpeg: () => B.send('installFfmpeg'),
     openFfmpegDownload: () => B.send('openFfmpegDownload')
   };
   const CHG = {
@@ -849,7 +849,7 @@
       const lastKill = S.events.slice().reverse().find((e) => e.type === 'kill'); if (lastKill) S.selEvent = evKey(lastKill);
       checkFfmpeg();
     },
-    ffmpeg: (f) => { S.ffmpeg = f; S.ffInstalling = false; },
+    ffmpeg: (f) => { S.ffmpeg = f; },
     state: (p) => { S.appState = p.appState; S.match = p.match; S.since = p.since; S.capture = p.capture || null; },
     gameEvent: (ev) => { S.events = S.events.concat([ev]); if (ev.type === 'kill') S.liveIdx = -1; },
     livePreview: (p) => { if (S.livePreview) S.preview = p; },
