@@ -346,6 +346,7 @@
                 <h3>${esc(t('obs_reel'))}</h3>
                 <div class="row-flex" style="gap:16px">
                   <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
+                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.deleteReplays ? 'checked' : ''} ${p.config.highlightReel ? '' : 'disabled'} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
                   <label class="row-flex small muted" style="gap:6px">${esc(t('obs_reel_secs'))}<input class="input num" type="number" min="3" max="60" step="1" style="width:70px" value="${p.config.clipSeconds}" data-change="obsClip">s</label>
                   <label class="field" style="flex:1 1 220px"><span>${esc(t('obs_reel_folder'))}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(p.config.reelFolder || '')}" data-change="obsReelFolder"></label>
                 </div>
@@ -752,6 +753,7 @@
     obsPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'obs'),
     obsPw: (v) => editPlug((p) => { p.config.password = v; }, 'obs'),
     obsReel: (v, el) => editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'),
+    obsDeleteReplays: (v, el) => editPlug((p) => { p.config.deleteReplays = el.checked; }, 'obs'),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsClip: (v) => editPlug((p) => { p.config.clipSeconds = Math.min(60, Math.max(3, Number(v) || 10)); }, 'obs'),
     mn: (v, el) => editPlug((p) => { const k = el.dataset.key; p.config[k] = k === 'monitor' ? v : k === 'opacity' ? Number(v) / 100 : Number(v); }, 'matchnote'),

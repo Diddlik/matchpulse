@@ -822,7 +822,7 @@ public sealed class UiHub : IEventSink
                 ["enabled"] = obs.Enabled,
                 ["status"] = _plugins["obs"].Status,
                 ["lastError"] = _plugins["obs"].Error,
-                ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["highlightReel"] = obs.HighlightReel, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder },
+                ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["highlightReel"] = obs.HighlightReel, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder, ["deleteReplays"] = obs.DeleteReplays },
                 ["rules"] = new JsonArray([.. obs.Rules.Select(r => (JsonNode)new JsonObject
                 {
                     ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["param"] = r.Param,
@@ -842,7 +842,7 @@ public sealed class UiHub : IEventSink
             [.. p["rules"]!.AsArray().Select(r => new ObsRule(
                 (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
                 ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0))],
-            (bool?)c["highlightReel"] ?? false, (double?)c["clipSeconds"] ?? 10, ((string?)c["reelFolder"] ?? "").Trim());
+            (bool?)c["highlightReel"] ?? false, (double?)c["clipSeconds"] ?? 10, ((string?)c["reelFolder"] ?? "").Trim(), (bool?)c["deleteReplays"] ?? false);
     }
 
     JsonObject OverlayPlugin(OverlaySettings o)
