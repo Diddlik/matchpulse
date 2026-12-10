@@ -59,12 +59,20 @@ public static class HighlightReel
             var list = System.IO.Path.Combine(temp, "list.txt");
             await File.WriteAllLinesAsync(list, parts.Select(p => $"file '{p.Replace("'", @"'\''")}'"));
             await FfmpegAsync("-f", "concat", "-safe", "0", "-i", list, "-c", "copy", output);
+            if (!File.Exists(output) || new FileInfo(output).Length == 0) throw new ObsException("Highlight video: ffmpeg wrote no video.");
             return output;
         }
         finally
         {
             try { Directory.Delete(temp, true); } catch (IOException) { }
         }
+    }
+
+    /// <summary>Moves the replays that are on this PC to the Recycle Bin.</summary>
+    public static async Task RecycleAsync(IEnumerable<Replay> replays)
+    {
+        foreach (var replay in replays.Where(r => File.Exists(r.Path)))
+            await (await Windows.Storage.StorageFile.GetFileFromPathAsync(replay.Path)).DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
     }
 
     static async Task FfmpegAsync(params string[] args)

@@ -218,6 +218,18 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Delete_replays_option_goes_to_the_UI_and_is_saved_from_it()
+    {
+        var obs = () => _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "obs")!;
+        Assert.False((bool?)obs()["config"]!["deleteReplays"]);
+
+        _hub.Receive("""{"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"","highlightReel":true,"deleteReplays":true},"rules":[]}}""");
+
+        Assert.True(_config.Obs.DeleteReplays);
+        Assert.True((bool?)obs()["config"]!["deleteReplays"]);
+    }
+
+    [Fact]
     public void Saving_the_Match_Note_keeps_its_position()
     {
         _config = _config with { MatchNote = new MatchNoteSettings(X: 0.25, Y: 0.75) };
