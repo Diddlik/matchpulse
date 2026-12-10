@@ -10,6 +10,47 @@ public sealed class OverlayAndReelTests
     static HighlightReel.Replay At(string path, double seconds) => new(path, Start.AddSeconds(seconds));
 
     [Fact]
+    public void A_program_next_to_MatchPulse_is_found()
+    {
+        var exe = "mp-test-" + Guid.NewGuid().ToString("N") + ".exe";
+        var path = Path.Combine(AppContext.BaseDirectory, exe);
+        File.WriteAllText(path, "");
+        try
+        {
+            Assert.Equal(Path.GetFullPath(path), Path.GetFullPath(HighlightReel.FindOnPath(exe)!));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Recycling_tries_every_replay_with_a_full_Windows_path_and_lists_the_failures()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-recycle-").FullName;
+        try
+        {
+            foreach (var name in (string[])["a.mkv", "b.mkv", "c.mkv"]) File.WriteAllText(Path.Combine(folder, name), "");
+            var tried = new List<string>();
+            var obsStyle = folder.Replace('\\', '/') + "/";
+
+            var error = await Assert.ThrowsAsync<ObsException>(() => HighlightReel.RecycleAsync(
+                [new(obsStyle + "a.mkv", Start), new(obsStyle + "b.mkv", Start), new(obsStyle + "missing.mkv", Start), new(obsStyle + "c.mkv", Start)],
+                path => { tried.Add(path); return path.EndsWith("a.mkv") || path.EndsWith("c.mkv") ? throw new IOException("locked") : Task.CompletedTask; }));
+
+            Assert.Equal([Path.Combine(folder, "a.mkv"), Path.Combine(folder, "b.mkv"), Path.Combine(folder, "c.mkv")], tried);
+            Assert.Contains("a.mkv", error.Message);
+            Assert.Contains("c.mkv", error.Message);
+            Assert.DoesNotContain("b.mkv", error.Message);
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
     public void A_program_is_found_on_the_machine_or_user_PATH_from_the_registry()
     {
         var root = Path.Combine(Path.GetTempPath(), "mp-path-" + Guid.NewGuid().ToString("N"));

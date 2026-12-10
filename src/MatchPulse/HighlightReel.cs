@@ -69,20 +69,33 @@ public static class HighlightReel
     }
 
     /// <summary>Full path of <paramref name="exe"/> on the PATH as it is now in the registry (machine + user), not the
-    /// PATH this process started with, so a program installed while MatchPulse runs is found at once.</summary>
+    /// PATH this process started with, so a program installed while MatchPulse runs is found at once; else on this
+    /// process's PATH or next to MatchPulse.</summary>
     public static string? FindOnPath(string exe) => FindOnPath(exe,
-        Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine), Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User));
+            Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine), Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User))
+        ?? FindOnPath(exe, Environment.GetEnvironmentVariable("Path"), AppContext.BaseDirectory);
 
     public static string? FindOnPath(string exe, string? machinePath, string? userPath) =>
         $"{machinePath};{userPath}".Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(dir => Path.Combine(Environment.ExpandEnvironmentVariables(dir), exe)).FirstOrDefault(File.Exists);
 
-    /// <summary>Moves the replays that are on this PC to the Recycle Bin.</summary>
-    public static async Task RecycleAsync(IEnumerable<Replay> replays)
+    /// <summary>Moves the replays that are on this PC to the Recycle Bin with <paramref name="recycle"/> (default
+    /// <see cref="RecycleFileAsync"/>), each by its full Windows path (OBS reports paths with forward slashes).
+    /// Tries every replay, then throws one <see cref="ObsException"/> listing those that failed.</summary>
+    public static async Task RecycleAsync(IEnumerable<Replay> replays, Func<string, Task>? recycle = null)
     {
-        foreach (var replay in replays.Where(r => File.Exists(r.Path)))
-            await (await Windows.Storage.StorageFile.GetFileFromPathAsync(replay.Path)).DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
+        var failed = new List<string>();
+        foreach (var path in replays.Where(r => File.Exists(r.Path)).Select(r => System.IO.Path.GetFullPath(r.Path)))
+        {
+            try { await (recycle ?? RecycleFileAsync)(path); }
+            catch (Exception e) { failed.Add($"{path} ({e.Message})"); }
+        }
+        if (failed.Count > 0) throw new ObsException("Highlight video: could not move to the Recycle Bin: " + string.Join("; ", failed));
     }
+
+    /// <summary>Moves one file (full Windows path) to the Recycle Bin, without any dialog.</summary>
+    public static async Task RecycleFileAsync(string path) =>
+        await (await Windows.Storage.StorageFile.GetFileFromPathAsync(path)).DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
 
     static async Task FfmpegAsync(params string[] args)
     {

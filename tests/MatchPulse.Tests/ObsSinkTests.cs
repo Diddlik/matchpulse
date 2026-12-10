@@ -161,8 +161,9 @@ public sealed class ObsSinkTests : IDisposable
         try
         {
             var later = new List<Exception?>();
+            // Stands in for the Recycle Bin, so the test does not fill the real one.
             var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay")) with { HighlightReel = true, DeleteReplays = deleteReplays },
-                (_, e) => { lock (later) later.Add(e); });
+                (_, e) => { lock (later) later.Add(e); }, recycle: path => { File.Delete(path); return Task.CompletedTask; });
             var sequence = 1;
             foreach (var name in (string[])["a.mkv", "b.mkv", "missing.mkv"])
             {

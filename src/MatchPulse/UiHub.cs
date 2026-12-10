@@ -81,27 +81,37 @@ public sealed class UiHub : IEventSink
     public Func<string?> FindWinget { get; set; } = () => HighlightReel.FindOnPath("winget.exe");
     public Func<string, Task<int>> RunWinget { get; set; } = async winget =>
     {
-        using var process = Process.Start(new ProcessStartInfo(winget, "install Gyan.FFmpeg") { UseShellExecute = true })!;
+        using var process = Process.Start(new ProcessStartInfo(winget, "install Gyan.FFmpeg") { UseShellExecute = true })
+            ?? throw new InvalidOperationException("winget did not start.");
         await process.WaitForExitAsync();
         return process.ExitCode;
     };
 
+    int _ffmpegInstalling; // 1 while winget runs: a second installFfmpeg is ignored
+
     void SendFfmpeg(string? error = null) =>
-        Send("ffmpeg", new JsonObject { ["found"] = FindFfmpeg() is not null, ["winget"] = FindWinget() is not null, ["error"] = error });
+        Send("ffmpeg", new JsonObject { ["found"] = FindFfmpeg() is not null, ["winget"] = FindWinget() is not null,
+            ["installing"] = Volatile.Read(ref _ffmpegInstalling) == 1, ["error"] = error });
 
     async Task InstallFfmpegAsync()
     {
-        string? error;
+        if (Interlocked.Exchange(ref _ffmpegInstalling, 1) == 1) return;
+        string? error = null;
         try
         {
+            SendFfmpeg();
             var code = await RunWinget(FindWinget() ?? "winget");
-            error = FindFfmpeg() is not null ? null : $"winget ended with code {code}, ffmpeg was not found.";
+            if (FindFfmpeg() is null) error = $"winget ended with code {code}, ffmpeg was not found.";
         }
-        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+        catch (Exception e)
         {
             error = e.Message;
         }
-        SendFfmpeg(error);
+        finally
+        {
+            Volatile.Write(ref _ffmpegInstalling, 0);
+            SendFfmpeg(error);
+        }
     }
 
     /// <summary>The window asks to show (true) or close (false) the draggable Match Note preview.</summary>
@@ -310,7 +320,11 @@ public sealed class UiHub : IEventSink
                 break;
             case "checkFfmpeg": SendFfmpeg(); break;
             case "installFfmpeg": _ = InstallFfmpegAsync(); break;
-            case "openFfmpegDownload": Process.Start(new ProcessStartInfo("https://ffmpeg.org/download.html") { UseShellExecute = true }); break;
+            case "openFfmpegDownload":
+                const string ffmpegDownload = "https://ffmpeg.org/download.html";
+                try { Process.Start(new ProcessStartInfo(ffmpegDownload) { UseShellExecute = true }); }
+                catch (Exception e) { SendFfmpeg($"Could not open {ffmpegDownload}: {e.Message}"); }
+                break;
             case "testPlugin" when (string?)payload!["id"] == "obs": _ = TestObsAsync(_config().Obs); break;
             case "savePlugin" when (string?)payload!["id"] == "mqtt": Apply(_config() with { Mqtt = MqttFrom(payload!.AsObject()) }); break;
             case "testPlugin" when (string?)payload!["id"] == "mqtt": _ = TestMqttAsync(_config().Mqtt); break;

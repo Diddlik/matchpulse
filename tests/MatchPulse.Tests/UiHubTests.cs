@@ -288,8 +288,8 @@ public sealed class UiHubTests : IDisposable
         _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
 
         Assert.Equal(@"C:\winget.exe", ran);
-        var state = Assert.Single(Ffmpeg())!;
-        Assert.Equal((true, null), ((bool?)state["found"], (string?)state["error"]));
+        var state = Ffmpeg().Last()!;
+        Assert.Equal((true, false, null), ((bool?)state["found"], (bool?)state["installing"], (string?)state["error"]));
     }
 
     [Fact]
@@ -301,9 +301,41 @@ public sealed class UiHubTests : IDisposable
 
         _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
 
-        var state = Assert.Single(Ffmpeg())!;
+        var state = Ffmpeg().Last()!;
         Assert.False((bool?)state["found"]);
         Assert.Contains("1", (string?)state["error"]);
+    }
+
+    [Fact]
+    public void An_install_that_throws_still_ends_with_an_error()
+    {
+        _hub.FindWinget = () => @"C:\winget.exe";
+        _hub.FindFfmpeg = () => null;
+        _hub.RunWinget = _ => throw new IOException("winget did not start.");
+
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+
+        var state = Ffmpeg().Last()!;
+        Assert.Equal((false, "winget did not start."), ((bool?)state["installing"], (string?)state["error"]));
+    }
+
+    [Fact]
+    public void While_ffmpeg_installs_a_second_install_is_ignored_and_checks_report_it_as_running()
+    {
+        var runs = 0;
+        var winget = new TaskCompletionSource<int>();
+        _hub.FindWinget = () => @"C:\winget.exe";
+        _hub.FindFfmpeg = () => null;
+        _hub.RunWinget = _ => { runs++; return winget.Task; };
+
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+        _hub.Receive("""{"type":"checkFfmpeg","payload":null}""");
+
+        Assert.Equal(1, runs);
+        Assert.All(Ffmpeg(), state => Assert.True((bool?)state!["installing"]));
+        winget.SetResult(0);
+        Assert.False((bool?)Ffmpeg().Last()!["installing"]);
     }
 
     [Fact]
