@@ -75,6 +75,35 @@ public sealed class UiHub : IEventSink
     /// <summary>The connected monitors, for the Match Note's monitor list; set by the tray app.</summary>
     public Func<IReadOnlyList<NoteMonitor>> Monitors { get; set; } = () => [];
 
+    /// <summary>Where ffmpeg and winget are (null: not installed), and runs <c>winget install Gyan.FFmpeg</c> in a visible
+    /// console, returning its exit code. Replaced in tests.</summary>
+    public Func<string?> FindFfmpeg { get; set; } = () => HighlightReel.FindOnPath("ffmpeg.exe");
+    public Func<string?> FindWinget { get; set; } = () => HighlightReel.FindOnPath("winget.exe");
+    public Func<string, Task<int>> RunWinget { get; set; } = async winget =>
+    {
+        using var process = Process.Start(new ProcessStartInfo(winget, "install Gyan.FFmpeg") { UseShellExecute = true })!;
+        await process.WaitForExitAsync();
+        return process.ExitCode;
+    };
+
+    void SendFfmpeg(string? error = null) =>
+        Send("ffmpeg", new JsonObject { ["found"] = FindFfmpeg() is not null, ["winget"] = FindWinget() is not null, ["error"] = error });
+
+    async Task InstallFfmpegAsync()
+    {
+        string? error;
+        try
+        {
+            var code = await RunWinget(FindWinget() ?? "winget");
+            error = FindFfmpeg() is not null ? null : $"winget ended with code {code}, ffmpeg was not found.";
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            error = e.Message;
+        }
+        SendFfmpeg(error);
+    }
+
     /// <summary>The window asks to show (true) or close (false) the draggable Match Note preview.</summary>
     public event Action<bool>? MatchNotePreview;
 
@@ -274,7 +303,14 @@ public sealed class UiHub : IEventSink
                 foreach (var file in DiagnosticFiles()) TryDelete(file);
                 Send("diagnostics", Diagnostics());
                 break;
-            case "savePlugin" when (string?)payload!["id"] == "obs": Apply(_config() with { Obs = ObsFrom(payload!.AsObject()) }); break;
+            case "savePlugin" when (string?)payload!["id"] == "obs":
+                var reelWasOn = _config().Obs.HighlightReel;
+                Apply(_config() with { Obs = ObsFrom(payload!.AsObject()) });
+                if (!reelWasOn && _config().Obs.HighlightReel) SendFfmpeg();
+                break;
+            case "checkFfmpeg": SendFfmpeg(); break;
+            case "installFfmpeg": _ = InstallFfmpegAsync(); break;
+            case "openFfmpegDownload": Process.Start(new ProcessStartInfo("https://ffmpeg.org/download.html") { UseShellExecute = true }); break;
             case "testPlugin" when (string?)payload!["id"] == "obs": _ = TestObsAsync(_config().Obs); break;
             case "savePlugin" when (string?)payload!["id"] == "mqtt": Apply(_config() with { Mqtt = MqttFrom(payload!.AsObject()) }); break;
             case "testPlugin" when (string?)payload!["id"] == "mqtt": _ = TestMqttAsync(_config().Mqtt); break;

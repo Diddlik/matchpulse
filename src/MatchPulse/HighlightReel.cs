@@ -67,15 +67,24 @@ public static class HighlightReel
         }
     }
 
+    /// <summary>Full path of <paramref name="exe"/> on the PATH as it is now in the registry (machine + user), not the
+    /// PATH this process started with, so a program installed while MatchPulse runs is found at once.</summary>
+    public static string? FindOnPath(string exe) => FindOnPath(exe,
+        Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine), Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User));
+
+    public static string? FindOnPath(string exe, string? machinePath, string? userPath) =>
+        $"{machinePath};{userPath}".Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(dir => Path.Combine(Environment.ExpandEnvironmentVariables(dir), exe)).FirstOrDefault(File.Exists);
+
     static async Task FfmpegAsync(params string[] args)
     {
-        var start = new ProcessStartInfo("ffmpeg") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        var start = new ProcessStartInfo(FindOnPath("ffmpeg.exe") ?? "ffmpeg") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
         foreach (var a in (string[])["-y", "-hide_banner", "-loglevel", "error", .. args]) start.ArgumentList.Add(a);
         Process process;
         try { process = Process.Start(start)!; }
         catch (System.ComponentModel.Win32Exception)
         {
-            throw new ObsException("Highlight video: ffmpeg was not found. Install it (winget install Gyan.FFmpeg) and restart MatchPulse.");
+            throw new ObsException("Highlight video: ffmpeg was not found. Install it in the OBS plugin's settings (Install ffmpeg).");
         }
         using (process)
         {

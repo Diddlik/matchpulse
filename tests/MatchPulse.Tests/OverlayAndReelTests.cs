@@ -10,6 +10,27 @@ public sealed class OverlayAndReelTests
     static HighlightReel.Replay At(string path, double seconds) => new(path, Start.AddSeconds(seconds));
 
     [Fact]
+    public void A_program_is_found_on_the_machine_or_user_PATH_from_the_registry()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "mp-path-" + Guid.NewGuid().ToString("N"));
+        var machine = Directory.CreateDirectory(Path.Combine(root, "machine")).FullName;
+        var user = Directory.CreateDirectory(Path.Combine(root, "user")).FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(user, "ffmpeg.exe"), "");
+            Environment.SetEnvironmentVariable("MP_TEST_DIR", root);
+
+            Assert.Equal(Path.Combine(user, "ffmpeg.exe"), HighlightReel.FindOnPath("ffmpeg.exe", machine + ";", @"%MP_TEST_DIR%\user"));
+            Assert.Null(HighlightReel.FindOnPath("ffmpeg.exe", machine, null));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MP_TEST_DIR", null);
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public void Replays_far_apart_give_one_clip_each()
     {
         var cuts = HighlightReel.Cuts([At("b", 60), At("a", 0)], 10);
