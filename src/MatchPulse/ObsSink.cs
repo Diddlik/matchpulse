@@ -170,7 +170,9 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             if (replays is null) return;
             try
             {
-                reelSaved?.Invoke(await HighlightReel.BuildAsync(replays, settings.ClipSeconds, ended.OccurredAt, matchId, ObsTemplate.Fill(settings.ReelFolder, ended)));
+                var reel = await HighlightReel.BuildAsync(replays, settings.ClipSeconds, ended.OccurredAt, matchId, ObsTemplate.Fill(settings.ReelFolder, ended));
+                reelSaved?.Invoke(reel);
+                if (settings.DeleteReplays) await HighlightReel.RecycleAsync(replays);
                 later?.Invoke(this, null);
             }
             catch (Exception e)
