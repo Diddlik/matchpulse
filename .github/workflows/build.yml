@@ -20,6 +20,9 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 11.0.x
+      # The highlight video tests make small replays with ffmpeg.
+      - name: Install ffmpeg
+        run: choco install ffmpeg -y --no-progress
       # The fixture clips are not in the public repo, so their replay tests run only locally.
       - name: Test
         run: dotnet test MatchPulse.slnx -c Release --filter "FullyQualifiedName!~FixtureClipTests"
