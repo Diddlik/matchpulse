@@ -11,7 +11,9 @@
     {
       "type": "match_started",
       "offset": 0.0,
-      "data": {}
+      "data": {
+        "game": "redsec"
+      }
     }
   ],
   "notes": "The Player walks into an enemy Jammer at ~3.7 s: panel 'STÖRSENDER IN DER NÄHE', minimap 'KEIN SIGNAL' noise, compass glitched, and the counter bar (in-match HUD Cue, kill counter) and Kill Feed disappear. The Jammer lasts ~30 s in the source (652-682 s) and the Match is later won. No kill happens here. The Match must not end; hud_lost must not fire for a Jammer of this length."

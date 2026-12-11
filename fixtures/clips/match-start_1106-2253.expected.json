@@ -11,7 +11,9 @@
     {
       "type": "match_started",
       "offset": 6.2,
-      "data": {}
+      "data": {
+        "game": "redsec"
+      }
     }
   ],
   "notes": "Transport helicopter intro, then the in-match HUD (counter bar top right, minimap) appears at 6.2 s."

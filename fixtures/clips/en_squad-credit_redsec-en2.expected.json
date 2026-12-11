@@ -11,7 +11,9 @@
     {
       "type": "match_started",
       "offset": 0.0,
-      "data": {}
+      "data": {
+        "game": "redsec"
+      }
     }
   ],
   "notes": "English, 1920x1080. A Kill Badge with +50 appears in the Score Popup at 1.9 s with no Kill Marker before it (iron sights, no red X): a kill credited for a knockdown the Player did not finish himself. No kill."

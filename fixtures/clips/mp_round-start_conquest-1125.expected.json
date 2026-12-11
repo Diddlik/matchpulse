@@ -11,7 +11,9 @@
     {
       "type": "match_started",
       "offset": 5.0,
-      "data": {}
+      "data": {
+        "game": "multiplayer"
+      }
     }
   ],
   "notes": "Conquest round start after the briefing: the score bar top centre (blue 0xx box left, red box right) appears at 5.0 s. Multiplayer Match."
