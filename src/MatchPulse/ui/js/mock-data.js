@@ -28,7 +28,11 @@
     ],
     plugins: [
       { id: 'obs', enabled: true, status: 'connected',
-        config: { host: 'localhost', port: 4455, password: 'matchpulse' },
+        config: { host: 'localhost', port: 4455, password: 'matchpulse', highlightReel: false, clipSeconds: 10, reelFolder: '', deleteReplays: false,
+          recordMatches: true, recordGames: 'both', killThreshold: 5, deleteTooBig: false,
+          victory: { handler: 'matchpulse', fileAction: 'move', folder: '', shortcut: '' },
+          kills: { handler: 'obs', fileAction: 'keep', folder: '', shortcut: '' },
+          otherwise: { handler: 'matchpulse', fileAction: 'delete', folder: '', shortcut: '' } },
         rules: [
           { id: 'r1', event: 'match_started', action: 'start_recording', param: '' },
           { id: 'r2', event: 'kill', action: 'save_replay', param: '' },
