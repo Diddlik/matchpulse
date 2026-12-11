@@ -64,7 +64,7 @@
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
     autoRefresh: true, logFilter: 'all', plugSel: 'obs', devSel: {}, newApp: '', liveIdx: -1, toast: '',
-    livePreview: false, preview: null
+    livePreview: false, preview: null, ffmpeg: null
   };
 
   // ---------- Abgeleitete Werte ----------
@@ -346,10 +346,14 @@
                 <h3>${esc(t('obs_reel'))}</h3>
                 <div class="row-flex" style="gap:16px">
                   <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
+                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.deleteReplays ? 'checked' : ''} ${p.config.highlightReel ? '' : 'disabled'} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
                   <label class="row-flex small muted" style="gap:6px">${esc(t('obs_reel_secs'))}<input class="input num" type="number" min="3" max="60" step="1" style="width:70px" value="${p.config.clipSeconds}" data-change="obsClip">s</label>
                   <label class="field" style="flex:1 1 220px"><span>${esc(t('obs_reel_folder'))}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(p.config.reelFolder || '')}" data-change="obsReelFolder"></label>
                 </div>
                 ${p.config.highlightReel && !p.rules.some((r) => r.action === 'save_replay') ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('obs_reel_norule'))}</span></div>` : ''}
+                ${p.config.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span>${S.ffmpeg.winget
+                  ? `<button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>`
+                  : `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>`}</div>` : ''}
                 <span class="small muted">${esc(t('obs_reel_d'))}</span>
               </div>
             </div>` : p.id === 'overlay' ? `
@@ -660,6 +664,8 @@
     (value && !list.some((x) => x.id === value) ? [{ id: value, name: value }] : !value ? [{ id: '', name: '–' }] : []).concat(list)
       .map((x) => `<option value="${esc(x.id)}" ${x.id === value ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`;
   const savePlug = (p) => { S.plugins = S.plugins.map((x) => (x.id === p.id ? p : x)); B.send('savePlugin', p); };
+  // The ffmpeg notice: asked for when the plugins page opens with the highlight video on.
+  const checkFfmpeg = () => { const o = S.plugins.find((x) => x.id === 'obs'); if (S.page === 'plugins' && o && o.config.highlightReel) B.send('checkFfmpeg'); };
   const editPlug = (fn, id) => { const p = clone(id ? S.plugins.find((x) => x.id === id) : curPlug()); fn(p); savePlug(p); };
   const saveSinks = () => B.send('saveSinks', S.sinks);
   const validate = (kind, v) => {
@@ -671,7 +677,7 @@
   const setDraft = (k, v) => { S.draft = Object.assign({}, S.draft, { [k]: v }); S.justSaved = false; };
 
   const ACT = {
-    go: (p) => { S.page = p; S.confirmClear = false; },
+    go: (p) => { S.page = p; S.confirmClear = false; checkFfmpeg(); },
     openEvent: (k) => { S.page = 'events'; S.evFilter = 'all'; S.selEvent = k; S.copied = false; },
     selEvent: (k) => { S.selEvent = k; S.copied = false; },
     evFilter: (f) => { S.evFilter = f; },
@@ -734,7 +740,9 @@
     copyLog: () => { B.send('copyLog'); toast(t('copy_log_done')); },
     refreshLog: () => { S.log = S.log.concat(S.pending); S.pending = []; },
     notePreview: () => { S.notePreview = true; B.send('matchNotePreview'); },
-    noteDone: () => { S.notePreview = false; B.send('matchNoteDone'); }
+    noteDone: () => { S.notePreview = false; B.send('matchNoteDone'); },
+    installFfmpeg: () => B.send('installFfmpeg'),
+    openFfmpegDownload: () => B.send('openFfmpegDownload')
   };
   const CHG = {
     draft: (v, el) => setDraft(el.dataset.key, v),
@@ -752,6 +760,7 @@
     obsPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'obs'),
     obsPw: (v) => editPlug((p) => { p.config.password = v; }, 'obs'),
     obsReel: (v, el) => editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'),
+    obsDeleteReplays: (v, el) => editPlug((p) => { p.config.deleteReplays = el.checked; }, 'obs'),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsClip: (v) => editPlug((p) => { p.config.clipSeconds = Math.min(60, Math.max(3, Number(v) || 10)); }, 'obs'),
     mn: (v, el) => editPlug((p) => { const k = el.dataset.key; p.config[k] = k === 'monitor' ? v : k === 'opacity' ? Number(v) / 100 : Number(v); }, 'matchnote'),
@@ -838,7 +847,9 @@
       Object.assign(S, { appState: p.appState, match: p.match, capture: p.capture || null, hostProblems: p.hostProblems || [], events: p.events || [], sinks: p.sinks || [], plugins: p.plugins || [],
         settings: p.settings, draft: clone(p.settings), hexDraft: p.settings.killMarkerColor, diagnostics: p.diagnostics || [], highlights: p.highlights || [], log: p.log || [], update: p.update || null, loaded: true });
       const lastKill = S.events.slice().reverse().find((e) => e.type === 'kill'); if (lastKill) S.selEvent = evKey(lastKill);
+      checkFfmpeg();
     },
+    ffmpeg: (f) => { S.ffmpeg = f; },
     state: (p) => { S.appState = p.appState; S.match = p.match; S.since = p.since; S.capture = p.capture || null; },
     gameEvent: (ev) => { S.events = S.events.concat([ev]); if (ev.type === 'kill') S.liveIdx = -1; },
     livePreview: (p) => { if (S.livePreview) S.preview = p; },
@@ -851,7 +862,7 @@
     hostProblems: (list) => { S.hostProblems = list; },
     log: (lines) => { if (S.autoRefresh) S.log = S.log.concat(lines); else S.pending = S.pending.concat(lines); },
     update: (u) => { S.update = u; },
-    navigate: ({ page }) => { if (NAV.indexOf(page) >= 0) S.page = page; }
+    navigate: ({ page }) => { if (NAV.indexOf(page) >= 0) { S.page = page; checkFfmpeg(); } }
   };
   B.onMessage((m) => {
     // Swap only the picture, without redrawing the page every second.

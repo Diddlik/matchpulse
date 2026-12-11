@@ -127,6 +127,73 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
+    public async Task Replays_of_the_built_highlight_video_go_to_the_Recycle_Bin_overlapping_ones_included()
+    {
+        var (error, files) = await HighlightVideoAsync(deleteReplays: true, validReplays: true);
+
+        Assert.Null(error);
+        Assert.StartsWith("Highlights", Assert.Single(files));
+    }
+
+    [Fact]
+    public async Task Replays_stay_when_the_highlight_video_fails()
+    {
+        var (error, files) = await HighlightVideoAsync(deleteReplays: true, validReplays: false);
+
+        Assert.NotNull(error);
+        Assert.Equal(["a.mkv", "b.mkv"], files.Where(f => !f.StartsWith("Highlights")));
+    }
+
+    [Fact]
+    public async Task Replays_stay_when_the_option_is_off()
+    {
+        var (error, files) = await HighlightVideoAsync(deleteReplays: false, validReplays: true);
+
+        Assert.Null(error);
+        Assert.Equal(["a.mkv", "b.mkv"], files.Where(f => !f.StartsWith("Highlights")));
+    }
+
+    // Two overlapping replays a and b (b covers a in the video) and one that is not on this PC; returns what the
+    // highlight video reported and the files left in the replay folder. Valid replays are made with ffmpeg.
+    async Task<(Exception? Error, string[] Files)> HighlightVideoAsync(bool deleteReplays, bool validReplays)
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
+        try
+        {
+            var later = new List<Exception?>();
+            // Stands in for the Recycle Bin, so the test does not fill the real one.
+            var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay")) with { HighlightReel = true, DeleteReplays = deleteReplays },
+                (_, e) => { lock (later) later.Add(e); }, recycle: path => { File.Delete(path); return Task.CompletedTask; });
+            var sequence = 1;
+            foreach (var name in (string[])["a.mkv", "b.mkv", "missing.mkv"])
+            {
+                _obs.ReplayPath = Path.Combine(folder, name);
+                if (name != "missing.mkv") await ReplayAsync(_obs.ReplayPath, validReplays);
+                await sink.SendAsync(Event("kill", ++sequence), default);
+            }
+            await sink.SendAsync(Event("match_ended", ++sequence), default);
+            await Until(() => later.Count == 1);
+            return (later[0], [.. Directory.GetFiles(folder).Select(f => Path.GetFileName(f)!).Order()]);
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    static async Task ReplayAsync(string path, bool valid)
+    {
+        if (!valid)
+        {
+            await File.WriteAllTextAsync(path, "");
+            return;
+        }
+        using var ffmpeg = System.Diagnostics.Process.Start("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=64x48:rate=10", path]);
+        await ffmpeg.WaitForExitAsync();
+        Assert.Equal(0, ffmpeg.ExitCode);
+    }
+
+    [Fact]
     public async Task Rules_for_the_Game_Event_run_as_OBS_requests_after_authenticating()
     {
         var sink = new ObsSink(Settings("secret",

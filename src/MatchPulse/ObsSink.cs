@@ -14,8 +14,9 @@ namespace MatchPulse;
 /// Starting what already runs, or stopping what does not, is not an error.
 /// </summary>
 /// With <see cref="ObsSettings.HighlightReel"/>, the replays saved in a Match are joined into a video at <c>match_ended</c>
-/// (see <see cref="HighlightReel"/>); its path goes to <paramref name="reelSaved"/>.
-public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>? later = null, Action<string>? reelSaved = null) : IEventSink
+/// (see <see cref="HighlightReel"/>); its path goes to <paramref name="reelSaved"/>. <paramref name="recycle"/> replaces the Recycle Bin in tests.
+public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>? later = null, Action<string>? reelSaved = null,
+    Func<string, Task>? recycle = null) : IEventSink
 {
     public ObsSettings Settings => settings;
 
@@ -170,7 +171,9 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             if (replays is null) return;
             try
             {
-                reelSaved?.Invoke(await HighlightReel.BuildAsync(replays, settings.ClipSeconds, ended.OccurredAt, matchId, ObsTemplate.Fill(settings.ReelFolder, ended)));
+                var reel = await HighlightReel.BuildAsync(replays, settings.ClipSeconds, ended.OccurredAt, matchId, ObsTemplate.Fill(settings.ReelFolder, ended));
+                reelSaved?.Invoke(reel);
+                if (settings.DeleteReplays) await HighlightReel.RecycleAsync(replays, recycle);
                 later?.Invoke(this, null);
             }
             catch (Exception e)

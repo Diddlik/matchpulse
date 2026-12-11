@@ -77,6 +77,7 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `hostProblems` | `["capture_failed", "no_picture", "mpo_on", "mpo_restart", "config_invalid"]` | wenn sich Probleme ändern |
 | `log` | Liste von Log-Zeilen | neue Zeilen |
 | `navigate` | `{ page }` | z. B. Klick auf Windows-Benachrichtigung → `"sinks"` |
+| `ffmpeg` | `{ found, winget, installing, error }` (`installing`: winget läuft; `error`: Text oder `null`) | Highlight-Video eingeschaltet, `checkFfmpeg`, `installFfmpeg` gestartet und fertig, `openFfmpegDownload` fehlgeschlagen |
 
 ### UI → Host
 
@@ -94,6 +95,9 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `matchNoteDone` | – (speichert die Position der Vorschau und schließt sie) |
 | `askLivePreview` | – (jede Sekunde, solange das Live-Bild offen ist; ohne sie endet `livePreview` nach 3 s) |
 | `openLiveWindow`, `openDiagnosticsFolder`, `clearDiagnostics`, `disableMpo` | – |
+| `checkFfmpeg` | – (Plugin-Seite geöffnet, Highlight-Video an; Antwort `ffmpeg`) |
+| `installFfmpeg` | – (`winget install Gyan.FFmpeg` in sichtbarer Konsole; davor und danach `ffmpeg`; ignoriert, solange winget läuft) |
+| `openFfmpegDownload` | – (öffnet https://ffmpeg.org/download.html im Browser) |
 
 ### snapshot
 

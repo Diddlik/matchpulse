@@ -75,6 +75,45 @@ public sealed class UiHub : IEventSink
     /// <summary>The connected monitors, for the Match Note's monitor list; set by the tray app.</summary>
     public Func<IReadOnlyList<NoteMonitor>> Monitors { get; set; } = () => [];
 
+    /// <summary>Where ffmpeg and winget are (null: not installed), and runs <c>winget install Gyan.FFmpeg</c> in a visible
+    /// console, returning its exit code. Replaced in tests.</summary>
+    public Func<string?> FindFfmpeg { get; set; } = () => HighlightReel.FindOnPath("ffmpeg.exe");
+    public Func<string?> FindWinget { get; set; } = () => HighlightReel.FindOnPath("winget.exe");
+    public Func<string, Task<int>> RunWinget { get; set; } = async winget =>
+    {
+        using var process = Process.Start(new ProcessStartInfo(winget, "install Gyan.FFmpeg") { UseShellExecute = true })
+            ?? throw new InvalidOperationException("winget did not start.");
+        await process.WaitForExitAsync();
+        return process.ExitCode;
+    };
+
+    int _ffmpegInstalling; // 1 while winget runs: a second installFfmpeg is ignored
+
+    void SendFfmpeg(string? error = null) =>
+        Send("ffmpeg", new JsonObject { ["found"] = FindFfmpeg() is not null, ["winget"] = FindWinget() is not null,
+            ["installing"] = Volatile.Read(ref _ffmpegInstalling) == 1, ["error"] = error });
+
+    async Task InstallFfmpegAsync()
+    {
+        if (Interlocked.Exchange(ref _ffmpegInstalling, 1) == 1) return;
+        string? error = null;
+        try
+        {
+            SendFfmpeg();
+            var code = await RunWinget(FindWinget() ?? "winget");
+            if (FindFfmpeg() is null) error = $"winget ended with code {code}, ffmpeg was not found.";
+        }
+        catch (Exception e)
+        {
+            error = e.Message;
+        }
+        finally
+        {
+            Volatile.Write(ref _ffmpegInstalling, 0);
+            SendFfmpeg(error);
+        }
+    }
+
     /// <summary>The window asks to show (true) or close (false) the draggable Match Note preview.</summary>
     public event Action<bool>? MatchNotePreview;
 
@@ -274,7 +313,18 @@ public sealed class UiHub : IEventSink
                 foreach (var file in DiagnosticFiles()) TryDelete(file);
                 Send("diagnostics", Diagnostics());
                 break;
-            case "savePlugin" when (string?)payload!["id"] == "obs": Apply(_config() with { Obs = ObsFrom(payload!.AsObject()) }); break;
+            case "savePlugin" when (string?)payload!["id"] == "obs":
+                var reelWasOn = _config().Obs.HighlightReel;
+                Apply(_config() with { Obs = ObsFrom(payload!.AsObject()) });
+                if (!reelWasOn && _config().Obs.HighlightReel) SendFfmpeg();
+                break;
+            case "checkFfmpeg": SendFfmpeg(); break;
+            case "installFfmpeg": _ = InstallFfmpegAsync(); break;
+            case "openFfmpegDownload":
+                const string ffmpegDownload = "https://ffmpeg.org/download.html";
+                try { Process.Start(new ProcessStartInfo(ffmpegDownload) { UseShellExecute = true }); }
+                catch (Exception e) { SendFfmpeg($"Could not open {ffmpegDownload}: {e.Message}"); }
+                break;
             case "testPlugin" when (string?)payload!["id"] == "obs": _ = TestObsAsync(_config().Obs); break;
             case "savePlugin" when (string?)payload!["id"] == "mqtt": Apply(_config() with { Mqtt = MqttFrom(payload!.AsObject()) }); break;
             case "testPlugin" when (string?)payload!["id"] == "mqtt": _ = TestMqttAsync(_config().Mqtt); break;
@@ -822,7 +872,7 @@ public sealed class UiHub : IEventSink
                 ["enabled"] = obs.Enabled,
                 ["status"] = _plugins["obs"].Status,
                 ["lastError"] = _plugins["obs"].Error,
-                ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["highlightReel"] = obs.HighlightReel, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder },
+                ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["highlightReel"] = obs.HighlightReel, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder, ["deleteReplays"] = obs.DeleteReplays },
                 ["rules"] = new JsonArray([.. obs.Rules.Select(r => (JsonNode)new JsonObject
                 {
                     ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["param"] = r.Param,
@@ -842,7 +892,7 @@ public sealed class UiHub : IEventSink
             [.. p["rules"]!.AsArray().Select(r => new ObsRule(
                 (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
                 ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0))],
-            (bool?)c["highlightReel"] ?? false, (double?)c["clipSeconds"] ?? 10, ((string?)c["reelFolder"] ?? "").Trim());
+            (bool?)c["highlightReel"] ?? false, (double?)c["clipSeconds"] ?? 10, ((string?)c["reelFolder"] ?? "").Trim(), (bool?)c["deleteReplays"] ?? false);
     }
 
     JsonObject OverlayPlugin(OverlaySettings o)

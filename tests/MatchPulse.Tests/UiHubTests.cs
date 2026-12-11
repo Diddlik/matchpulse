@@ -218,6 +218,18 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Delete_replays_option_goes_to_the_UI_and_is_saved_from_it()
+    {
+        var obs = () => _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "obs")!;
+        Assert.False((bool?)obs()["config"]!["deleteReplays"]);
+
+        _hub.Receive("""{"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"","highlightReel":true,"deleteReplays":true},"rules":[]}}""");
+
+        Assert.True(_config.Obs.DeleteReplays);
+        Assert.True((bool?)obs()["config"]!["deleteReplays"]);
+    }
+
+    [Fact]
     public void Saving_the_Match_Note_keeps_its_position()
     {
         _config = _config with { MatchNote = new MatchNoteSettings(X: 0.25, Y: 0.75) };
@@ -234,6 +246,96 @@ public sealed class UiHubTests : IDisposable
         _hub.Receive("""{"type":"savePlugin","payload":{"id":"matchnote","enabled":false,"config":{"monitor":"auto","width":280,"fontSize":14,"opacity":0.9}}}""");
 
         Assert.Equal(["ready", "disconnected"], _posted.Where(p => p.Type == "pluginStatus" && (string?)p.Payload!["id"] == "matchnote").Select(p => (string?)p.Payload!["status"]));
+    }
+
+    const string ObsWithReel = """{"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"","highlightReel":true,"clipSeconds":10,"reelFolder":""},"rules":[]}}""";
+
+    JsonNode?[] Ffmpeg() => [.. _posted.Where(p => p.Type == "ffmpeg").Select(p => p.Payload)];
+
+    [Fact]
+    public void Turning_the_highlight_video_on_sends_whether_ffmpeg_is_there()
+    {
+        _hub.FindFfmpeg = () => null;
+        _hub.FindWinget = () => @"C:\winget.exe";
+
+        _hub.Receive(ObsWithReel);
+        _hub.Receive(ObsWithReel); // already on: no second check
+
+        var state = Assert.Single(Ffmpeg())!;
+        Assert.Equal((false, true, null), ((bool?)state["found"], (bool?)state["winget"], (string?)state["error"]));
+    }
+
+    [Fact]
+    public void Check_ffmpeg_sends_its_state()
+    {
+        _hub.FindFfmpeg = () => @"C:\ffmpeg.exe";
+        _hub.FindWinget = () => null;
+
+        _hub.Receive("""{"type":"checkFfmpeg","payload":null}""");
+
+        var state = Assert.Single(Ffmpeg())!;
+        Assert.Equal((true, false), ((bool?)state["found"], (bool?)state["winget"]));
+    }
+
+    [Fact]
+    public void Install_ffmpeg_runs_winget_and_then_checks_again()
+    {
+        string? ran = null;
+        _hub.FindWinget = () => @"C:\winget.exe";
+        _hub.FindFfmpeg = () => null;
+        _hub.RunWinget = winget => { ran = winget; _hub.FindFfmpeg = () => @"C:\ffmpeg.exe"; return Task.FromResult(0); };
+
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+
+        Assert.Equal(@"C:\winget.exe", ran);
+        var state = Ffmpeg().Last()!;
+        Assert.Equal((true, false, null), ((bool?)state["found"], (bool?)state["installing"], (string?)state["error"]));
+    }
+
+    [Fact]
+    public void A_failed_install_sends_an_error()
+    {
+        _hub.FindWinget = () => @"C:\winget.exe";
+        _hub.FindFfmpeg = () => null;
+        _hub.RunWinget = _ => Task.FromResult(1);
+
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+
+        var state = Ffmpeg().Last()!;
+        Assert.False((bool?)state["found"]);
+        Assert.Contains("1", (string?)state["error"]);
+    }
+
+    [Fact]
+    public void An_install_that_throws_still_ends_with_an_error()
+    {
+        _hub.FindWinget = () => @"C:\winget.exe";
+        _hub.FindFfmpeg = () => null;
+        _hub.RunWinget = _ => throw new IOException("winget did not start.");
+
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+
+        var state = Ffmpeg().Last()!;
+        Assert.Equal((false, "winget did not start."), ((bool?)state["installing"], (string?)state["error"]));
+    }
+
+    [Fact]
+    public void While_ffmpeg_installs_a_second_install_is_ignored_and_checks_report_it_as_running()
+    {
+        var runs = 0;
+        var winget = new TaskCompletionSource<int>();
+        _hub.FindWinget = () => @"C:\winget.exe";
+        _hub.FindFfmpeg = () => null;
+        _hub.RunWinget = _ => { runs++; return winget.Task; };
+
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+        _hub.Receive("""{"type":"checkFfmpeg","payload":null}""");
+
+        Assert.Equal(1, runs);
+        Assert.All(Ffmpeg(), state => Assert.True((bool?)state!["installing"]));
+        winget.SetResult(0);
+        Assert.False((bool?)Ffmpeg().Last()!["installing"]);
     }
 
     [Fact]

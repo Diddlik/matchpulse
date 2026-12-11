@@ -43,7 +43,19 @@
       });
       emitCopy({ type: 'sinks', payload: db.sinks });
     }, 400),
-    savePlugin: (p) => { db.plugins = db.plugins.map((x) => (x.id === p.id ? p : x)); },
+    savePlugin: (p) => {
+      const was = db.plugins.find((x) => x.id === p.id);
+      db.plugins = db.plugins.map((x) => (x.id === p.id ? p : x));
+      if (p.id === 'obs' && p.config.highlightReel && !(was && was.config.highlightReel)) handlers.checkFfmpeg();
+    },
+    // Demo: ffmpeg is missing until "Install ffmpeg" was clicked.
+    checkFfmpeg: () => later(() => emitCopy({ type: 'ffmpeg', payload: { found: !!db.ffmpegFound, winget: true, installing: !!db.ffInstalling, error: null } })),
+    installFfmpeg: () => {
+      if (db.ffInstalling) return;
+      db.ffInstalling = true; handlers.checkFfmpeg();
+      later(() => { db.ffmpegFound = true; db.ffInstalling = false; handlers.checkFfmpeg(); }, 2000);
+    },
+    openFfmpegDownload: () => log('INFO', 'ffmpeg download page requested'),
     testPlugin: ({ id }) => later(() => {
       const p = db.plugins.find((x) => x.id === id); if (!p) return;
       const ok = id !== 'obs' || (p.config.host && p.config.port > 0 && p.config.port < 65536);
