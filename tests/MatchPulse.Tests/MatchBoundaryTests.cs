@@ -60,6 +60,7 @@ public class MatchBoundaryTests
 
         Assert.Equal(["match_started", "match_ended"], events.Select(e => e.Type));
         Assert.Equal(Start, events[0].OccurredAt);
+        Assert.Equal(new Dictionary<string, string> { ["game"] = "redsec" }, events[0].Data);
         Assert.Equal(Start.AddSeconds(130), events[1].OccurredAt); // HUD last seen at 9 s
         Assert.Equal(new Dictionary<string, string> { ["result"] = "unknown", ["reason"] = "hud_lost", ["kills"] = "0", ["game"] = "redsec" }, events[1].Data);
         Assert.Equal([1, 2], events.Select(e => e.Sequence));

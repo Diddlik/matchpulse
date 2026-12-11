@@ -139,7 +139,7 @@ public sealed class MatchDetector
                 _log.LogInformation("Cue {Cue} seen at {At:O}", multiplayer ? "mp_score_bar" : Cue.InMatchHud.Name, startedAt);
                 StartMatch(multiplayer);
                 _hudSeenAt = frame.Timestamp;
-                events.Add(Emit("match_started", startedAt));
+                events.Add(Emit("match_started", startedAt, new() { ["game"] = multiplayer ? "multiplayer" : "redsec" }));
                 return events;
             }
         }

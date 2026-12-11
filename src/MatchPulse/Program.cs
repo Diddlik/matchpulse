@@ -92,12 +92,12 @@ static class Program
 
     /// <summary>The Event Sinks the config file asks for.</summary>
     /// <param name="later">Results of OBS rules that run after a delay.</param>
-    /// <param name="reelSaved">The path of each highlight video.</param>
-    public static IEnumerable<IEventSink> Sinks(Config config, HttpClient http, Action<IEventSink, Exception?>? later = null, Action<string>? reelSaved = null) =>
+    /// <param name="log">What the OBS plugin writes to the log.</param>
+    public static IEnumerable<IEventSink> Sinks(Config config, HttpClient http, Action<IEventSink, Exception?>? later = null, Action<string>? log = null) =>
         [
             .. config.Webhooks.Select(url => new WebhookSink(http, url)),
             .. config.Scripts.Select(command => new ScriptSink(command, TimeSpan.FromSeconds(10))),
-            .. config.Obs is { Enabled: true, Rules.Count: > 0 } ? [new ObsSink(config.Obs, later, reelSaved)] : Array.Empty<IEventSink>(),
+            .. config.Obs is { Enabled: true } and ({ Rules.Count: > 0 } or { RecordMatches: true }) ? [new ObsSink(config.Obs, later, log)] : Array.Empty<IEventSink>(),
             .. config.Mqtt.Enabled ? [new MqttSink(config.Mqtt, config.HomeAssistant, later)] : Array.Empty<IEventSink>(),
             .. config.Wled.Enabled ? config.Wled.Devices.Where(d => d.Rules.Count > 0 && d.Host.Trim() != "").Select(d => new WledSink(http, d, later)) : [],
             .. config.Hue.Enabled ? config.Hue.Bridges.Where(b => b.Rules.Count > 0 && b.Host.Trim() != "" && b.AppKey != "").Select(b => new HueSink(http, b, later)) : [],

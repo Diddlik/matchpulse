@@ -130,4 +130,45 @@ public class ConfigTests
 
         Assert.Throws<InvalidDataException>(() => Config.Load(_path));
     }
+    [Fact]
+    public void Match_Recording_is_off_by_default_for_both_games_and_keeps_every_recording()
+    {
+        var obs = Config.LoadOrDefault(_path).Obs;
+
+        Assert.False(obs.RecordMatches);
+        Assert.Equal("both", obs.RecordGames);
+        Assert.Equal(5, obs.KillThreshold);
+        Assert.False(obs.DeleteTooBig);
+        Assert.All([obs.Victory, obs.Kills, obs.Otherwise], o => Assert.Equal(new ObsOutcome("matchpulse", "keep", "", ""), o));
+    }
+
+    [Fact]
+    public void Outcomes_are_loaded_back_after_a_restart()
+    {
+        var saved = new Config([], Obs: new ObsSettings(RecordMatches: true, RecordGames: "redsec", KillThreshold: 3,
+            Victory: new("matchpulse", "move", "Wins/{date}"), Otherwise: new("obs", Shortcut: "Ctrl+Alt+F9"), DeleteTooBig: true));
+
+        saved.Save(_path);
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal((true, "redsec", 3, true), (obs.RecordMatches, obs.RecordGames, obs.KillThreshold, obs.DeleteTooBig));
+        Assert.Equal(new ObsOutcome("matchpulse", "move", "Wins/{date}"), obs.Victory);
+        Assert.Equal(new ObsOutcome(), obs.Kills);
+        Assert.Equal(new ObsOutcome("obs", Shortcut: "Ctrl+Alt+F9"), obs.Otherwise);
+    }
+
+    [Theory]
+    [InlineData("""{ "recordGames": "battlefield" }""")]
+    [InlineData("""{ "killThreshold": 0 }""")]
+    [InlineData("""{ "victory": { "handler": "script" } }""")]
+    [InlineData("""{ "kills": { "fileAction": "copy" } }""")]
+    [InlineData("""{ "otherwise": { "handler": "obs", "shortcut": "Ctrl+Banana" } }""")]
+    [InlineData("""{ "otherwise": { "folder": null } }""")]
+    public void Invalid_Match_Recording_settings_are_rejected(string obs)
+    {
+        File.WriteAllText(Directory.CreateDirectory(Path.GetDirectoryName(_path)!).FullName + "/config.json",
+            $$"""{ "webhooks": [], "obs": {{obs}} }""");
+
+        Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+    }
 }
