@@ -16,9 +16,9 @@ namespace MatchPulse;
 /// With <see cref="ObsSettings.HighlightReel"/>, the replays saved in a Match are joined into a video at <c>match_ended</c>
 /// (see <see cref="HighlightReel"/>). With <see cref="ObsSettings.RecordMatches"/>, each Match is recorded and its Outcome runs at its end.
 /// What is worth a line in the log (a highlight video, a moved recording, ...) goes to <paramref name="log"/>.
-/// <paramref name="recycle"/> replaces the Recycle Bin in tests.
+/// <paramref name="recycle"/> replaces the Recycle Bin, <paramref name="press"/> the key press of a shortcut in tests.
 public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>? later = null, Action<string>? log = null,
-    Func<string, Task>? recycle = null) : IEventSink
+    Func<string, Task>? recycle = null, Action<string>? press = null) : IEventSink
 {
     public ObsSettings Settings => settings;
 
@@ -77,11 +77,17 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             await obs.RequestAsync("StartRecord", alreadyDone: true);
             _recording = e.MatchId;
         }
-        else if (e is { Type: "match_ended", MatchId: { } match } && match == _recording)
+        // An Outcome handled by OBS presses its shortcut also without Match Recording (RecordMatches off).
+        else if (e is { Type: "match_ended", MatchId: { } match } && (match == _recording || !settings.RecordMatches))
         {
             var withoutEnd = e.Data.GetValueOrDefault("reason") is "game_exited" or "stopped";
             var (name, outcome) = settings.OutcomeOf(e);
-            if (!withoutEnd && outcome.Handler == "obs") return; // OBS stops the recording itself
+            if (!withoutEnd && outcome.Handler == "obs")
+            {
+                if (outcome.Shortcut != "") (press ?? Hotkey.Press)(outcome.Shortcut); // OBS stops the recording itself
+                return;
+            }
+            if (match != _recording) return;
             _recording = null;
             string? path;
             await using (var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken))

@@ -332,6 +332,33 @@ public sealed class ObsSinkTests : IDisposable
         Assert.Equal(["StartRecord"], _obs.Requests.Select(r => r.Type));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Outcome_handled_by_OBS_presses_its_shortcut_and_leaves_the_recording_running(bool recordMatches)
+    {
+        var pressed = new List<string>();
+        var settings = Settings() with { RecordMatches = recordMatches, Victory = new("obs", Shortcut: "Ctrl+Alt+F9"), Otherwise = new("obs", Shortcut: "Ctrl+Alt+F10") };
+        var sink = new ObsSink(settings, press: pressed.Add);
+
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        await sink.SendAsync(Ended("m1", "redsec", "victory"), default);
+        await sink.SendAsync(Started("m2", "redsec"), default);
+        await sink.SendAsync(Ended("m2", "redsec", reason: "game_exited"), default); // no end: no Outcome
+
+        Assert.Equal(["Ctrl+Alt+F9"], pressed);
+        Assert.Equal(recordMatches ? ["StartRecord", "StopRecord", "StartRecord", "StopRecord"] : [], _obs.Requests.Select(r => r.Type));
+    }
+
+    [Fact]
+    public void OBS_plugin_runs_for_an_Outcome_shortcut_without_rules_or_Match_Recording()
+    {
+        static bool Runs(ObsSettings obs) => Program.Sinks(new Config([], Obs: obs), new HttpClient()).OfType<ObsSink>().Any();
+
+        Assert.False(Runs(new ObsSettings(Enabled: true, Victory: new("obs"))));
+        Assert.True(Runs(new ObsSettings(Enabled: true, Victory: new("obs", Shortcut: "Ctrl+Alt+F9"))));
+    }
+
     [Fact]
     public async Task Match_without_end_is_stopped_at_the_next_Match_and_logged_without_Outcome()
     {

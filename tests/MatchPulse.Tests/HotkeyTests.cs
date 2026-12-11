@@ -16,6 +16,15 @@ public class HotkeyTests
         Assert.Equal((modifiers, key), Hotkey.Parse(text));
     }
 
+    [Fact]
+    public void Shortcut_is_pressed_as_modifiers_down_key_down_and_up_modifiers_up()
+    {
+        Assert.Equal([(Keys.ControlKey, false), (Keys.Menu, false), (Keys.F9, false), (Keys.F9, true), (Keys.Menu, true), (Keys.ControlKey, true)],
+            Hotkey.KeySequence("Ctrl+Alt+F9"));
+        Assert.Equal([(Keys.ShiftKey, false), (Keys.LWin, false), (Keys.P, false), (Keys.P, true), (Keys.LWin, true), (Keys.ShiftKey, true)],
+            Hotkey.KeySequence("Win+Shift+P"));
+    }
+
     [Theory]
     [InlineData("M")]            // no modifier
     [InlineData("Ctrl+Alt")]     // no key
