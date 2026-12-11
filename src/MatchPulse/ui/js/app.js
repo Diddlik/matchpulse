@@ -377,9 +377,8 @@
                   <label class="field" style="flex:1 1 220px"><span>${esc(t('obs_reel_folder'))}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(p.config.reelFolder || '')}" data-change="obsReelFolder"></label>
                 </div>
                 ${p.config.highlightReel && !p.rules.some((r) => r.action === 'save_replay') ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('obs_reel_norule'))}</span></div>` : ''}
-                ${p.config.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span>${S.ffmpeg.winget
-                  ? `<button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>`
-                  : `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>`}</div>` : ''}
+                ${p.config.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span><button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>${S.ffmpeg.error && !S.ffmpeg.installing
+                  ? `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>` : ''}</div>` : ''}
                 <span class="small muted">${esc(t('obs_reel_d'))}</span>
               </div>` : ''}`; })() : p.id === 'overlay' ? `
             <div class="stack" style="gap:12px">

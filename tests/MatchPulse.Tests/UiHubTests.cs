@@ -17,6 +17,7 @@ public sealed class UiHubTests : IDisposable
     {
         _hub = new UiHub(() => _config, c => { c.Save(Path.Combine(_data, "config.json")); _config = c; }, c => [], _data);
         _hub.Post += (type, payload) => { lock (_posted) _posted.Add((type, payload)); };
+        _hub.DownloadFfmpeg = () => throw new HttpRequestException("offline"); // never the real download in tests
     }
 
     public void Dispose()
@@ -326,7 +327,51 @@ public sealed class UiHubTests : IDisposable
 
         var state = Ffmpeg().Last()!;
         Assert.False((bool?)state["found"]);
-        Assert.Contains("1", (string?)state["error"]);
+        Assert.Contains("code 1", (string?)state["error"]);
+        Assert.Contains("Download: offline", (string?)state["error"]);
+    }
+
+    [Fact]
+    public void When_winget_fails_ffmpeg_is_downloaded()
+    {
+        _hub.FindWinget = () => @"C:\winget.exe";
+        _hub.FindFfmpeg = () => null;
+        _hub.RunWinget = _ => Task.FromResult(-1978335217); // 0x8A15000F: the winget source is broken
+        _hub.DownloadFfmpeg = () => { _hub.FindFfmpeg = () => @"C:\ffmpeg.exe"; return Task.CompletedTask; };
+
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+
+        var state = Ffmpeg().Last()!;
+        Assert.Equal((true, false, null), ((bool?)state["found"], (bool?)state["installing"], (string?)state["error"]));
+    }
+
+    [Fact]
+    public void Without_winget_ffmpeg_is_downloaded_and_winget_is_not_started()
+    {
+        var ran = false;
+        _hub.FindWinget = () => null;
+        _hub.FindFfmpeg = () => null;
+        _hub.RunWinget = _ => { ran = true; return Task.FromResult(0); };
+        _hub.DownloadFfmpeg = () => { _hub.FindFfmpeg = () => @"C:\ffmpeg.exe"; return Task.CompletedTask; };
+
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+
+        Assert.False(ran);
+        Assert.Equal((true, null), ((bool?)Ffmpeg().Last()!["found"], (string?)Ffmpeg().Last()!["error"]));
+    }
+
+    [Fact]
+    public void When_winget_works_nothing_is_downloaded()
+    {
+        var downloaded = false;
+        _hub.FindWinget = () => @"C:\winget.exe";
+        _hub.FindFfmpeg = () => null;
+        _hub.RunWinget = _ => { _hub.FindFfmpeg = () => @"C:\ffmpeg.exe"; return Task.FromResult(0); };
+        _hub.DownloadFfmpeg = () => { downloaded = true; return Task.CompletedTask; };
+
+        _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
+
+        Assert.False(downloaded);
     }
 
     [Fact]
@@ -339,7 +384,7 @@ public sealed class UiHubTests : IDisposable
         _hub.Receive("""{"type":"installFfmpeg","payload":null}""");
 
         var state = Ffmpeg().Last()!;
-        Assert.Equal((false, "winget did not start."), ((bool?)state["installing"], (string?)state["error"]));
+        Assert.Equal((false, "winget did not start. Download: offline"), ((bool?)state["installing"], (string?)state["error"]));
     }
 
     [Fact]

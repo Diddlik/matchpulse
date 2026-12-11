@@ -75,9 +75,9 @@ public sealed class UiHub : IEventSink
     /// <summary>The connected monitors, for the Match Note's monitor list; set by the tray app.</summary>
     public Func<IReadOnlyList<NoteMonitor>> Monitors { get; set; } = () => [];
 
-    /// <summary>Where ffmpeg and winget are (null: not installed), and runs <c>winget install Gyan.FFmpeg</c> in a visible
-    /// console, returning its exit code. Replaced in tests.</summary>
-    public Func<string?> FindFfmpeg { get; set; } = () => HighlightReel.FindOnPath("ffmpeg.exe");
+    /// <summary>Where ffmpeg and winget are (null: not installed), runs <c>winget install Gyan.FFmpeg</c> in a visible
+    /// console, returning its exit code, and downloads ffmpeg without winget (the fallback). Replaced in tests.</summary>
+    public Func<string?> FindFfmpeg { get; set; } = HighlightReel.FindFfmpeg;
     public Func<string?> FindWinget { get; set; } = () => HighlightReel.FindOnPath("winget.exe");
     public Func<string, Task<int>> RunWinget { get; set; } = async winget =>
     {
@@ -86,13 +86,16 @@ public sealed class UiHub : IEventSink
         await process.WaitForExitAsync();
         return process.ExitCode;
     };
+    public Func<Task> DownloadFfmpeg { get; set; } = () => FfmpegDownload.DownloadAsync();
 
-    int _ffmpegInstalling; // 1 while winget runs: a second installFfmpeg is ignored
+    int _ffmpegInstalling; // 1 while winget or the download runs: a second installFfmpeg is ignored
 
     void SendFfmpeg(string? error = null) =>
         Send("ffmpeg", new JsonObject { ["found"] = FindFfmpeg() is not null, ["winget"] = FindWinget() is not null,
             ["installing"] = Volatile.Read(ref _ffmpegInstalling) == 1, ["error"] = error });
 
+    /// <summary>winget first; when there is no winget or ffmpeg is still missing after it (a broken winget source,
+    /// for example), the download.</summary>
     async Task InstallFfmpegAsync()
     {
         if (Interlocked.Exchange(ref _ffmpegInstalling, 1) == 1) return;
@@ -100,8 +103,33 @@ public sealed class UiHub : IEventSink
         try
         {
             SendFfmpeg();
-            var code = await RunWinget(FindWinget() ?? "winget");
-            if (FindFfmpeg() is null) error = $"winget ended with code {code}, ffmpeg was not found.";
+            string? wingetError = null;
+            if (FindWinget() is { } winget)
+            {
+                try
+                {
+                    var code = await RunWinget(winget);
+                    if (FindFfmpeg() is null) wingetError = $"winget ended with code {code}, ffmpeg was not found.";
+                }
+                catch (Exception e)
+                {
+                    wingetError = e.Message;
+                }
+            }
+            if (FindFfmpeg() is null)
+            {
+                string? downloadError = null;
+                try
+                {
+                    await DownloadFfmpeg();
+                    if (FindFfmpeg() is null) downloadError = "the download ended, but ffmpeg was not found.";
+                }
+                catch (Exception e)
+                {
+                    downloadError = e.Message;
+                }
+                if (downloadError is not null) error = string.Join(" ", new[] { wingetError, "Download: " + downloadError }.Where(s => s is not null));
+            }
         }
         catch (Exception e)
         {

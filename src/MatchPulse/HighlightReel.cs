@@ -77,6 +77,9 @@ public static class HighlightReel
             Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine), Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User))
         ?? FindOnPath(exe, Environment.GetEnvironmentVariable("Path"), AppContext.BaseDirectory);
 
+    /// <summary>ffmpeg.exe on the PATH (see <see cref="FindOnPath(string)"/>), else the one <see cref="FfmpegDownload"/> fetched.</summary>
+    public static string? FindFfmpeg() => FindOnPath("ffmpeg.exe") ?? FfmpegDownload.Find();
+
     public static string? FindOnPath(string exe, string? machinePath, string? userPath) =>
         $"{machinePath};{userPath}".Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(dir => Path.Combine(Environment.ExpandEnvironmentVariables(dir), exe)).FirstOrDefault(File.Exists);
@@ -146,7 +149,7 @@ public static class HighlightReel
 
     static async Task FfmpegAsync(params string[] args)
     {
-        var start = new ProcessStartInfo(FindOnPath("ffmpeg.exe") ?? "ffmpeg") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        var start = new ProcessStartInfo(FindFfmpeg() ?? "ffmpeg") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
         foreach (var a in (string[])["-y", "-hide_banner", "-loglevel", "error", .. args]) start.ArgumentList.Add(a);
         Process process;
         try { process = Process.Start(start)!; }
