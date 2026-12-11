@@ -25,6 +25,23 @@ public sealed class OverlayAndReelTests
         }
     }
 
+    const long MB = 1024L * 1024, GB = 1024 * MB;
+
+    [Theory]
+    // MaxCapacity set for the drive
+    [InlineData(2 * GB, 1024, null, HighlightReel.RecycleBinFit.TooBig)]
+    [InlineData(GB, 1024, null, HighlightReel.RecycleBinFit.Fits)]
+    // No settings for the drive: Windows' default, 10 % of the first 40 GB and 5 % of the rest (27648 MB for 500 GB)
+    [InlineData(27 * GB, null, null, HighlightReel.RecycleBinFit.Fits)]
+    [InlineData(28 * GB, null, null, HighlightReel.RecycleBinFit.TooBig)]
+    // Recycle Bin turned off for the drive: never "too big"
+    [InlineData(MB, 1024, 1, HighlightReel.RecycleBinFit.Off)]
+    [InlineData(30 * GB, null, 1, HighlightReel.RecycleBinFit.Off)]
+    public void File_fits_the_Recycle_Bin_of_its_drive_by_its_settings_or_the_Windows_default(long fileBytes, int? maxCapacityMb, int? nukeOnDelete, HighlightReel.RecycleBinFit fit)
+    {
+        Assert.Equal(fit, HighlightReel.FitOf(fileBytes, 500 * GB, maxCapacityMb, nukeOnDelete));
+    }
+
     [Fact]
     public async Task Recycling_tries_every_replay_with_a_full_Windows_path_and_lists_the_failures()
     {
