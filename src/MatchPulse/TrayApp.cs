@@ -96,7 +96,9 @@ sealed class TrayApp : ApplicationContext
     /// <summary>The Event Dispatcher; its Event Sinks are replaced when settings are saved.</summary>
     public EventDispatcher Dispatcher { get; }
 
-    IEnumerable<IEventSink> Sinks() => [Status, _hub, _overlay, _note, .. Program.Sinks(Config, _http, Later, message => _log.LogInformation("OBS: {Message}", message))];
+    IEnumerable<IEventSink> Sinks() => [Status, _hub, _overlay, _note, .. Program.Sinks(Config, _http, Later, message => _log.LogInformation("OBS: {Message}", message), _recording)];
+
+    readonly MatchRecording _recording = new(); // kept across settings saves
 
     // Results of delayed rules and highlight videos: the Event Dispatcher does not see them, so they are logged here.
     void Later(IEventSink sink, Exception? error)
