@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace MatchPulse;
 
@@ -93,9 +95,33 @@ public static class HighlightReel
         if (failed.Count > 0) throw new ObsException("Highlight video: could not move to the Recycle Bin: " + string.Join("; ", failed));
     }
 
-    /// <summary>Moves one file (full Windows path) to the Recycle Bin, without any dialog.</summary>
-    public static async Task RecycleFileAsync(string path) =>
+    /// <summary>Moves one file (full Windows path) to the Recycle Bin, without any dialog. Throws
+    /// <see cref="TooBigForRecycleBinException"/>, before deleting anything, when the file is too big for the Recycle Bin of its drive.</summary>
+    /// A file bigger than the drive's Recycle Bin (MaxCapacity) is deleted for good by DeleteAsync, without an error
+    /// (tried 2026-12-11 on Windows 11: a 30 GB file, Recycle Bin 26431 MB). So the size is checked first.
+    public static async Task RecycleFileAsync(string path)
+    {
+        if (!FitsRecycleBin(path)) throw new TooBigForRecycleBinException($"{path} is too big for the Recycle Bin of its drive.");
         await (await Windows.Storage.StorageFile.GetFileFromPathAsync(path)).DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
+    }
+
+    // Explorer keeps the Recycle Bin settings of each drive under BitBucket\Volume\{guid}: MaxCapacity in MB, NukeOnDelete.
+    // A drive without them is taken as too small: then nothing is deleted that might not go to the Recycle Bin.
+    static bool FitsRecycleBin(string path)
+    {
+        var mount = new StringBuilder(261);
+        var volume = new StringBuilder(50);
+        if (!GetVolumePathName(path, mount, mount.Capacity) || !GetVolumeNameForVolumeMountPoint(mount.ToString(), volume, volume.Capacity)) return false;
+        var guid = volume.ToString()[volume.ToString().IndexOf('{')..].TrimEnd('\\');
+        using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey($@"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}");
+        return key?.GetValue("MaxCapacity") is int maxMb && key.GetValue("NukeOnDelete") is not 1 && new FileInfo(path).Length <= maxMb * 1024L * 1024;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumePathName(string fileName, StringBuilder volumePathName, int bufferLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumeNameForVolumeMountPoint(string volumeMountPoint, StringBuilder volumeName, int bufferLength);
 
     static async Task FfmpegAsync(params string[] args)
     {
@@ -115,3 +141,6 @@ public static class HighlightReel
         }
     }
 }
+
+/// <summary>The file is too big for the Recycle Bin of its drive (or that drive has none); nothing was deleted.</summary>
+public sealed class TooBigForRecycleBinException(string message) : IOException(message);

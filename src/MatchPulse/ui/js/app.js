@@ -790,7 +790,7 @@
     obsDeleteReplays: (v, el) => editPlug((p) => { p.config.deleteReplays = el.checked; }, 'obs'),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
-    obsKills: (v) => editPlug((p) => { p.config.killThreshold = Math.min(99, Math.max(1, Math.round(Number(v)) || 5)); }, 'obs'),
+    obsKills: (v) => editPlug((p) => { p.config.killThreshold = isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v)))); }, 'obs'),
     obsOut: (v, el) => editPlug((p) => { p.config[el.dataset.id][el.dataset.key] = el.dataset.key === 'folder' ? v.trim() : v; }, 'obs'),
     obsTooBig: (v) => editPlug((p) => { p.config.deleteTooBig = v === 'delete'; }, 'obs'),
     obsClip: (v) => editPlug((p) => { p.config.clipSeconds = Math.min(60, Math.max(3, Number(v) || 10)); }, 'obs'),
@@ -853,8 +853,8 @@
   document.addEventListener('keydown', (e) => {
     const out = e.target.dataset && e.target.dataset.shortcut;
     if (e.target.id === 'hk' || out) {
-      e.preventDefault();
       if (e.key === 'Escape' || e.key === 'Tab') return;
+      e.preventDefault();
       const set = (v) => { if (out) editPlug((p) => { p.config[out].shortcut = v; }, 'obs'); else setDraft('toggleHotkey', v); render(); };
       if (e.key === 'Backspace' || e.key === 'Delete') { set(''); return; }
       const key = hotkeyName(e);

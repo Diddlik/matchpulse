@@ -93,12 +93,14 @@ static class Program
     /// <summary>The Event Sinks the config file asks for.</summary>
     /// <param name="later">Results of OBS rules that run after a delay.</param>
     /// <param name="log">What the OBS plugin writes to the log.</param>
-    public static IEnumerable<IEventSink> Sinks(Config config, HttpClient http, Action<IEventSink, Exception?>? later = null, Action<string>? log = null) =>
+    /// <param name="recording">The Match Recording, kept across calls (settings saves).</param>
+    public static IEnumerable<IEventSink> Sinks(Config config, HttpClient http, Action<IEventSink, Exception?>? later = null, Action<string>? log = null,
+        MatchRecording? recording = null) =>
         [
             .. config.Webhooks.Select(url => new WebhookSink(http, url)),
             .. config.Scripts.Select(command => new ScriptSink(command, TimeSpan.FromSeconds(10))),
             .. config.Obs is { Enabled: true } obs && (obs.Rules.Count > 0 || obs.RecordMatches
-                || new[] { obs.Victory, obs.Kills, obs.Otherwise }.Any(o => o is { Handler: "obs", Shortcut: not "" })) ? [new ObsSink(obs, later, log)] : Array.Empty<IEventSink>(),
+                || new[] { obs.Victory, obs.Kills, obs.Otherwise }.Any(o => o is { Handler: "obs", Shortcut: not "" })) ? [new ObsSink(obs, later, log, recording: recording)] : Array.Empty<IEventSink>(),
             .. config.Mqtt.Enabled ? [new MqttSink(config.Mqtt, config.HomeAssistant, later)] : Array.Empty<IEventSink>(),
             .. config.Wled.Enabled ? config.Wled.Devices.Where(d => d.Rules.Count > 0 && d.Host.Trim() != "").Select(d => new WledSink(http, d, later)) : [],
             .. config.Hue.Enabled ? config.Hue.Bridges.Where(b => b.Rules.Count > 0 && b.Host.Trim() != "" && b.AppKey != "").Select(b => new HueSink(http, b, later)) : [],

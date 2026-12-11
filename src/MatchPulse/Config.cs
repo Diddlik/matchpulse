@@ -183,10 +183,6 @@ public sealed record ObsSettings(bool Enabled = false, string Host = "localhost"
     public IReadOnlyList<ObsRule> Rules { get; init; } = Rules ?? [];
 }
 
-/// <summary>When <see cref="Event"/> happens, run <see cref="Action"/> after <see cref="DelaySeconds"/>.
-/// <see cref="Param"/>: scene (<c>switch_scene</c>), source (<c>set_text</c>, <c>show_source</c>), chapter name (<c>record_chapter</c>)
-/// or replay file name (<c>save_replay</c>, empty keeps the OBS name). <see cref="Text"/>: the text of <c>set_text</c>.
-/// <see cref="DurationSeconds"/>: how long <c>show_source</c> shows the source (0 keeps it shown). Texts take <see cref="ObsTemplate"/> placeholders.</summary>
 /// <summary>What happens with a Match Recording at the end of its Match. <see cref="Handler"/> <c>matchpulse</c>: stop the recording,
 /// then <see cref="FileAction"/> <c>keep</c>, <c>move</c> (to <see cref="Folder"/>: relative to the recording's folder or absolute,
 /// <see cref="ObsTemplate"/> placeholders, "" for a folder named after the Outcome) or <c>delete</c> (Recycle Bin).
@@ -197,6 +193,10 @@ public sealed record ObsOutcome(string Handler = "matchpulse", string FileAction
     public static readonly string[] FileActions = ["keep", "move", "delete"];
 }
 
+/// <summary>When <see cref="Event"/> happens, run <see cref="Action"/> after <see cref="DelaySeconds"/>.
+/// <see cref="Param"/>: scene (<c>switch_scene</c>), source (<c>set_text</c>, <c>show_source</c>), chapter name (<c>record_chapter</c>)
+/// or replay file name (<c>save_replay</c>, empty keeps the OBS name). <see cref="Text"/>: the text of <c>set_text</c>.
+/// <see cref="DurationSeconds"/>: how long <c>show_source</c> shows the source (0 keeps it shown). Texts take <see cref="ObsTemplate"/> placeholders.</summary>
 public sealed record ObsRule(string Id, string Event, string Action, string Param = "", string Text = "", double DelaySeconds = 0, double DurationSeconds = 0);
 
 /// <summary>MQTT plugin: broker connection and topics. Events go to <c>&lt;TopicPrefix&gt;/events/&lt;type&gt;</c>, availability to
