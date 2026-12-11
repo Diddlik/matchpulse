@@ -872,7 +872,9 @@ public sealed class UiHub : IEventSink
                 ["enabled"] = obs.Enabled,
                 ["status"] = _plugins["obs"].Status,
                 ["lastError"] = _plugins["obs"].Error,
-                ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["highlightReel"] = obs.HighlightReel, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder, ["deleteReplays"] = obs.DeleteReplays },
+                ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["highlightReel"] = obs.HighlightReel, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder, ["deleteReplays"] = obs.DeleteReplays,
+                    ["recordMatches"] = obs.RecordMatches, ["recordGames"] = obs.RecordGames, ["killThreshold"] = obs.KillThreshold, ["deleteTooBig"] = obs.DeleteTooBig,
+                    ["victory"] = Outcome(obs.Victory), ["kills"] = Outcome(obs.Kills), ["otherwise"] = Outcome(obs.Otherwise) },
                 ["rules"] = new JsonArray([.. obs.Rules.Select(r => (JsonNode)new JsonObject
                 {
                     ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["param"] = r.Param,
@@ -892,8 +894,15 @@ public sealed class UiHub : IEventSink
             [.. p["rules"]!.AsArray().Select(r => new ObsRule(
                 (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
                 ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0))],
-            (bool?)c["highlightReel"] ?? false, (double?)c["clipSeconds"] ?? 10, ((string?)c["reelFolder"] ?? "").Trim(), (bool?)c["deleteReplays"] ?? false);
+            (bool?)c["highlightReel"] ?? false, (double?)c["clipSeconds"] ?? 10, ((string?)c["reelFolder"] ?? "").Trim(), (bool?)c["deleteReplays"] ?? false,
+            (bool?)c["recordMatches"] ?? false, (string?)c["recordGames"] ?? "both", (int?)c["killThreshold"] ?? 5,
+            OutcomeFrom(c["victory"]), OutcomeFrom(c["kills"]), OutcomeFrom(c["otherwise"]), (bool?)c["deleteTooBig"] ?? false);
     }
+
+    static JsonObject Outcome(ObsOutcome o) => new() { ["handler"] = o.Handler, ["fileAction"] = o.FileAction, ["folder"] = o.Folder, ["shortcut"] = o.Shortcut };
+
+    static ObsOutcome? OutcomeFrom(JsonNode? o) => o is null ? null
+        : new((string?)o["handler"] ?? "matchpulse", (string?)o["fileAction"] ?? "keep", ((string?)o["folder"] ?? "").Trim(), ((string?)o["shortcut"] ?? "").Trim());
 
     JsonObject OverlayPlugin(OverlaySettings o)
     {

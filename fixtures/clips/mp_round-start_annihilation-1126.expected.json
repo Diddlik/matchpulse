@@ -11,7 +11,9 @@
     {
       "type": "match_started",
       "offset": 8.5,
-      "data": {}
+      "data": {
+        "game": "multiplayer"
+      }
     }
   ],
   "notes": "Annihilation (Vernichtung, Eastwood) round start: the score bar appears at 8.5 s. Its team boxes are grey and translucent, so the bar is found by its outline (mp_score_bar), not by colour."

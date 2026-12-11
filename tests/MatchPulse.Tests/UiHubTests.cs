@@ -230,6 +230,29 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Match_Recording_and_its_Outcomes_go_to_the_UI_and_are_saved_from_it()
+    {
+        var obs = () => _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "obs")!["config"]!;
+        Assert.Equal((false, "both", 5, false), ((bool?)obs()["recordMatches"], (string?)obs()["recordGames"], (int?)obs()["killThreshold"], (bool?)obs()["deleteTooBig"]));
+        Assert.Equal(("matchpulse", "keep", "", ""), ((string?)obs()["victory"]!["handler"], (string?)obs()["victory"]!["fileAction"], (string?)obs()["victory"]!["folder"], (string?)obs()["victory"]!["shortcut"]));
+
+        _hub.Receive("""
+            {"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"",
+            "recordMatches":true,"recordGames":"redsec","killThreshold":3,"deleteTooBig":true,
+            "victory":{"handler":"matchpulse","fileAction":"move","folder":" Wins/{date} ","shortcut":""},
+            "kills":{"handler":"obs","fileAction":"keep","folder":"","shortcut":" Ctrl+Alt+F9 "},
+            "otherwise":{"handler":"matchpulse","fileAction":"delete","folder":"","shortcut":""}},"rules":[]}}
+            """);
+
+        var saved = _config.Obs;
+        Assert.Equal((true, "redsec", 3, true), (saved.RecordMatches, saved.RecordGames, saved.KillThreshold, saved.DeleteTooBig));
+        Assert.Equal(new ObsOutcome("matchpulse", "move", "Wins/{date}"), saved.Victory);
+        Assert.Equal(new ObsOutcome("obs", Shortcut: "Ctrl+Alt+F9"), saved.Kills);
+        Assert.Equal(new ObsOutcome("matchpulse", "delete"), saved.Otherwise);
+        Assert.Equal("Ctrl+Alt+F9", (string?)obs()["kills"]!["shortcut"]);
+    }
+
+    [Fact]
     public void Saving_the_Match_Note_keeps_its_position()
     {
         _config = _config with { MatchNote = new MatchNoteSettings(X: 0.25, Y: 0.75) };

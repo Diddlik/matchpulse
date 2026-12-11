@@ -57,6 +57,38 @@ public sealed class Hotkey : NativeWindow, IDisposable
         return modifiers != 0 && key is { } found ? (modifiers, found) : null;
     }
 
+    /// <summary>The key presses of shortcut <paramref name="text"/> (see <see cref="Parse"/>): modifiers down (Ctrl, Alt, Shift, Win),
+    /// the key down and up, modifiers up. Empty when it is not valid.</summary>
+    public static (Keys Key, bool Up)[] KeySequence(string text)
+    {
+        if (Parse(text) is not { } shortcut) return [];
+        Keys[] modifiers = [.. new[] { (0x2u, Keys.ControlKey), (0x1u, Keys.Menu), (0x4u, Keys.ShiftKey), (0x8u, Keys.LWin) }
+            .Where(m => (shortcut.Modifiers & m.Item1) != 0).Select(m => m.Item2)];
+        return [.. modifiers.Select(k => (k, false)), (shortcut.Key, false), (shortcut.Key, true), .. modifiers.Reverse().Select(k => (k, true))];
+    }
+
+    /// <summary>Presses shortcut <paramref name="text"/> as a normal global key press (SendInput), e.g. for an OBS hotkey.</summary>
+    public static void Press(string text)
+    {
+        var inputs = KeySequence(text).Select(k => new Input { Type = 1, U = new() { Key = new() { Vk = (ushort)k.Key, Flags = k.Up ? 0x2u : 0 } } }).ToArray();
+        if (inputs.Length > 0 && SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>()) != inputs.Length)
+            throw new InvalidOperationException($"Windows did not press the shortcut {text}.");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct KeyInput { public ushort Vk, Scan; public uint Flags, Time; public IntPtr ExtraInfo; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MouseInput { public int X, Y; public uint Data, Flags, Time; public IntPtr ExtraInfo; } // the largest member sizes INPUT
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct InputUnion { [FieldOffset(0)] public KeyInput Key; [FieldOffset(0)] public MouseInput Mouse; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Input { public uint Type; public InputUnion U; }
+
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint count, Input[] inputs, int size);
+
     static bool Allowed(Keys k) =>
         k is >= Keys.A and <= Keys.Z or >= Keys.D0 and <= Keys.D9 or >= Keys.F1 and <= Keys.F24 or >= Keys.NumPad0 and <= Keys.NumPad9
             or Keys.Pause or Keys.Insert or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown;

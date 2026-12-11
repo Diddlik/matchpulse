@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace MatchPulse;
 
@@ -93,9 +95,54 @@ public static class HighlightReel
         if (failed.Count > 0) throw new ObsException("Highlight video: could not move to the Recycle Bin: " + string.Join("; ", failed));
     }
 
-    /// <summary>Moves one file (full Windows path) to the Recycle Bin, without any dialog.</summary>
-    public static async Task RecycleFileAsync(string path) =>
+    /// <summary>Moves one file (full Windows path) to the Recycle Bin, without any dialog. Throws, before deleting anything,
+    /// <see cref="TooBigForRecycleBinException"/> when the file is too big for the Recycle Bin of its drive, and
+    /// <see cref="IOException"/> when that drive has no Recycle Bin or it is turned off (files deleted at once).</summary>
+    /// A file bigger than the drive's Recycle Bin (MaxCapacity) is deleted for good by DeleteAsync, without an error
+    /// (tried 2026-12-11 on Windows 11: a 30 GB file, Recycle Bin 26431 MB). So the size is checked first.
+    public static async Task RecycleFileAsync(string path)
+    {
+        switch (FitOf(path))
+        {
+            case null: throw new IOException($"{path} is on a drive without a Recycle Bin.");
+            case RecycleBinFit.Off: throw new IOException($"{path} was not deleted: the Recycle Bin of its drive is turned off (files are deleted at once).");
+            case RecycleBinFit.TooBig: throw new TooBigForRecycleBinException($"{path} is too big for the Recycle Bin of its drive.");
+        }
         await (await Windows.Storage.StorageFile.GetFileFromPathAsync(path)).DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
+    }
+
+    public enum RecycleBinFit { Fits, TooBig, Off }
+
+    /// <summary>Whether a file fits the Recycle Bin of its drive, from the drive's settings: MaxCapacity in MB and
+    /// NukeOnDelete (1: the Recycle Bin is off), each null when not set.</summary>
+    /// A drive without MaxCapacity (Explorer writes it only once the drive's Recycle Bin settings are used) has the Windows
+    /// default size, which since Windows Vista is 10 % of the first 40 GB and 5 % of the rest (Raymond Chen, The Old New
+    /// Thing, 2014-07-01, "What is the default size of the Recycle Bin"). It is computed from the drive's size, as without disk quotas.
+    public static RecycleBinFit FitOf(long fileBytes, long volumeBytes, int? maxCapacityMb, int? nukeOnDelete)
+    {
+        if (nukeOnDelete == 1) return RecycleBinFit.Off;
+        const long GB = 1024L * 1024 * 1024;
+        var capacity = maxCapacityMb is { } mb ? mb * 1024L * 1024 : Math.Min(volumeBytes, 40 * GB) / 10 + Math.Max(0, volumeBytes - 40 * GB) / 20;
+        return fileBytes <= capacity ? RecycleBinFit.Fits : RecycleBinFit.TooBig;
+    }
+
+    // Explorer keeps the Recycle Bin settings of each drive under BitBucket\Volume\{guid}. Null: the drive has no
+    // volume GUID (a network drive), so no Recycle Bin.
+    static RecycleBinFit? FitOf(string path)
+    {
+        var mount = new StringBuilder(261);
+        var volume = new StringBuilder(50);
+        if (!GetVolumePathName(path, mount, mount.Capacity) || !GetVolumeNameForVolumeMountPoint(mount.ToString(), volume, volume.Capacity)) return null;
+        var guid = volume.ToString()[volume.ToString().IndexOf('{')..].TrimEnd('\\');
+        using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey($@"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}");
+        return FitOf(new FileInfo(path).Length, new DriveInfo(mount.ToString()).TotalSize, key?.GetValue("MaxCapacity") as int?, key?.GetValue("NukeOnDelete") as int?);
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumePathName(string fileName, StringBuilder volumePathName, int bufferLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumeNameForVolumeMountPoint(string volumeMountPoint, StringBuilder volumeName, int bufferLength);
 
     static async Task FfmpegAsync(params string[] args)
     {
@@ -115,3 +162,6 @@ public static class HighlightReel
         }
     }
 }
+
+/// <summary>The file is too big for the Recycle Bin of its drive (or that drive has none); nothing was deleted.</summary>
+public sealed class TooBigForRecycleBinException(string message) : IOException(message);

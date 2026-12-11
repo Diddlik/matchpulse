@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net.WebSockets;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -14,9 +15,13 @@ namespace MatchPulse;
 /// Starting what already runs, or stopping what does not, is not an error.
 /// </summary>
 /// With <see cref="ObsSettings.HighlightReel"/>, the replays saved in a Match are joined into a video at <c>match_ended</c>
-/// (see <see cref="HighlightReel"/>); its path goes to <paramref name="reelSaved"/>. <paramref name="recycle"/> replaces the Recycle Bin in tests.
-public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>? later = null, Action<string>? reelSaved = null,
-    Func<string, Task>? recycle = null) : IEventSink
+/// (see <see cref="HighlightReel"/>). With <see cref="ObsSettings.RecordMatches"/>, each Match is recorded and its Outcome runs at its end.
+/// What is worth a line in the log (a highlight video, a moved recording, ...) goes to <paramref name="log"/>.
+/// <paramref name="recycle"/> replaces the Recycle Bin, <paramref name="press"/> the key press of a shortcut in tests.
+/// <paramref name="recording"/> keeps the Match Recording across settings saves, which build a new ObsSink.
+/// Disposing waits for the Outcome's file actions still running (the Event Dispatcher does so when it completes or replaces the sink).
+public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>? later = null, Action<string>? log = null,
+    Func<string, Task>? recycle = null, Action<string>? press = null, MatchRecording? recording = null) : IEventSink, IAsyncDisposable
 {
     public ObsSettings Settings => settings;
 
@@ -26,6 +31,16 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     const int ReplayBufferOff = 501; // OBS: OutputNotRunning
 
+    readonly MatchRecording _recording = recording ?? new();
+    readonly List<Task> _fileActions = []; // under _lock
+
+    public async ValueTask DisposeAsync()
+    {
+        Task[] pending;
+        lock (_lock) pending = [.. _fileActions];
+        await Task.WhenAll(pending); // Background reports their errors to later
+    }
+
     public async Task SendAsync(GameEvent gameEvent, CancellationToken cancellationToken)
     {
         var rules = settings.Rules.Where(r => ObsSettings.Matches(r.Event, gameEvent)).ToList();
@@ -33,7 +48,24 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         var delayedReplays = rules.Where(r => r.DelaySeconds > 0)
             .Select(rule => (rule, task: Later(TimeSpan.FromSeconds(rule.DelaySeconds), session => RunAsync(session, rule, gameEvent), rule.Action == "save_replay")))
             .Where(x => x.rule.Action == "save_replay").Select(x => x.task).ToList();
-        try { await RunNowAsync(rules.Where(r => r.DelaySeconds <= 0).ToList(), gameEvent, cancellationToken); }
+        try
+        {
+            // The recording first: at match_ended it is stopped before a rule of the Player's can stop it, so its file is known.
+            // Its file action (a move can take long) runs after the rules: in the background when there is later to report
+            // to, else before SendAsync returns, so its error is not lost.
+            Func<Task>? fileAction = null;
+            List<Exception> errors = [];
+            try { fileAction = await RecordAsync(gameEvent, cancellationToken); }
+            catch (Exception e) when (e is not OperationCanceledException) { errors.Add(e); }
+            try { await RunNowAsync(rules.Where(r => r.DelaySeconds <= 0).ToList(), gameEvent, cancellationToken); }
+            catch (Exception e) when (e is not OperationCanceledException) { errors.Add(e); }
+            if (fileAction is not null && later is not null) Track(Background(fileAction));
+            else if (fileAction is not null)
+                try { await fileAction(); }
+                catch (Exception e) { errors.Add(e); }
+            if (errors.Count == 1) ExceptionDispatchInfo.Throw(errors[0]);
+            if (errors.Count > 1) throw new AggregateException(errors);
+        }
         finally { if (gameEvent is { Type: "match_ended", MatchId: { } matchId }) Reel(gameEvent, matchId, delayedReplays); }
     }
 
@@ -47,6 +79,124 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             try { await RunAsync(session, rule, gameEvent); }
             catch (Exception e) when (e is ObsException) { errors.Add(e); }
         if (errors.Count > 0) throw new ObsException(string.Join(" ", errors.Select(e => e.Message)), errors.OfType<ObsException>().Select(e => e.Code).FirstOrDefault(c => c is not null));
+    }
+
+    // Match Recording: started at match_started of a selected game, stopped at its match_ended, which then runs its Outcome.
+    // A Match without end (no match_ended, or one for a closed game or a stopped MatchPulse) is stopped and logged, without Outcome.
+    // Returns the Outcome's file action, if any.
+    // The old and the new ObsSink of a settings save share the Match Recording: one changes it at a time.
+    async Task<Func<Task>?> RecordAsync(GameEvent e, CancellationToken cancellationToken)
+    {
+        await _recording.Gate.WaitAsync(cancellationToken);
+        try { return await RecordLockedAsync(e, cancellationToken); }
+        finally { _recording.Gate.Release(); }
+    }
+
+    async Task<Func<Task>?> RecordLockedAsync(GameEvent e, CancellationToken cancellationToken)
+    {
+        if (e.Type == "match_started")
+        {
+            var record = settings.RecordMatches && (settings.RecordGames == "both" || e.Data.GetValueOrDefault("game") == settings.RecordGames);
+            if (_recording.Match is not null)
+            {
+                await using var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken);
+                await obs.RequestAsync("StopRecord", alreadyDone: true);
+                log?.Invoke(_recording.StopFailed
+                    ? "Match Recording stopped at the start of the next Match: stopping it at the end of its Match had failed."
+                    : "Match Recording stopped at the start of the next Match: its Match had no end.");
+                (_recording.Match, _recording.StopFailed) = (null, false);
+            }
+            else if (_recording.ObsStopsSince is { } handoff)
+            {
+                // Checked once: OBS not answering counts as not recording. Only the recording of the last Match is stopped,
+                // not one the Player started after it (it ran for less time than has passed since the handoff).
+                _recording.ObsStopsSince = null;
+                try
+                {
+                    await using var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken);
+                    var since = DateTimeOffset.UtcNow - handoff; // before asking, so a recording from before the handoff ran longer
+                    var status = await obs.RequestAsync("GetRecordStatus");
+                    var ran = TimeSpan.FromMilliseconds((long?)status?["outputDuration"] ?? 0);
+                    if ((bool?)status?["outputActive"] == true && ran > since)
+                    {
+                        await obs.RequestAsync("StopRecord", alreadyDone: true);
+                        log?.Invoke("Match Recording stopped at the start of the next Match: OBS did not stop it for its Outcome.");
+                    }
+                }
+                catch (Exception x) when (x is not OperationCanceledException)
+                {
+                    log?.Invoke($"Could not check that OBS stopped the Match Recording for its Outcome: {x.Message}");
+                }
+            }
+            if (!record) return null;
+            await using (var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken))
+                await obs.RequestAsync("StartRecord", alreadyDone: true);
+            _recording.Match = e.MatchId;
+        }
+        // An Outcome handled by OBS presses its shortcut also without Match Recording (RecordMatches off).
+        else if (e is { Type: "match_ended", MatchId: { } match } && (match == _recording.Match || !settings.RecordMatches))
+        {
+            var withoutEnd = e.Data.GetValueOrDefault("reason") is "game_exited" or "stopped";
+            var (name, outcome) = settings.OutcomeOf(e);
+            if (!withoutEnd && outcome.Handler == "obs")
+            {
+                if (outcome.Shortcut != "") (press ?? Hotkey.Press)(outcome.Shortcut); // OBS stops the recording itself
+                if (match == _recording.Match) (_recording.Match, _recording.ObsStopsSince) = (null, DateTimeOffset.UtcNow);
+                return null;
+            }
+            if (match != _recording.Match) return null;
+            string? path;
+            _recording.StopFailed = true; // until StopRecord succeeded
+            await using (var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken))
+                path = (string?)(await obs.RequestAsync("StopRecord", alreadyDone: true))?["outputPath"];
+            (_recording.Match, _recording.StopFailed) = (null, false);
+            if (withoutEnd) log?.Invoke($"Match Recording {path} stopped: the Match had no end ({e.Data["reason"]}).");
+            else if (outcome.FileAction != "keep")
+            {
+                if (path is null || !File.Exists(path)) throw new ObsException($"Match Recording {path} is not on this PC, so its Outcome did not run.");
+                return () => ApplyAsync(outcome, path, e, name switch { "victory" => "Victory", "kills" => $"{settings.KillThreshold}+ Kills", _ => "Other" });
+            }
+        }
+        return null;
+    }
+
+    // Moves or deletes the Match Recording at path; defaultFolder is the move's folder when the Outcome names none or it fills to "".
+    async Task ApplyAsync(ObsOutcome outcome, string path, GameEvent ended, string defaultFolder)
+    {
+        path = Path.GetFullPath(path); // OBS reports paths with forward slashes
+        // OBS may hold the file for a moment after StopRecord. Only a writer counts: readers (a virus scanner, Explorer) do not.
+        for (var attempt = 1; ; attempt++)
+            try { using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete)) break; }
+            catch (IOException) when (attempt < 5) { await Task.Delay(1000); }
+        if (outcome.FileAction == "move")
+        {
+            var filled = ObsTemplate.Fill(outcome.Folder, ended);
+            var root = Path.GetPathRoot(filled) ?? "";
+            // "C:x" or "\\x" would depend on the current folder of a drive: only full paths and relative ones.
+            if (root != "" && !Path.IsPathFullyQualified(filled))
+                throw new ObsException($"Match Recording {path} not moved: its folder {filled} is neither a full path nor relative.");
+            // "." and ".." are dropped, so a relative folder stays inside the recording's folder.
+            var segments = filled[root.Length..].Split('/', '\\').Select(SafeName).Where(s => s is not ("" or "." or "..")).ToArray();
+            var relative = segments.Length == 0 && root == "" ? defaultFolder : Path.Combine([root, .. segments]);
+            var folder = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(path)!, relative)).FullName;
+            var name = Path.GetFileNameWithoutExtension(path);
+            var target = Path.Combine(folder, Path.GetFileName(path));
+            for (var n = 2; File.Exists(target); n++) target = Path.Combine(folder, $"{name} ({n}){Path.GetExtension(path)}");
+            File.Move(path, target);
+            log?.Invoke($"Match Recording moved to {target}");
+            return;
+        }
+        try { await (recycle ?? HighlightReel.RecycleFileAsync)(path); }
+        catch (TooBigForRecycleBinException e)
+        {
+            if (!settings.DeleteTooBig)
+            {
+                log?.Invoke($"Match Recording {path} kept: it could not go to the Recycle Bin ({e.Message}).");
+                return;
+            }
+            File.Delete(path);
+            log?.Invoke($"Match Recording {path} deleted for good: it could not go to the Recycle Bin ({e.Message}).");
+        }
     }
 
     /// <summary>Connects and asks for the OBS version; throws when OBS cannot be reached or rejects the password.</summary>
@@ -140,13 +290,28 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     static Task SetEnabledAsync(ObsSession obs, string scene, int item, bool enabled) =>
         obs.RequestAsync("SetSceneItemEnabled", new JsonObject { ["sceneName"] = scene, ["sceneItemId"] = item, ["sceneItemEnabled"] = enabled });
 
-    Task Later(TimeSpan delay, Func<ObsSession, Task> action, bool replayEvents) => Task.Run(async () =>
+    Task Later(TimeSpan delay, Func<ObsSession, Task> action, bool replayEvents) => Background(async () =>
     {
         await Task.Delay(delay);
+        await using var session = await ObsSession.ConnectAsync(settings, replayEvents, CancellationToken.None);
+        await action(session);
+    });
+
+    void Track(Task fileAction)
+    {
+        lock (_lock)
+        {
+            _fileActions.RemoveAll(t => t.IsCompleted);
+            _fileActions.Add(fileAction);
+        }
+    }
+
+    // Runs action on the thread pool and reports its result to later.
+    Task Background(Func<Task> action) => Task.Run(async () =>
+    {
         try
         {
-            await using var session = await ObsSession.ConnectAsync(settings, replayEvents, CancellationToken.None);
-            await action(session);
+            await action();
             later?.Invoke(this, null);
         }
         catch (Exception e)
@@ -172,7 +337,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             try
             {
                 var reel = await HighlightReel.BuildAsync(replays, settings.ClipSeconds, ended.OccurredAt, matchId, ObsTemplate.Fill(settings.ReelFolder, ended));
-                reelSaved?.Invoke(reel);
+                log?.Invoke($"Highlight video {reel}");
                 if (settings.DeleteReplays) await HighlightReel.RecycleAsync(replays, recycle);
                 later?.Invoke(this, null);
             }
@@ -187,7 +352,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     string RenameReplay(string path, string name)
     {
         if (!File.Exists(path)) throw new ObsException($"Saved replay {path} is not on this PC, so it cannot be renamed.");
-        var safe = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim();
+        var safe = SafeName(name);
         var target = Path.Combine(Path.GetDirectoryName(path)!, safe + Path.GetExtension(path));
         for (var n = 2; File.Exists(target); n++)
             target = Path.Combine(Path.GetDirectoryName(path)!, $"{safe}-{n}{Path.GetExtension(path)}");
@@ -195,7 +360,22 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         return target;
     }
 
+    static string SafeName(string name) => string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim();
+
     public override string ToString() => $"OBS {settings.Host}:{settings.Port}";
+}
+
+/// <summary>The Match Recording that MatchPulse started, kept outside <see cref="ObsSink"/> so a settings save does not lose it.</summary>
+public sealed class MatchRecording
+{
+    /// <summary>The Match whose recording MatchPulse started and has not stopped.</summary>
+    public string? Match { get; set; }
+    /// <summary>Stopping the recording at the end of its Match failed; the next Match stops it.</summary>
+    public bool StopFailed { get; set; }
+    /// <summary>When the Outcome of the last Match left stopping the recording to OBS; the next Match checks that OBS did.</summary>
+    public DateTimeOffset? ObsStopsSince { get; set; }
+    /// <summary>Held while an ObsSink changes the Match Recording: after a settings save, the old and the new one may run at once.</summary>
+    public SemaphoreSlim Gate { get; } = new(1, 1);
 }
 
 /// <summary>Placeholders in OBS texts, chapter names and replay file names.</summary>

@@ -63,7 +63,7 @@
     selEvent: null, evFilter: 'all', copied: false,
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
-    autoRefresh: true, logFilter: 'all', plugSel: 'obs', devSel: {}, newApp: '', liveIdx: -1, toast: '',
+    autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', devSel: {}, newApp: '', liveIdx: -1, toast: '',
     livePreview: false, preview: null, ffmpeg: null
   };
 
@@ -331,7 +331,11 @@
         <section class="card pane-sticky" style="flex:3 1 520px;min-width:0;gap:18px">
           <div class="row-flex"><h2 class="grow" style="font-size:18px">${esc(t('pl_' + p.id))}</h2><span class="status-text ${plugCls(s)}"><span class="dot"></span>${esc(psLabel(p.id, s))}</span></div>
           ${!p.enabled ? `<div class="notice row-flex"><span class="small" style="flex:1 1 260px">${esc(t('pl_off_note'))}</span><button type="button" class="btn s primary" data-act="plugOn" data-arg="${p.id}">${esc(t('turn_on'))}</button></div>` : ''}
-          ${p.id === 'obs' ? `
+          ${p.id === 'obs' ? (() => { const c = p.config, outs = ['victory', 'kills', 'otherwise'];
+            const warn = { conn: p.enabled && p.status === 'error', rec: outs.some((o) => c[o].handler === 'obs' && !c[o].shortcut), reel: p.config.highlightReel && (!p.rules.some((r) => r.action === 'save_replay') || (S.ffmpeg && !S.ffmpeg.found)) }; return `
+            <div class="segmented" role="tablist" aria-label="${esc(t('pl_obs'))}">${['conn', 'rec', 'reel', 'rules'].map((id) => `
+              <button type="button" id="obs-tab-${id}" role="tab" aria-selected="${id === S.obsTab}" data-act="obsTab" data-arg="${id}">${esc(t('obs_tab_' + id))}${warn[id] ? `<span class="dot st-warn" role="img" aria-label="${esc(t('obs_tab_warn'))}"></span>` : ''}</button>`).join('')}</div>
+            ${S.obsTab === 'conn' ? `
             <div class="stack" style="gap:12px">
               <h3>${esc(t('obs_conn'))}</h3>
               <div class="row-flex" style="align-items:flex-end">
@@ -342,7 +346,29 @@
               </div>
               ${p.enabled && (p.status === 'error' || p.status === 'ruleFailed') ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(p.lastError || t('obs_err'))}</div>` : ''}
               <span class="small muted">${esc(t('obs_hint'))}</span>
-              <div class="stack-s" style="gap:8px;padding-top:12px;border-top:1px solid var(--border)">
+            </div>` : S.obsTab === 'rec' ? `
+              <div class="stack" style="gap:12px">
+                <h3>${esc(t('obs_tab_rec'))}</h3>
+                <div class="row-flex" style="gap:16px">
+                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.recordMatches ? 'checked' : ''} data-change="obsRec"><span>${esc(t('obs_rec_on'))}</span></label>
+                  <span class="row-flex small muted" style="gap:8px">${esc(t('obs_rec_games'))}${seg([['redsec', 'REDSEC'], ['multiplayer', 'Multiplayer'], ['both', t('obs_rec_both')]], c.recordGames, 'obsRecGames', 'radio')}</span>
+                </div>
+                <div class="stack-s" style="gap:8px">
+                  <h3>${esc(t('obs_rec_outcomes'))}</h3>
+                  ${outs.map((o) => { const x = c[o], off = !c.recordMatches; return `
+                  <div class="rule">
+                    <strong style="flex:0 0 140px">${o === 'kills' ? `<label class="row-flex" style="gap:6px;flex-wrap:nowrap">≥ <input class="input num" type="number" min="1" max="99" step="1" style="width:60px" value="${c.killThreshold}" aria-label="${esc(t('obs_rec_n'))}" data-change="obsKills"> Kills</label>` : esc(t('obs_rec_' + o))}</strong>
+                    <select class="select" aria-label="${esc(t('obs_rec_handler'))}" data-change="obsOut" data-id="${o}" data-key="handler">${['matchpulse', 'obs'].map((h) => `<option value="${h}" ${x.handler === h ? 'selected' : ''}>${h === 'obs' ? 'OBS' : 'MatchPulse'}</option>`).join('')}</select>
+                    ${x.handler === 'obs' ? `<input id="obs-sc-${o}" class="input mono" type="text" readonly style="width:170px;text-align:center;cursor:pointer" value="${esc(x.shortcut || t('hotkey_none'))}" aria-label="${esc(t('obs_rec_shortcut'))}" data-shortcut="${o}">` : `
+                    <select class="select" aria-label="${esc(t('obs_rec_file'))}" ${off ? 'disabled' : ''} data-change="obsOut" data-id="${o}" data-key="fileAction">${['keep', 'move', 'delete'].map((a) => `<option value="${a}" ${x.fileAction === a ? 'selected' : ''}>${esc(t('obs_rec_' + a))}</option>`).join('')}</select>
+                    ${x.fileAction === 'move' ? `<input class="input mono" type="text" style="flex:1 1 160px" ${off ? 'disabled' : ''} placeholder="${esc({ victory: 'Victory', kills: c.killThreshold + '+ Kills', otherwise: 'Other' }[o])}" value="${esc(x.folder)}" aria-label="${esc(t('obs_rec_folder'))}" data-change="obsOut" data-id="${o}" data-key="folder">` : ''}`}
+                  </div>`; }).join('')}
+                </div>
+                ${warn.rec ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('obs_rec_noshortcut'))}</span></div>` : ''}
+                ${outs.some((o) => c[o].handler === 'matchpulse' && c[o].fileAction === 'delete') ? `<label class="row-flex small" style="gap:8px">${esc(t('obs_rec_toobig'))}<select class="select" ${c.recordMatches ? '' : 'disabled'} data-change="obsTooBig"><option value="keep" ${c.deleteTooBig ? '' : 'selected'}>${esc(t('obs_rec_keep'))}</option><option value="delete" ${c.deleteTooBig ? 'selected' : ''}>${esc(t('obs_rec_forgood'))}</option></select></label>` : ''}
+                <span class="small muted">${esc(t('obs_rec_d'))}</span>
+              </div>` : S.obsTab === 'reel' ? `
+              <div class="stack-s" style="gap:8px">
                 <h3>${esc(t('obs_reel'))}</h3>
                 <div class="row-flex" style="gap:16px">
                   <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
@@ -355,8 +381,7 @@
                   ? `<button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>`
                   : `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>`}</div>` : ''}
                 <span class="small muted">${esc(t('obs_reel_d'))}</span>
-              </div>
-            </div>` : p.id === 'overlay' ? `
+              </div>` : ''}`; })() : p.id === 'overlay' ? `
             <div class="stack" style="gap:12px">
               <span class="small muted">${esc(t('ov_intro'))}</span>
               <div class="row-flex" style="align-items:flex-end">
@@ -456,7 +481,7 @@
               </div>
               <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.restoreOnExit ? 'checked' : ''} data-change="restoreOnExit"><span>${esc(t('au_restore'))}</span></label>
             </div>`}
-          ${p.id === 'mqtt' || p.id === 'homeassistant' || p.id === 'overlay' || p.id === 'matchnote' || (p.devices && !wlDev(p)) ? `<span class="small muted">${esc(t('pl_apply'))}</span>` : `<div class="stack" style="gap:10px;padding-top:16px;border-top:1px solid var(--border)">
+          ${p.id === 'obs' && S.obsTab !== 'rules' ? '' : p.id === 'mqtt' || p.id === 'homeassistant' || p.id === 'overlay' || p.id === 'matchnote' || (p.devices && !wlDev(p)) ? `<span class="small muted">${esc(t('pl_apply'))}</span>` : `<div class="stack" style="gap:10px;padding-top:16px;border-top:1px solid var(--border)">
             <div class="row-flex"><h3 class="grow">${esc(p.devices ? t('wl_rules_of', { n: wlDev(p).name || wlDev(p).host || t('pl_' + p.id) }) : t('pl_rules'))}</h3><button type="button" class="btn s" data-act="addRule">${esc(t('pl_add_rule'))}</button></div>
             ${rulesOf(p).map((r) => `
               <div class="rule">
@@ -700,6 +725,8 @@
       S.addTarget = ''; S.addError = ''; saveSinks();
     },
     plugSel: (id) => { S.plugSel = id; },
+    obsTab: (id) => { S.obsTab = id; },
+    obsRecGames: (v) => editPlug((p) => { p.config.recordGames = v; }, 'obs'),
     plugOn: (id) => editPlug((p) => { p.enabled = true; }, id),
     testPlugin: (id) => B.send('testPlugin', id === 'wled' || id === 'hue' ? { id, device: wlDev(curPlug()).id } : { id }),
     pairHue: () => B.send('pairHue', { device: wlDev(curPlug()).id }),
@@ -762,6 +789,10 @@
     obsReel: (v, el) => editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'),
     obsDeleteReplays: (v, el) => editPlug((p) => { p.config.deleteReplays = el.checked; }, 'obs'),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
+    obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
+    obsKills: (v) => editPlug((p) => { p.config.killThreshold = isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v)))); }, 'obs'),
+    obsOut: (v, el) => editPlug((p) => { p.config[el.dataset.id][el.dataset.key] = el.dataset.key === 'folder' ? v.trim() : v; }, 'obs'),
+    obsTooBig: (v) => editPlug((p) => { p.config.deleteTooBig = v === 'delete'; }, 'obs'),
     obsClip: (v) => editPlug((p) => { p.config.clipSeconds = Math.min(60, Math.max(3, Number(v) || 10)); }, 'obs'),
     mn: (v, el) => editPlug((p) => { const k = el.dataset.key; p.config[k] = k === 'monitor' ? v : k === 'opacity' ? Number(v) / 100 : Number(v); }, 'matchnote'),
     ovPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; p.config.url = 'http://localhost:' + p.config.port + '/'; }, 'overlay'),
@@ -820,15 +851,15 @@
     return ['Pause', 'Insert', 'Home', 'End', 'PageUp', 'PageDown'].indexOf(c) >= 0 ? c : null;
   };
   document.addEventListener('keydown', (e) => {
-    if (e.target.id === 'hk') {
-      e.preventDefault();
+    const out = e.target.dataset && e.target.dataset.shortcut;
+    if (e.target.id === 'hk' || out) {
       if (e.key === 'Escape' || e.key === 'Tab') return;
-      if (e.key === 'Backspace' || e.key === 'Delete') { setDraft('toggleHotkey', ''); render(); return; }
+      e.preventDefault();
+      const set = (v) => { if (out) editPlug((p) => { p.config[out].shortcut = v; }, 'obs'); else setDraft('toggleHotkey', v); render(); };
+      if (e.key === 'Backspace' || e.key === 'Delete') { set(''); return; }
       const key = hotkeyName(e);
       const mods = [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Win'].filter(Boolean);
-      if (!key || !mods.length) return;
-      setDraft('toggleHotkey', mods.concat([key]).join('+'));
-      render();
+      if (key && mods.length) set(mods.concat([key]).join('+'));
       return;
     }
     if (e.key === 'Enter' && e.target.id === 'add-target') { ACT.addSink(); render(); }

@@ -11,7 +11,9 @@
     {
       "type": "match_started",
       "offset": 0.0,
-      "data": {}
+      "data": {
+        "game": "redsec"
+      }
     },
     {
       "type": "match_ended",

@@ -11,7 +11,9 @@
     {
       "type": "match_started",
       "offset": 0.0,
-      "data": {}
+      "data": {
+        "game": "multiplayer"
+      }
     }
   ],
   "notes": "Multiplayer play without a kill: no Game Event. The score bar is on screen from the start, so a multiplayer Match starts at 0.0 s (since ticket 10)."

@@ -20,6 +20,14 @@ _Avoid_: title, lobby name
 The visible note about the running Match on one of the Player's monitors: Match Name, Kills, duration and, at the end, victory or defeat. By default on the second monitor, otherwise over the game.
 _Avoid_: overlay (that is the OBS page), toast, popup
 
+**Match Recording**:
+The OBS recording of one Match, started at its start and stopped at its end. In regular multiplayer one per round. A Match without end (the game closed, or the next Match started first) stops its recording without an Outcome.
+_Avoid_: clip (that is a replay), video (ambiguous with the highlight video)
+
+**Outcome**:
+What happens with a Match Recording at the end of its Match. Exactly three, the first that fits wins: Victory (a won REDSEC Match, even with 0 Kills), at least N Kills, Otherwise. Each is handled by MatchPulse (keep, move or delete the file) or by OBS (a shortcut OBS reacts to).
+_Avoid_: result (that is victory or defeat), rule
+
 **Player**:
 The person running MatchPulse. Game Events are only about what the Player does or experiences.
 _Avoid_: user, me, self

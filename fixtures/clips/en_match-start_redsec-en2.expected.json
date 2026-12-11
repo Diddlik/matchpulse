@@ -11,7 +11,9 @@
     {
       "type": "match_started",
       "offset": 6.2,
-      "data": {}
+      "data": {
+        "game": "redsec"
+      }
     }
   ],
   "notes": "English, 1920x1080, console player. Helicopter intro; a white transition at 3 s, then the in-match HUD (counter bar top right) appears at 6.2 s over the helicopter view ('3 JUMP LEADER'). In-match HUD template scaled to 1080p scores 0.76-0.89."

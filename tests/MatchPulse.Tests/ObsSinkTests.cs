@@ -221,6 +221,458 @@ public sealed class ObsSinkTests : IDisposable
         Assert.Equal(requests, _obs.Requests.Count(r => r.Type == "SaveReplayBuffer"));
     }
 
+    static GameEvent Started(string match, string game) => new("match_started", match, 1, Start, new Dictionary<string, string> { ["game"] = game });
+
+    static GameEvent Ended(string match, string game, string result = "defeat", int kills = 0, string reason = "end_screen") =>
+        new("match_ended", match, 9, Start, new Dictionary<string, string> { ["result"] = result, ["reason"] = reason, ["kills"] = kills.ToString(), ["game"] = game });
+
+    ObsSettings Recording(string games = "both") => Settings() with { RecordMatches = true, RecordGames = games };
+
+    [Theory]
+    [InlineData("both", "multiplayer", true)]
+    [InlineData("redsec", "redsec", true)]
+    [InlineData("redsec", "multiplayer", false)]
+    [InlineData("multiplayer", "redsec", false)]
+    public async Task Every_Match_of_the_selected_games_is_recorded_from_its_start_to_its_end(string games, string game, bool recorded)
+    {
+        var sink = new ObsSink(Recording(games));
+
+        await sink.SendAsync(Started("m1", game), default);
+        await sink.SendAsync(Ended("m1", game), default);
+
+        Assert.Equal(recorded ? ["StartRecord", "StopRecord"] : [], _obs.Requests.Select(r => r.Type));
+    }
+
+    // Records one Match in a temporary folder with the Outcome settings; returns the files left there (relative paths) and the log.
+    async Task<(string[] Files, List<string> Log)> RecordedMatchAsync(ObsSettings settings, GameEvent ended, Func<string, Task>? recycle = null, params string[] existing)
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-recordings-").FullName;
+        try
+        {
+            _obs.RecordPath = Path.Combine(folder, "2026-11-23 20-00-00.mkv").Replace('\\', '/'); // OBS reports forward slashes
+            File.WriteAllText(_obs.RecordPath, "");
+            foreach (var file in existing) File.WriteAllText(Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(folder, file))!).FullName + "/" + Path.GetFileName(file), "");
+            var log = new List<string>();
+            var done = new TaskCompletionSource<Exception?>();
+            var sink = new ObsSink(settings, (_, e) => done.TrySetResult(e), log.Add, recycle);
+
+            await sink.SendAsync(Started(ended.MatchId!, ended.Data["game"]), default);
+            await sink.SendAsync(ended, default);
+            // The Outcome's file action runs in the background and reports to later.
+            if (ended.Data["reason"] == "end_screen" && settings.OutcomeOf(ended).Outcome is { Handler: "matchpulse", FileAction: not "keep" }
+                && await done.Task.WaitAsync(TimeSpan.FromSeconds(10)) is { } error)
+                throw error;
+
+            return ([.. Directory.GetFiles(folder, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(folder, f).Replace('\\', '/')).Order()], log);
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
+    public async Task Recording_without_a_folder_is_moved_to_the_folder_of_its_Outcome_next_to_one_of_the_same_name()
+    {
+        var settings = Recording() with { Victory = new("matchpulse", "move"), Kills = new("matchpulse", "move"), KillThreshold = 3 };
+
+        var (victory, _) = await RecordedMatchAsync(settings, Ended("m1", "redsec", "victory"), existing: "Victory/2026-11-23 20-00-00.mkv");
+        var (kills, _) = await RecordedMatchAsync(settings, Ended("m1", "multiplayer", "victory", kills: 3));
+
+        Assert.Equal(["Victory/2026-11-23 20-00-00 (2).mkv", "Victory/2026-11-23 20-00-00.mkv"], victory);
+        Assert.Equal(["3+ Kills/2026-11-23 20-00-00.mkv"], kills);
+    }
+
+    [Fact]
+    public async Task Recording_is_moved_to_a_folder_filled_from_the_end_of_its_Match()
+    {
+        var absolute = Path.Combine(Path.GetTempPath(), $"mp-absolute-{Guid.NewGuid():N}");
+        try
+        {
+            var (relative, log) = await RecordedMatchAsync(Recording() with { Otherwise = new("matchpulse", "move", "{result}/{date}") }, Ended("m1", "redsec"));
+            await RecordedMatchAsync(Recording() with { Otherwise = new("matchpulse", "move", absolute) }, Ended("m1", "redsec"));
+
+            Assert.Equal(["defeat/2026-11-23/2026-11-23 20-00-00.mkv"], relative);
+            Assert.Contains("moved", Assert.Single(log));
+            Assert.Equal(["2026-11-23 20-00-00.mkv"], Directory.GetFiles(absolute).Select(Path.GetFileName));
+        }
+        finally
+        {
+            if (Directory.Exists(absolute)) Directory.Delete(absolute, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false, 0)]
+    [InlineData(true, false, 1)]
+    [InlineData(true, true, 0)]
+    public async Task Deleted_recording_goes_to_the_Recycle_Bin_and_one_too_big_for_it_is_kept_or_deleted_for_good(bool tooBig, bool deleteTooBig, int left)
+    {
+        var recycled = new List<string>();
+        var settings = Recording() with { Otherwise = new("matchpulse", "delete"), DeleteTooBig = deleteTooBig };
+
+        var (files, log) = await RecordedMatchAsync(settings, Ended("m1", "redsec"), path =>
+        {
+            if (tooBig) throw new TooBigForRecycleBinException("too big");
+            recycled.Add(path);
+            File.Delete(path);
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(left, files.Length);
+        Assert.Equal(tooBig ? 0 : 1, recycled.Count);
+        if (!tooBig) Assert.True(Path.IsPathFullyQualified(recycled[0]) && !recycled[0].Contains('/'));
+        Assert.Equal(tooBig ? 1 : 0, log.Count);
+    }
+
+    [Fact]
+    public async Task Recording_the_Recycle_Bin_refuses_for_another_reason_is_an_error_and_not_deleted_for_good()
+    {
+        var settings = Recording() with { Otherwise = new("matchpulse", "delete"), DeleteTooBig = true };
+
+        var error = await Assert.ThrowsAsync<IOException>(() => RecordedMatchAsync(settings, Ended("m1", "redsec"), _ => throw new IOException("refused")));
+
+        Assert.Equal("refused", error.Message);
+    }
+
+    [Fact]
+    public async Task Recording_still_held_by_OBS_is_moved_once_OBS_lets_go_of_it()
+    {
+        FileStream? held = null;
+        var folder = Directory.CreateTempSubdirectory("mp-held-").FullName;
+        try
+        {
+            _obs.RecordPath = Path.Combine(folder, "rec.mkv");
+            held = new FileStream(_obs.RecordPath, FileMode.Create, FileAccess.Write, FileShare.None); // OBS still writes it
+            var done = new TaskCompletionSource<Exception?>();
+            var sink = new ObsSink(Recording() with { Otherwise = new("matchpulse", "move") }, (_, e) => done.TrySetResult(e));
+            await sink.SendAsync(Started("m1", "redsec"), default);
+            await sink.SendAsync(Ended("m1", "redsec"), default);
+            await Task.Delay(1500);
+            held.Dispose();
+
+            Assert.Null(await done.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.True(File.Exists(Path.Combine(folder, "Other", "rec.mkv")));
+        }
+        finally
+        {
+            held?.Dispose();
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
+    public async Task Recording_is_moved_to_a_folder_with_invalid_characters_replaced_or_named_after_its_Outcome_when_empty()
+    {
+        var ended = Ended("m1", "redsec") with { Data = new Dictionary<string, string>(Ended("m1", "redsec").Data) { ["map"] = "MIRAK-TAL: FLUSSUFER" } };
+
+        var (filled, _) = await RecordedMatchAsync(Recording() with { Otherwise = new("matchpulse", "move", "{map}/{result}") }, ended);
+        var (empty, _) = await RecordedMatchAsync(Recording() with { Otherwise = new("matchpulse", "move", "{mode}") }, ended);
+
+        Assert.Equal(["MIRAK-TAL_ FLUSSUFER/defeat/2026-11-23 20-00-00.mkv"], filled);
+        Assert.Equal(["Other/2026-11-23 20-00-00.mkv"], empty);
+    }
+
+    [Fact]
+    public async Task Outcome_file_action_runs_in_the_background_after_the_rules_of_match_ended()
+    {
+        var gate = new TaskCompletionSource();
+        var done = new TaskCompletionSource<Exception?>();
+        var folder = Directory.CreateTempSubdirectory("mp-recordings-").FullName;
+        try
+        {
+            _obs.RecordPath = Path.Combine(folder, "rec.mkv");
+            File.WriteAllText(_obs.RecordPath, "");
+            var sink = new ObsSink(Settings("secret", new ObsRule("r1", "match_ended", "switch_scene", "Lobby")) with { RecordMatches = true, Otherwise = new("matchpulse", "delete") },
+                (_, e) => done.TrySetResult(e), recycle: _ => gate.Task);
+
+            await sink.SendAsync(Started("m1", "redsec"), default);
+            await sink.SendAsync(Ended("m1", "redsec"), default).WaitAsync(TimeSpan.FromSeconds(5)); // not held up by the file action
+
+            Assert.Equal(["StartRecord", "StopRecord", "SetCurrentProgramScene"], _obs.Requests.Select(r => r.Type));
+            Assert.False(done.Task.IsCompleted);
+            gate.SetResult();
+            Assert.Null(await done.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
+    public async Task Failed_recording_and_failed_rule_are_both_reported()
+    {
+        var sink = new ObsSink(Settings("secret", new ObsRule("r1", "match_ended", "switch_scene", "Lobby")) with { RecordMatches = true });
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        _obs.Fail["StopRecord"] = 600;
+        _obs.Fail["SetCurrentProgramScene"] = 600;
+
+        var error = await Assert.ThrowsAsync<AggregateException>(() => sink.SendAsync(Ended("m1", "redsec"), default));
+
+        Assert.Equal(2, error.InnerExceptions.Count);
+        Assert.Contains("StopRecord", error.InnerExceptions[0].Message);
+        Assert.Contains("SetCurrentProgramScene", error.InnerExceptions[1].Message);
+    }
+
+    [Fact]
+    public async Task Recording_survives_a_settings_save_and_is_stopped_by_the_new_OBS_plugin()
+    {
+        var recording = new MatchRecording();
+        IEventSink Obs() => Program.Sinks(new Config([], Obs: Recording()), new HttpClient(), recording: recording).OfType<ObsSink>().Single();
+
+        await Obs().SendAsync(Started("m1", "redsec"), default);
+        await Obs().SendAsync(Ended("m1", "redsec"), default); // after a settings save: a new ObsSink
+
+        Assert.Equal(["StartRecord", "StopRecord"], _obs.Requests.Select(r => r.Type));
+    }
+
+    [Fact]
+    public async Task Recording_is_still_stopped_at_the_next_Match_when_stopping_it_failed()
+    {
+        var log = new List<string>();
+        var sink = new ObsSink(Recording(), log: log.Add);
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        _obs.Fail["StopRecord"] = 600;
+        await Assert.ThrowsAsync<ObsException>(() => sink.SendAsync(Started("m2", "redsec"), default));
+        _obs.Fail.Remove("StopRecord");
+
+        await sink.SendAsync(Started("m3", "redsec"), default);
+
+        Assert.Equal(["StartRecord", "StopRecord", "StopRecord", "StartRecord"], _obs.Requests.Select(r => r.Type));
+        Assert.Single(log);
+    }
+
+    [Theory]
+    [InlineData(false, 0, new[] { "StartRecord", "GetRecordStatus", "StartRecord" }, 0)]
+    [InlineData(true, 3_600_000, new[] { "StartRecord", "GetRecordStatus", "StopRecord", "StartRecord" }, 1)]
+    [InlineData(true, 0, new[] { "StartRecord", "GetRecordStatus", "StartRecord" }, 0)] // the Player started a new one by hand
+    public async Task Recording_OBS_did_not_stop_for_its_Outcome_is_stopped_at_the_next_Match_and_logged(bool stillRecording, long durationMs, string[] requests, int logged)
+    {
+        var log = new List<string>();
+        var sink = new ObsSink(Recording() with { Victory = new("obs", Shortcut: "Ctrl+Alt+F9") }, log: log.Add, press: _ => { });
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        await sink.SendAsync(Ended("m1", "redsec", "victory"), default);
+        _obs.RecordActive = stillRecording;
+        _obs.RecordDurationMs = durationMs;
+
+        await sink.SendAsync(Started("m2", "redsec"), default);
+
+        Assert.Equal(requests, _obs.Requests.Select(r => r.Type));
+        Assert.Equal(logged, log.Count);
+    }
+
+    [Fact]
+    public async Task OBS_not_answering_after_an_Outcome_handled_by_OBS_is_taken_as_not_recording_and_checked_once()
+    {
+        var sink = new ObsSink(Recording("redsec") with { Victory = new("obs", Shortcut: "Ctrl+Alt+F9") }, press: _ => { });
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        await sink.SendAsync(Ended("m1", "redsec", "victory"), default);
+        _obs.Fail["GetRecordStatus"] = 600;
+
+        await sink.SendAsync(Started("m2", "multiplayer"), default);
+        await sink.SendAsync(Started("m3", "multiplayer"), default);
+
+        Assert.Equal(["StartRecord", "GetRecordStatus"], _obs.Requests.Select(r => r.Type));
+    }
+
+    [Fact]
+    public async Task Recording_whose_stop_failed_at_its_Match_end_is_stopped_at_the_next_Match_without_claiming_it_had_no_end()
+    {
+        var log = new List<string>();
+        var sink = new ObsSink(Recording(), log: log.Add);
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        _obs.Fail["StopRecord"] = 600;
+        await Assert.ThrowsAsync<ObsException>(() => sink.SendAsync(Ended("m1", "redsec"), default));
+        _obs.Fail.Remove("StopRecord");
+
+        await sink.SendAsync(Started("m2", "redsec"), default);
+
+        Assert.DoesNotContain("no end", Assert.Single(log));
+    }
+
+    [Fact]
+    public async Task Old_and_new_OBS_plugin_after_a_settings_save_change_the_Match_Recording_one_after_the_other()
+    {
+        var recording = new MatchRecording();
+        var log = new List<string>();
+        var old = new ObsSink(Recording(), log: log.Add, recording: recording);
+        var renewed = new ObsSink(Recording(), log: log.Add, recording: recording);
+        await old.SendAsync(Started("m1", "redsec"), default);
+        _obs.DelayMs["StopRecord"] = 500;
+
+        var ending = old.SendAsync(Ended("m1", "redsec"), default);
+        await Task.Delay(150);
+        await renewed.SendAsync(Started("m2", "redsec"), default);
+        await ending;
+
+        Assert.Equal(["StartRecord", "StopRecord", "StartRecord"], _obs.Requests.Select(r => r.Type));
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public async Task Without_a_result_callback_the_Outcome_file_action_runs_before_match_ended_returns_and_its_error_surfaces()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-recordings-").FullName;
+        try
+        {
+            _obs.RecordPath = Path.Combine(folder, "rec.mkv");
+            File.WriteAllText(_obs.RecordPath, "");
+            var sink = new ObsSink(Recording() with { Otherwise = new("matchpulse", "delete") }, recycle: _ => throw new IOException("refused"));
+            await sink.SendAsync(Started("m1", "redsec"), default);
+
+            var error = await Assert.ThrowsAsync<IOException>(() => sink.SendAsync(Ended("m1", "redsec"), default));
+
+            Assert.Equal("refused", error.Message);
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
+    public async Task Completing_the_Event_Dispatcher_waits_for_the_Outcome_file_action()
+    {
+        var gate = new TaskCompletionSource();
+        var folder = Directory.CreateTempSubdirectory("mp-recordings-").FullName;
+        try
+        {
+            _obs.RecordPath = Path.Combine(folder, "rec.mkv");
+            File.WriteAllText(_obs.RecordPath, "");
+            var sink = new ObsSink(Recording() with { Otherwise = new("matchpulse", "delete") }, (_, _) => { }, recycle: _ => gate.Task);
+            var dispatcher = new EventDispatcher([sink], Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+            dispatcher.Dispatch(Started("m1", "redsec"));
+            dispatcher.Dispatch(Ended("m1", "redsec"));
+
+            var complete = dispatcher.CompleteAsync();
+            await Task.Delay(1000);
+            Assert.False(complete.IsCompleted);
+            gate.SetResult();
+            await complete.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
+    public async Task Recording_read_by_another_program_is_moved_at_once()
+    {
+        FileStream? reader = null;
+        var folder = Directory.CreateTempSubdirectory("mp-read-").FullName;
+        try
+        {
+            _obs.RecordPath = Path.Combine(folder, "rec.mkv");
+            File.WriteAllText(_obs.RecordPath, "");
+            reader = new FileStream(_obs.RecordPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); // a virus scanner
+            var done = new TaskCompletionSource<Exception?>();
+            var sink = new ObsSink(Recording() with { Otherwise = new("matchpulse", "move") }, (_, e) => done.TrySetResult(e));
+            await sink.SendAsync(Started("m1", "redsec"), default);
+            await sink.SendAsync(Ended("m1", "redsec"), default);
+
+            Assert.Null(await done.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.True(File.Exists(Path.Combine(folder, "Other", "rec.mkv")));
+        }
+        finally
+        {
+            reader?.Dispose();
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
+    public async Task Recording_is_moved_inside_its_folder_whatever_the_filled_folder_says()
+    {
+        var ended = Ended("m1", "redsec") with { Data = new Dictionary<string, string>(Ended("m1", "redsec").Data) { ["map"] = ".." } };
+
+        var (inside, _) = await RecordedMatchAsync(Recording() with { Otherwise = new("matchpulse", "move", "../{map}/./{result}") }, ended);
+        await Assert.ThrowsAsync<ObsException>(() => RecordedMatchAsync(Recording() with { Otherwise = new("matchpulse", "move", "C:{result}") }, ended));
+        await Assert.ThrowsAsync<ObsException>(() => RecordedMatchAsync(Recording() with { Otherwise = new("matchpulse", "move", @"\{result}") }, ended));
+
+        Assert.Equal(["defeat/2026-11-23 20-00-00.mkv"], inside);
+    }
+
+    [Fact]
+    public async Task Recording_is_kept_by_default_and_left_running_for_an_Outcome_handled_by_OBS()
+    {
+        var (kept, log) = await RecordedMatchAsync(Recording(), Ended("m1", "redsec", "victory"));
+        _obs.Requests.Clear();
+        await RecordedMatchAsync(Recording() with { Victory = new("obs", "delete") }, Ended("m1", "redsec", "victory"));
+
+        Assert.Equal(["2026-11-23 20-00-00.mkv"], kept);
+        Assert.Empty(log);
+        Assert.Equal(["StartRecord"], _obs.Requests.Select(r => r.Type));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Outcome_handled_by_OBS_presses_its_shortcut_and_leaves_the_recording_running(bool recordMatches)
+    {
+        var pressed = new List<string>();
+        var settings = Settings() with { RecordMatches = recordMatches, Victory = new("obs", Shortcut: "Ctrl+Alt+F9"), Otherwise = new("obs", Shortcut: "Ctrl+Alt+F10") };
+        var sink = new ObsSink(settings, press: pressed.Add);
+
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        await sink.SendAsync(Ended("m1", "redsec", "victory"), default);
+        await sink.SendAsync(Started("m2", "redsec"), default);
+        await sink.SendAsync(Ended("m2", "redsec", reason: "game_exited"), default); // no end: no Outcome
+
+        Assert.Equal(["Ctrl+Alt+F9"], pressed);
+        Assert.Equal(recordMatches ? ["StartRecord", "GetRecordStatus", "StartRecord", "StopRecord"] : [], _obs.Requests.Select(r => r.Type));
+    }
+
+    [Fact]
+    public void OBS_plugin_runs_for_an_Outcome_shortcut_without_rules_or_Match_Recording()
+    {
+        static bool Runs(ObsSettings obs) => Program.Sinks(new Config([], Obs: obs), new HttpClient()).OfType<ObsSink>().Any();
+
+        Assert.False(Runs(new ObsSettings(Enabled: true, Victory: new("obs"))));
+        Assert.True(Runs(new ObsSettings(Enabled: true, Victory: new("obs", Shortcut: "Ctrl+Alt+F9"))));
+    }
+
+    [Fact]
+    public async Task Match_without_end_is_stopped_at_the_next_Match_and_logged_without_Outcome()
+    {
+        var log = new List<string>();
+        var sink = new ObsSink(Recording(), log: log.Add);
+
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        await sink.SendAsync(Started("m2", "multiplayer"), default);
+        await sink.SendAsync(Ended("m1", "redsec"), default); // a late end of the first Match changes nothing
+
+        Assert.Equal(["StartRecord", "StopRecord", "StartRecord"], _obs.Requests.Select(r => r.Type));
+        Assert.Single(log);
+    }
+
+    [Theory]
+    [InlineData("game_exited")]
+    [InlineData("stopped")]
+    public async Task Match_without_end_is_stopped_when_the_game_closes_and_logged_without_Outcome(string reason)
+    {
+        var (files, log) = await RecordedMatchAsync(Recording() with { Otherwise = new("matchpulse", "move") }, Ended("m1", "redsec", "unknown", reason: reason));
+
+        Assert.Equal(["2026-11-23 20-00-00.mkv"], files);
+        Assert.Contains(reason, Assert.Single(log));
+        Assert.Equal(["StartRecord", "StopRecord"], _obs.Requests.Select(r => r.Type));
+    }
+
+    [Theory]
+    [InlineData("victory", "redsec", "0", "victory")]
+    [InlineData("victory", "multiplayer", "9", "kills")]
+    [InlineData("victory", "multiplayer", "2", "otherwise")]
+    [InlineData("defeat", "redsec", "5", "kills")]
+    [InlineData("defeat", "redsec", "4", "otherwise")]
+    [InlineData("unknown", "redsec", "", "otherwise")]
+    public void Outcome_is_REDSEC_victory_then_at_least_N_Kills_then_otherwise(string result, string game, string kills, string outcome)
+    {
+        var ended = new GameEvent("match_ended", "m1", 2, Start, new Dictionary<string, string> { ["result"] = result, ["game"] = game, ["kills"] = kills });
+
+        Assert.Equal(outcome, new ObsSettings(KillThreshold: 5).OutcomeOf(ended).Name);
+    }
+
     [Fact]
     public async Task Game_Event_without_a_rule_does_not_connect()
     {
@@ -308,7 +760,11 @@ public sealed class ObsSinkTests : IDisposable
         public List<(string Type, JsonNode? Data)> Requests { get; } = [];
         public Dictionary<string, int> Fail { get; } = [];
         public string? ReplayPath { get; set; }
+        public string? RecordPath { get; set; }
         public bool VirtualCameraActive { get; set; }
+        public bool RecordActive { get; set; }
+        public long RecordDurationMs { get; set; }
+        public Dictionary<string, int> DelayMs { get; } = [];
 
         async Task AcceptAsync()
         {
@@ -338,6 +794,7 @@ public sealed class ObsSinkTests : IDisposable
                     var type = (string)request["d"]!["requestType"]!;
                     lock (Requests) Requests.Add((type, request["d"]!["requestData"]?.DeepClone()));
                     var code = Fail.GetValueOrDefault(type, 100);
+                    if (DelayMs.GetValueOrDefault(type) is > 0 and var delay) await Task.Delay(delay);
                     await SendAsync(ws, new JsonObject
                     {
                         ["op"] = 7,
@@ -351,7 +808,9 @@ public sealed class ObsSinkTests : IDisposable
                                 "GetCurrentProgramScene" => new JsonObject { ["currentProgramSceneName"] = "Game" },
                                 "GetSceneItemId" => new JsonObject { ["sceneItemId"] = 7 },
                                 "GetVirtualCamStatus" => new JsonObject { ["outputActive"] = VirtualCameraActive },
+                                "GetRecordStatus" => new JsonObject { ["outputActive"] = RecordActive, ["outputDuration"] = RecordDurationMs },
                                 "GetVideoSettings" => new JsonObject { ["outputWidth"] = 2560, ["outputHeight"] = 1440 },
+                                "StopRecord" => new JsonObject { ["outputPath"] = RecordPath },
                                 _ => null,
                             },
                         },
