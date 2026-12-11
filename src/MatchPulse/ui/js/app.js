@@ -63,7 +63,7 @@
     selEvent: null, evFilter: 'all', copied: false,
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
-    autoRefresh: true, logFilter: 'all', plugSel: 'obs', devSel: {}, newApp: '', liveIdx: -1, toast: '',
+    autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', devSel: {}, newApp: '', liveIdx: -1, toast: '',
     livePreview: false, preview: null, ffmpeg: null
   };
 
@@ -331,7 +331,10 @@
         <section class="card pane-sticky" style="flex:3 1 520px;min-width:0;gap:18px">
           <div class="row-flex"><h2 class="grow" style="font-size:18px">${esc(t('pl_' + p.id))}</h2><span class="status-text ${plugCls(s)}"><span class="dot"></span>${esc(psLabel(p.id, s))}</span></div>
           ${!p.enabled ? `<div class="notice row-flex"><span class="small" style="flex:1 1 260px">${esc(t('pl_off_note'))}</span><button type="button" class="btn s primary" data-act="plugOn" data-arg="${p.id}">${esc(t('turn_on'))}</button></div>` : ''}
-          ${p.id === 'obs' ? `
+          ${p.id === 'obs' ? (() => { const warn = { conn: p.enabled && p.status === 'error', reel: p.config.highlightReel && (!p.rules.some((r) => r.action === 'save_replay') || (S.ffmpeg && !S.ffmpeg.found)) }; return `
+            <div class="segmented" role="tablist" aria-label="${esc(t('pl_obs'))}">${['conn', 'rec', 'reel', 'rules'].map((id) => `
+              <button type="button" id="obs-tab-${id}" role="tab" aria-selected="${id === S.obsTab}" data-act="obsTab" data-arg="${id}">${esc(t('obs_tab_' + id))}${warn[id] ? `<span class="dot st-warn" role="img" aria-label="${esc(t('obs_tab_warn'))}"></span>` : ''}</button>`).join('')}</div>
+            ${S.obsTab === 'conn' ? `
             <div class="stack" style="gap:12px">
               <h3>${esc(t('obs_conn'))}</h3>
               <div class="row-flex" style="align-items:flex-end">
@@ -342,7 +345,8 @@
               </div>
               ${p.enabled && (p.status === 'error' || p.status === 'ruleFailed') ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(p.lastError || t('obs_err'))}</div>` : ''}
               <span class="small muted">${esc(t('obs_hint'))}</span>
-              <div class="stack-s" style="gap:8px;padding-top:12px;border-top:1px solid var(--border)">
+            </div>` : S.obsTab === 'reel' ? `
+              <div class="stack-s" style="gap:8px">
                 <h3>${esc(t('obs_reel'))}</h3>
                 <div class="row-flex" style="gap:16px">
                   <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
@@ -355,8 +359,7 @@
                   ? `<button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>`
                   : `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>`}</div>` : ''}
                 <span class="small muted">${esc(t('obs_reel_d'))}</span>
-              </div>
-            </div>` : p.id === 'overlay' ? `
+              </div>` : ''}`; })() : p.id === 'overlay' ? `
             <div class="stack" style="gap:12px">
               <span class="small muted">${esc(t('ov_intro'))}</span>
               <div class="row-flex" style="align-items:flex-end">
@@ -456,7 +459,7 @@
               </div>
               <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.restoreOnExit ? 'checked' : ''} data-change="restoreOnExit"><span>${esc(t('au_restore'))}</span></label>
             </div>`}
-          ${p.id === 'mqtt' || p.id === 'homeassistant' || p.id === 'overlay' || p.id === 'matchnote' || (p.devices && !wlDev(p)) ? `<span class="small muted">${esc(t('pl_apply'))}</span>` : `<div class="stack" style="gap:10px;padding-top:16px;border-top:1px solid var(--border)">
+          ${p.id === 'obs' && S.obsTab !== 'rules' ? '' : p.id === 'mqtt' || p.id === 'homeassistant' || p.id === 'overlay' || p.id === 'matchnote' || (p.devices && !wlDev(p)) ? `<span class="small muted">${esc(t('pl_apply'))}</span>` : `<div class="stack" style="gap:10px;padding-top:16px;border-top:1px solid var(--border)">
             <div class="row-flex"><h3 class="grow">${esc(p.devices ? t('wl_rules_of', { n: wlDev(p).name || wlDev(p).host || t('pl_' + p.id) }) : t('pl_rules'))}</h3><button type="button" class="btn s" data-act="addRule">${esc(t('pl_add_rule'))}</button></div>
             ${rulesOf(p).map((r) => `
               <div class="rule">
@@ -700,6 +703,7 @@
       S.addTarget = ''; S.addError = ''; saveSinks();
     },
     plugSel: (id) => { S.plugSel = id; },
+    obsTab: (id) => { S.obsTab = id; },
     plugOn: (id) => editPlug((p) => { p.enabled = true; }, id),
     testPlugin: (id) => B.send('testPlugin', id === 'wled' || id === 'hue' ? { id, device: wlDev(curPlug()).id } : { id }),
     pairHue: () => B.send('pairHue', { device: wlDev(curPlug()).id }),
