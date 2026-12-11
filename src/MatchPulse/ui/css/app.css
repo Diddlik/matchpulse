@@ -77,7 +77,8 @@ p { margin: 0; }
 .icon-btn:hover { background: var(--hover); }
 .segmented { display: flex; gap: 4px; padding: 3px; border-radius: var(--radius-m); background: var(--surface); border: 1px solid var(--border); }
 .segmented button { min-height: 34px; padding: 0 14px; border: 0; border-radius: var(--radius); background: transparent; }
-.segmented button[aria-pressed="true"], .segmented button[aria-checked="true"] { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+.segmented button[aria-pressed="true"], .segmented button[aria-checked="true"], .segmented button[aria-selected="true"] { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+.segmented .dot { margin-left: 4px; box-shadow: 0 0 0 2px var(--surface); }
 
 /* Formulare */
 .field { display: flex; flex-direction: column; gap: 4px; }
