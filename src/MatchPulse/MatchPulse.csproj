@@ -9,7 +9,7 @@
     <Nullable>enable</Nullable>
     <ApplicationIcon>matchpulse.ico</ApplicationIcon>
     <Product>MatchPulse</Product>
-    <Version>0.9.8</Version>
+    <Version>0.9.9</Version>
   </PropertyGroup>
 
   <ItemGroup>
