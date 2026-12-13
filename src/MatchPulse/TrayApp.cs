@@ -343,6 +343,7 @@ sealed class TrayApp : ApplicationContext
         _tray.Dispose();
         _stop.Cancel();
         _watcher.Join(TimeSpan.FromSeconds(5));
+        _ = _recording.EndNowAsync(); // a recording still running after a Victory
         Dispatcher.CompleteAsync().Wait(TimeSpan.FromSeconds(5));
         _overlay.Dispose();
         _http.Dispose();

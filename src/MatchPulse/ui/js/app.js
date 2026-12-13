@@ -355,17 +355,21 @@
                 </div>
                 <div class="stack-s" style="gap:8px">
                   <h3>${esc(t('obs_rec_outcomes'))}</h3>
-                  ${outs.map((o) => { const x = c[o], off = !c.recordMatches; return `
+                  ${outs.map((o) => { const x = c[o]; return `
                   <div class="rule">
                     <strong style="flex:0 0 140px">${o === 'kills' ? `<label class="row-flex" style="gap:6px;flex-wrap:nowrap">≥ <input class="input num" type="number" min="1" max="99" step="1" style="width:60px" value="${c.killThreshold}" aria-label="${esc(t('obs_rec_n'))}" data-change="obsKills"> Kills</label>` : esc(t('obs_rec_' + o))}</strong>
                     <select class="select" aria-label="${esc(t('obs_rec_handler'))}" data-change="obsOut" data-id="${o}" data-key="handler">${['matchpulse', 'obs'].map((h) => `<option value="${h}" ${x.handler === h ? 'selected' : ''}>${h === 'obs' ? 'OBS' : 'MatchPulse'}</option>`).join('')}</select>
                     ${x.handler === 'obs' ? `<input id="obs-sc-${o}" class="input mono" type="text" readonly style="width:170px;text-align:center;cursor:pointer" value="${esc(x.shortcut || t('hotkey_none'))}" aria-label="${esc(t('obs_rec_shortcut'))}" data-shortcut="${o}">` : `
-                    <select class="select" aria-label="${esc(t('obs_rec_file'))}" ${off ? 'disabled' : ''} data-change="obsOut" data-id="${o}" data-key="fileAction">${['keep', 'move', 'delete'].map((a) => `<option value="${a}" ${x.fileAction === a ? 'selected' : ''}>${esc(t('obs_rec_' + a))}</option>`).join('')}</select>
-                    ${x.fileAction === 'move' ? `<input class="input mono" type="text" style="flex:1 1 160px" ${off ? 'disabled' : ''} placeholder="${esc({ victory: 'Victory', kills: c.killThreshold + '+ Kills', otherwise: 'Other' }[o])}" value="${esc(x.folder)}" aria-label="${esc(t('obs_rec_folder'))}" data-change="obsOut" data-id="${o}" data-key="folder">` : ''}`}
+                    <select class="select" aria-label="${esc(t('obs_rec_file'))}" data-change="obsOut" data-id="${o}" data-key="fileAction">${['keep', 'move', 'delete'].map((a) => `<option value="${a}" ${x.fileAction === a ? 'selected' : ''}>${esc(t('obs_rec_' + a))}</option>`).join('')}</select>
+                    ${x.fileAction === 'move' ? `<input class="input mono" type="text" style="flex:1 1 160px" ${c.recordMatches ? '' : 'disabled'} placeholder="${esc({ victory: 'Victory', kills: c.killThreshold + '+ Kills', otherwise: 'Other' }[o])}" value="${esc(x.folder)}" aria-label="${esc(t('obs_rec_folder'))}" data-change="obsOut" data-id="${o}" data-key="folder">` : ''}
+                    ${x.fileAction === 'delete' ? `<div class="row-flex small" style="gap:12px;flex-basis:100%">
+                      ${[['deleteRecording', 'obs_del_recording'], ['deleteReplays', 'obs_del_replays'], ['deleteHighlight', 'obs_del_highlight']].map(([key, label]) => `
+                        <label class="row-flex" style="gap:6px"><input class="check" type="checkbox" ${(x[key] ?? key === 'deleteRecording') ? 'checked' : ''} data-change="obsOutTarget" data-id="${o}" data-key="${key}"><span>${esc(t(label))}</span></label>`).join('')}
+                    </div>` : ''}`}
                   </div>`; }).join('')}
                 </div>
+                <label class="row-flex small" style="gap:8px">${esc(t('obs_rec_after'))}<input class="input num" type="number" min="0" max="120" step="1" style="width:70px" ${c.recordMatches || c.victory.handler === 'obs' ? '' : 'disabled'} value="${c.victorySeconds}" data-change="obsAfter">s</label>
                 ${warn.rec ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('obs_rec_noshortcut'))}</span></div>` : ''}
-                ${outs.some((o) => c[o].handler === 'matchpulse' && c[o].fileAction === 'delete') ? `<label class="row-flex small" style="gap:8px">${esc(t('obs_rec_toobig'))}<select class="select" ${c.recordMatches ? '' : 'disabled'} data-change="obsTooBig"><option value="keep" ${c.deleteTooBig ? '' : 'selected'}>${esc(t('obs_rec_keep'))}</option><option value="delete" ${c.deleteTooBig ? 'selected' : ''}>${esc(t('obs_rec_forgood'))}</option></select></label>` : ''}
                 <span class="small muted">${esc(t('obs_rec_d'))}</span>
               </div>` : S.obsTab === 'reel' ? `
               <div class="stack-s" style="gap:8px">
@@ -791,7 +795,8 @@
     obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
     obsKills: (v) => editPlug((p) => { p.config.killThreshold = isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v)))); }, 'obs'),
     obsOut: (v, el) => editPlug((p) => { p.config[el.dataset.id][el.dataset.key] = el.dataset.key === 'folder' ? v.trim() : v; }, 'obs'),
-    obsTooBig: (v) => editPlug((p) => { p.config.deleteTooBig = v === 'delete'; }, 'obs'),
+    obsOutTarget: (_, el) => editPlug((p) => { p.config[el.dataset.id][el.dataset.key] = el.checked; }, 'obs'),
+    obsAfter: (v) => editPlug((p) => { p.config.victorySeconds = isNaN(Number(v)) || String(v).trim() === '' ? 15 : Math.min(120, Math.max(0, Math.round(Number(v)))); }, 'obs'),
     obsClip: (v) => editPlug((p) => { p.config.clipSeconds = Math.min(60, Math.max(3, Number(v) || 10)); }, 'obs'),
     mn: (v, el) => editPlug((p) => { const k = el.dataset.key; p.config[k] = k === 'monitor' ? v : k === 'opacity' ? Number(v) / 100 : Number(v); }, 'matchnote'),
     ovPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; p.config.url = 'http://localhost:' + p.config.port + '/'; }, 'overlay'),

@@ -113,6 +113,7 @@ public sealed record Config(
         if (Obs.ClipSeconds is < 3 or > 60) throw new InvalidDataException($"{path}: the highlight clip length must be between 3 and 60 seconds.");
         if (!ObsSettings.Games.Contains(Obs.RecordGames)) throw new InvalidDataException($"{path}: the OBS Match Recording games must be redsec, multiplayer or both.");
         if (Obs.KillThreshold is < 1 or > 99) throw new InvalidDataException($"{path}: the OBS Kills Outcome needs 1 to 99 Kills.");
+        if (Obs.VictorySeconds is < 0 or > 120) throw new InvalidDataException($"{path}: the OBS recording can go on for 0 to 120 seconds after a Victory.");
         if (new[] { Obs.Victory, Obs.Kills, Obs.Otherwise }.Any(o => !ObsOutcome.Handlers.Contains(o.Handler) || !ObsOutcome.FileActions.Contains(o.FileAction)
                 || o.Folder is null || o.Shortcut is null || o.Shortcut != "" && Hotkey.Parse(o.Shortcut) is null))
             throw new InvalidDataException($"{path}: an OBS Outcome has an unknown handler or file action, no folder or a shortcut not like Ctrl+Alt+F9.");
@@ -149,11 +150,12 @@ public sealed record Config(
 /// <see cref="DeleteReplays"/>: after the video is built, its replays go to the Recycle Bin.
 /// <see cref="RecordMatches"/>: a Match Recording of every Match in <see cref="RecordGames"/> (<c>redsec</c>, <c>multiplayer</c> or <c>both</c>);
 /// at its end the first Outcome that fits runs: <see cref="Victory"/> (REDSEC), <see cref="Kills"/> (at least <see cref="KillThreshold"/>),
-/// <see cref="Otherwise"/>. <see cref="DeleteTooBig"/>: a recording too big for the Recycle Bin is deleted for good instead of kept.</summary>
+/// <see cref="Otherwise"/>.
+/// <see cref="VictorySeconds"/>: how long a Victory keeps recording after the end of its Match, before its Outcome runs.</summary>
 public sealed record ObsSettings(bool Enabled = false, string Host = "localhost", int Port = 4455, string Password = "", IReadOnlyList<ObsRule>? Rules = null,
     bool HighlightReel = false, double ClipSeconds = 10, string ReelFolder = "", bool DeleteReplays = false,
     bool RecordMatches = false, string RecordGames = "both", int KillThreshold = 5,
-    ObsOutcome? Victory = null, ObsOutcome? Kills = null, ObsOutcome? Otherwise = null, bool DeleteTooBig = false)
+    ObsOutcome? Victory = null, ObsOutcome? Kills = null, ObsOutcome? Otherwise = null, int VictorySeconds = 15)
 {
     public static readonly string[] Games = ["redsec", "multiplayer", "both"];
 
@@ -185,10 +187,13 @@ public sealed record ObsSettings(bool Enabled = false, string Host = "localhost"
 
 /// <summary>What happens with a Match Recording at the end of its Match. <see cref="Handler"/> <c>matchpulse</c>: stop the recording,
 /// then <see cref="FileAction"/> <c>keep</c>, <c>move</c> (to <see cref="Folder"/>: relative to the recording's folder or absolute,
-/// <see cref="ObsTemplate"/> placeholders, "" for a folder named after the Outcome) or <c>delete</c> (Recycle Bin).
+/// <see cref="ObsTemplate"/> placeholders, "" for a folder named after the Outcome) or <c>delete</c> for the selected media.
 /// <c>obs</c>: press <see cref="Shortcut"/> (like <c>Ctrl+Alt+F9</c>) while OBS records; OBS does the rest.</summary>
-public sealed record ObsOutcome(string Handler = "matchpulse", string FileAction = "keep", string Folder = "", string Shortcut = "")
+public sealed record ObsOutcome(string Handler = "matchpulse", string FileAction = "keep", string Folder = "", string Shortcut = "",
+    bool DeleteRecording = true, bool DeleteReplays = false, bool DeleteHighlight = false)
 {
+    internal bool DeletesMedia => Handler == "matchpulse" && FileAction == "delete";
+
     public static readonly string[] Handlers = ["matchpulse", "obs"];
     public static readonly string[] FileActions = ["keep", "move", "delete"];
 }

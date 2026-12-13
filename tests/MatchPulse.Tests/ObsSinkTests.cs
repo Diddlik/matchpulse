@@ -153,16 +153,33 @@ public sealed class ObsSinkTests : IDisposable
         Assert.Equal(["a.mkv", "b.mkv"], files.Where(f => !f.StartsWith("Highlights")));
     }
 
+    [Theory]
+    [InlineData(true, false, false, 1, 0)]
+    [InlineData(true, true, false, 0, 0)]
+    [InlineData(true, true, true, 0, 2)]
+    [InlineData(false, false, false, 0, 0)]
+    public async Task Outcome_deletes_only_selected_replay_media(bool build, bool deleteHighlight, bool keepReplays, int highlights, int replays)
+    {
+        var outcome = new ObsOutcome(FileAction: "delete", DeleteRecording: false, DeleteReplays: !keepReplays, DeleteHighlight: deleteHighlight);
+        var (error, files) = await HighlightVideoAsync(deleteReplays: false, validReplays: build && !deleteHighlight,
+            build: build, outcome: outcome);
+
+        Assert.Null(error);
+        Assert.Equal(highlights, files.Count(f => f.StartsWith("Highlights")));
+        Assert.Equal(replays, files.Count(f => !f.StartsWith("Highlights")));
+    }
+
     // Two overlapping replays a and b (b covers a in the video) and one that is not on this PC; returns what the
     // highlight video reported and the files left in the replay folder. Valid replays are made with ffmpeg.
-    async Task<(Exception? Error, string[] Files)> HighlightVideoAsync(bool deleteReplays, bool validReplays)
+    async Task<(Exception? Error, string[] Files)> HighlightVideoAsync(bool deleteReplays, bool validReplays, bool build = true, ObsOutcome? outcome = null)
     {
         var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
         try
         {
             var later = new List<Exception?>();
             // Stands in for the Recycle Bin, so the test does not fill the real one.
-            var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay")) with { HighlightReel = true, DeleteReplays = deleteReplays },
+            var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay")) with
+                { HighlightReel = build, DeleteReplays = deleteReplays, Otherwise = outcome ?? new() },
                 (_, e) => { lock (later) later.Add(e); }, recycle: path => { File.Delete(path); return Task.CompletedTask; });
             var sequence = 1;
             foreach (var name in (string[])["a.mkv", "b.mkv", "missing.mkv"])
@@ -172,8 +189,8 @@ public sealed class ObsSinkTests : IDisposable
                 await sink.SendAsync(Event("kill", ++sequence), default);
             }
             await sink.SendAsync(Event("match_ended", ++sequence), default);
-            await Until(() => later.Count == 1);
-            return (later[0], [.. Directory.GetFiles(folder).Select(f => Path.GetFileName(f)!).Order()]);
+            await sink.DisposeAsync();
+            return (later.SingleOrDefault(), [.. Directory.GetFiles(folder).Select(f => Path.GetFileName(f)!).Order()]);
         }
         finally
         {
@@ -191,6 +208,32 @@ public sealed class ObsSinkTests : IDisposable
         using var ffmpeg = System.Diagnostics.Process.Start("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=64x48:rate=10", path]);
         await ffmpeg.WaitForExitAsync();
         Assert.Equal(0, ffmpeg.ExitCode);
+    }
+
+    [Fact]
+    public async Task Replay_deletion_waits_for_a_delayed_kill_rule_across_a_settings_save()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-delayed-replay-");
+        try
+        {
+            _obs.ReplayPath = Path.Combine(folder.FullName, "replay.mkv");
+            File.WriteAllText(_obs.ReplayPath, "");
+            var settings = Settings("secret", new ObsRule("r1", "kill", "save_replay", DelaySeconds: 0.3)) with
+                { Otherwise = new(FileAction: "delete", DeleteRecording: false, DeleteReplays: true) };
+            var recording = new MatchRecording();
+            await using var before = new ObsSink(settings, recording: recording);
+            await using var after = new ObsSink(settings, recycle: path => throw new NoRecycleBinException("Recycle Bin is off"), recording: recording);
+
+            await before.SendAsync(Event("kill", 1), default);
+            await after.SendAsync(Event("match_ended", 2), default);
+            await after.DisposeAsync();
+
+            Assert.Empty(folder.GetFiles());
+        }
+        finally
+        {
+            folder.Delete(true);
+        }
     }
 
     [Fact]
@@ -226,7 +269,61 @@ public sealed class ObsSinkTests : IDisposable
     static GameEvent Ended(string match, string game, string result = "defeat", int kills = 0, string reason = "end_screen") =>
         new("match_ended", match, 9, Start, new Dictionary<string, string> { ["result"] = result, ["reason"] = reason, ["kills"] = kills.ToString(), ["game"] = game });
 
-    ObsSettings Recording(string games = "both") => Settings() with { RecordMatches = true, RecordGames = games };
+    ObsSettings Recording(string games = "both") => Settings() with { RecordMatches = true, RecordGames = games, VictorySeconds = 0 };
+
+    [Fact]
+    public async Task Victory_keeps_recording_for_the_set_seconds()
+    {
+        var done = new TaskCompletionSource<Exception?>();
+        var sink = new ObsSink(Recording() with { VictorySeconds = 1 }, (_, e) => done.TrySetResult(e));
+        await sink.SendAsync(Started("m1", "redsec"), default);
+
+        await sink.SendAsync(Ended("m1", "redsec", "victory"), default);
+
+        Assert.Equal(["StartRecord"], _obs.Requests.Select(r => r.Type));
+        Assert.Null(await done.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["StartRecord", "StopRecord"], _obs.Requests.Select(r => r.Type));
+    }
+
+    [Fact]
+    public async Task Next_Match_ends_a_recording_still_running_after_a_Victory_and_gets_its_own()
+    {
+        var log = new List<string>();
+        var sink = new ObsSink(Recording() with { VictorySeconds = 120 }, (_, _) => { }, log.Add);
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        await sink.SendAsync(Ended("m1", "redsec", "victory"), default);
+
+        await sink.SendAsync(Started("m2", "redsec"), default).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(["StartRecord", "StopRecord", "StartRecord"], _obs.Requests.Select(r => r.Type));
+        Assert.Empty(log);
+    }
+
+    [Theory]
+    [InlineData("redsec", "defeat")]
+    [InlineData("multiplayer", "victory")]
+    public async Task Only_a_REDSEC_Victory_keeps_recording(string game, string result)
+    {
+        var sink = new ObsSink(Recording() with { VictorySeconds = 120 }, (_, _) => { });
+        await sink.SendAsync(Started("m1", game), default);
+
+        await sink.SendAsync(Ended("m1", game, result), default);
+
+        Assert.Equal(["StartRecord", "StopRecord"], _obs.Requests.Select(r => r.Type));
+    }
+
+    [Theory]
+    [InlineData("network share without a Recycle Bin")]
+    [InlineData("the Recycle Bin is turned off for this drive")]
+    public async Task Recording_without_a_Recycle_Bin_is_deleted_for_good_with_a_warning(string reason)
+    {
+        var settings = Recording() with { Otherwise = new("matchpulse", "delete") };
+
+        var (files, log) = await RecordedMatchAsync(settings, Ended("m1", "redsec"), _ => throw new NoRecycleBinException(reason));
+
+        Assert.Empty(files);
+        Assert.Contains(reason, Assert.Single(log));
+    }
 
     [Theory]
     [InlineData("both", "multiplayer", true)]
@@ -259,7 +356,8 @@ public sealed class ObsSinkTests : IDisposable
             await sink.SendAsync(Started(ended.MatchId!, ended.Data["game"]), default);
             await sink.SendAsync(ended, default);
             // The Outcome's file action runs in the background and reports to later.
-            if (ended.Data["reason"] == "end_screen" && settings.OutcomeOf(ended).Outcome is { Handler: "matchpulse", FileAction: not "keep" }
+            if (ended.Data["reason"] == "end_screen" && settings.OutcomeOf(ended).Outcome is
+                { Handler: "matchpulse", FileAction: "move" } or { Handler: "matchpulse", FileAction: "delete", DeleteRecording: true }
                 && await done.Task.WaitAsync(TimeSpan.FromSeconds(10)) is { } error)
                 throw error;
 
@@ -303,13 +401,12 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, false, 0)]
-    [InlineData(true, false, 1)]
-    [InlineData(true, true, 0)]
-    public async Task Deleted_recording_goes_to_the_Recycle_Bin_and_one_too_big_for_it_is_kept_or_deleted_for_good(bool tooBig, bool deleteTooBig, int left)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Deleted_recording_goes_to_the_Recycle_Bin_or_is_deleted_for_good_when_too_big(bool tooBig)
     {
         var recycled = new List<string>();
-        var settings = Recording() with { Otherwise = new("matchpulse", "delete"), DeleteTooBig = deleteTooBig };
+        var settings = Recording() with { Otherwise = new("matchpulse", "delete") };
 
         var (files, log) = await RecordedMatchAsync(settings, Ended("m1", "redsec"), path =>
         {
@@ -319,16 +416,25 @@ public sealed class ObsSinkTests : IDisposable
             return Task.CompletedTask;
         });
 
-        Assert.Equal(left, files.Length);
+        Assert.Empty(files);
         Assert.Equal(tooBig ? 0 : 1, recycled.Count);
         if (!tooBig) Assert.True(Path.IsPathFullyQualified(recycled[0]) && !recycled[0].Contains('/'));
         Assert.Equal(tooBig ? 1 : 0, log.Count);
     }
 
     [Fact]
+    public async Task Recording_stays_when_the_matching_rule_only_deletes_other_media()
+    {
+        var settings = Recording() with { Otherwise = new(FileAction: "delete", DeleteRecording: false, DeleteReplays: true) };
+        var (files, _) = await RecordedMatchAsync(settings, Ended("m1", "redsec"), _ => throw new InvalidOperationException());
+
+        Assert.Single(files);
+    }
+
+    [Fact]
     public async Task Recording_the_Recycle_Bin_refuses_for_another_reason_is_an_error_and_not_deleted_for_good()
     {
-        var settings = Recording() with { Otherwise = new("matchpulse", "delete"), DeleteTooBig = true };
+        var settings = Recording() with { Otherwise = new("matchpulse", "delete") };
 
         var error = await Assert.ThrowsAsync<IOException>(() => RecordedMatchAsync(settings, Ended("m1", "redsec"), _ => throw new IOException("refused")));
 

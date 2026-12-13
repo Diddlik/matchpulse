@@ -1,5 +1,8 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 
 namespace MatchPulse.Tests;
 
@@ -40,6 +43,13 @@ public sealed class OverlayAndReelTests
     public void File_fits_the_Recycle_Bin_of_its_drive_by_its_settings_or_the_Windows_default(long fileBytes, int? maxCapacityMb, int? nukeOnDelete, HighlightReel.RecycleBinFit fit)
     {
         Assert.Equal(fit, HighlightReel.FitOf(fileBytes, 500 * GB, maxCapacityMb, nukeOnDelete));
+    }
+
+    [Fact]
+    public void A_UNC_path_is_on_a_network_share_and_the_temporary_folder_is_not()
+    {
+        Assert.True(HighlightReel.OnNetworkShare(@"\\nas\videos\a.mkv"));
+        Assert.False(HighlightReel.OnNetworkShare(Path.Combine(Path.GetTempPath(), "a.mkv")));
     }
 
     [Fact]
@@ -101,6 +111,56 @@ public sealed class OverlayAndReelTests
         // 0, 4 and 9 s overlap with 10 s clips; 30 s starts a new run.
         var cuts = HighlightReel.Cuts([At("a", 0), At("b", 4), At("c", 9), At("d", 30)], 10);
         Assert.Equal([("c", 19.0), ("d", 10.0)], cuts);
+    }
+
+    [Theory]
+    [InlineData(".mkv")]
+    [InlineData(".mp4")]
+    public async Task Reel_joins_video_without_a_frame_gap_when_audio_tracks_end_at_different_times(string extension)
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-reel-timing-");
+        try
+        {
+            var a = Path.Combine(folder.FullName, "a" + extension);
+            var b = Path.Combine(folder.FullName, "b" + extension);
+            foreach (var replay in new[] { a, b })
+                await MediaToolAsync("ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=60:duration=5",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5.066",
+                    "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=4.8",
+                    "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                    "-c:v", "libx264", "-threads:v", "2", "-g", "120", "-sc_threshold", "0", "-c:a", "aac", replay);
+
+            var reel = await HighlightReel.BuildAsync([At(a, 0), At(b, 20)], 2.71, Start, "timing");
+            using var media = JsonDocument.Parse(await MediaToolAsync("ffprobe", "-v", "error",
+                "-show_streams", "-show_packets", "-show_entries", "stream=index,codec_type:packet=stream_index,pts_time", "-of", "json", reel));
+            var root = media.RootElement;
+            var streams = root.GetProperty("streams").EnumerateArray().ToArray();
+            Assert.Equal(2, streams.Count(s => s.GetProperty("codec_type").GetString() == "audio"));
+            var video = streams.Single(s => s.GetProperty("codec_type").GetString() == "video").GetProperty("index").GetInt32();
+            var timestamps = root.GetProperty("packets").EnumerateArray()
+                .Where(p => p.GetProperty("stream_index").GetInt32() == video)
+                .Select(p => double.Parse(p.GetProperty("pts_time").GetString()!, CultureInfo.InvariantCulture)).Order().ToArray();
+            Assert.InRange(timestamps.Length, 300, 400);
+            Assert.All(timestamps.Zip(timestamps.Skip(1)), pair =>
+                Assert.InRange(pair.Second - pair.First, 0.013, 0.020));
+        }
+        finally
+        {
+            folder.Delete(true);
+        }
+    }
+
+    static async Task<string> MediaToolAsync(string tool, params string[] args)
+    {
+        var start = new ProcessStartInfo(tool) { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var arg in args) start.ArgumentList.Add(arg);
+        using var process = Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, await error);
+        return await output;
     }
 
     [Fact]

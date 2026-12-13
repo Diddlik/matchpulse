@@ -6,8 +6,8 @@ using System.Text;
 namespace MatchPulse;
 
 /// <summary>
-/// Highlight video of a Match: the last <c>clipSeconds</c> of each replay saved in it, joined with ffmpeg
-/// (stream copy, so cuts fall on keyframes). Replays closer together than a clip overlap; only the later one of
+/// Highlight video of a Match: the last <c>clipSeconds</c> of each replay saved in it, cut and joined with ffmpeg.
+/// Replays closer together than a clip overlap; only the later one of
 /// such a run is used, cut long enough to cover all of them.
 /// </summary>
 public static class HighlightReel
@@ -54,13 +54,21 @@ public static class HighlightReel
             var parts = new List<string>();
             foreach (var (path, seconds) in Cuts(existing, clipSeconds))
             {
-                var part = System.IO.Path.Combine(temp, $"part{parts.Count}{ext}");
-                await FfmpegAsync("-sseof", "-" + seconds.ToString("0.###", CultureInfo.InvariantCulture), "-i", path, "-c", "copy", part);
+                var part = System.IO.Path.Combine(temp, $"part{parts.Count}.mkv");
+                // Use the video as the duration of a part. Small PCM packets keep an audio tail from
+                // adding a pause before the next video frame. Pad short tracks up to the video end.
+                await FfmpegAsync("-sseof", "-" + seconds.ToString("0.###", CultureInfo.InvariantCulture), "-i", path,
+                    "-map", "0:v:0", "-map", "0:a?", "-fps_mode", "cfr", "-pix_fmt", "yuv420p",
+                    "-c:v", "libx264", "-threads:v", "4", "-preset", "veryfast", "-crf", "18", "-bf", "0",
+                    "-af", "aresample=48000:async=1:first_pts=0,asetnsamples=n=240:p=0,apad=packet_size=240",
+                    "-shortest", "-c:a", "pcm_s16le", part);
                 parts.Add(part);
             }
             var list = System.IO.Path.Combine(temp, "list.txt");
             await File.WriteAllLinesAsync(list, parts.Select(p => $"file '{p.Replace("'", @"'\''")}'"));
-            await FfmpegAsync("-f", "concat", "-safe", "0", "-i", list, "-c", "copy", output);
+            // Encode audio once for the whole reel, so AAC encoder padding stays off the cuts.
+            await FfmpegAsync("-f", "concat", "-safe", "0", "-i", list, "-map", "0:v:0", "-map", "0:a?",
+                "-c:v", "copy", "-c:a", "aac", output);
             if (!File.Exists(output) || new FileInfo(output).Length == 0) throw new ObsException("Highlight video: ffmpeg wrote no video.");
             return output;
         }
@@ -87,32 +95,49 @@ public static class HighlightReel
     /// <summary>Moves the replays that are on this PC to the Recycle Bin with <paramref name="recycle"/> (default
     /// <see cref="RecycleFileAsync"/>), each by its full Windows path (OBS reports paths with forward slashes).
     /// Tries every replay, then throws one <see cref="ObsException"/> listing those that failed.</summary>
-    public static async Task RecycleAsync(IEnumerable<Replay> replays, Func<string, Task>? recycle = null)
+    public static async Task RecycleAsync(IEnumerable<Replay> replays, Func<string, Task>? recycle = null, Action<string>? log = null)
     {
         var failed = new List<string>();
         foreach (var path in replays.Where(r => File.Exists(r.Path)).Select(r => System.IO.Path.GetFullPath(r.Path)))
         {
-            try { await (recycle ?? RecycleFileAsync)(path); }
+            try { await DeleteAsync(path, recycle, log); }
             catch (Exception e) { failed.Add($"{path} ({e.Message})"); }
         }
-        if (failed.Count > 0) throw new ObsException("Highlight video: could not move to the Recycle Bin: " + string.Join("; ", failed));
+        if (failed.Count > 0) throw new ObsException("Could not delete replays: " + string.Join("; ", failed));
+    }
+
+    /// <summary>Moves one file to the Recycle Bin with <paramref name="recycle"/> (default <see cref="RecycleFileAsync"/>).
+    /// If recycling is unavailable or the file is too big, permanently deletes it and logs the reason.</summary>
+    public static async Task DeleteAsync(string path, Func<string, Task>? recycle = null, Action<string>? log = null)
+    {
+        try { await (recycle ?? RecycleFileAsync)(path); }
+        catch (IOException e) when (e is NoRecycleBinException or TooBigForRecycleBinException)
+        {
+            File.Delete(path);
+            log?.Invoke($"Warning: {path} deleted for good ({e.Message}).");
+        }
     }
 
     /// <summary>Moves one file (full Windows path) to the Recycle Bin, without any dialog. Throws, before deleting anything,
-    /// <see cref="TooBigForRecycleBinException"/> when the file is too big for the Recycle Bin of its drive, and
-    /// <see cref="IOException"/> when that drive has no Recycle Bin or it is turned off (files deleted at once).</summary>
+    /// <see cref="NoRecycleBinException"/> when the file is on a network share or recycling is disabled,
+    /// and <see cref="TooBigForRecycleBinException"/> when the file is too big for the Recycle Bin of its drive.</summary>
     /// A file bigger than the drive's Recycle Bin (MaxCapacity) is deleted for good by DeleteAsync, without an error
     /// (tried 2026-12-11 on Windows 11: a 30 GB file, Recycle Bin 26431 MB). So the size is checked first.
     public static async Task RecycleFileAsync(string path)
     {
+        if (OnNetworkShare(path)) throw new NoRecycleBinException("network share without a Recycle Bin");
         switch (FitOf(path))
         {
-            case null: throw new IOException($"{path} is on a drive without a Recycle Bin.");
-            case RecycleBinFit.Off: throw new IOException($"{path} was not deleted: the Recycle Bin of its drive is turned off (files are deleted at once).");
-            case RecycleBinFit.TooBig: throw new TooBigForRecycleBinException($"{path} is too big for the Recycle Bin of its drive.");
+            case null: throw new IOException($"Could not determine the Recycle Bin settings for {path}.");
+            case RecycleBinFit.Off: throw new NoRecycleBinException("the Recycle Bin is turned off for this drive");
+            case RecycleBinFit.TooBig: throw new TooBigForRecycleBinException("the file is too big for the Recycle Bin");
         }
         await (await Windows.Storage.StorageFile.GetFileFromPathAsync(path)).DeleteAsync(Windows.Storage.StorageDeleteOption.Default);
     }
+
+    /// <summary>Whether the full path is on a network share: a UNC path or a mapped network drive.</summary>
+    public static bool OnNetworkShare(string path) =>
+        new Uri(path).IsUnc || new DriveInfo(Path.GetPathRoot(path)!).DriveType == DriveType.Network;
 
     public enum RecycleBinFit { Fits, TooBig, Off }
 
@@ -166,5 +191,8 @@ public static class HighlightReel
     }
 }
 
-/// <summary>The file is too big for the Recycle Bin of its drive (or that drive has none); nothing was deleted.</summary>
+/// <summary>Recycling is unavailable for this file. The file has not been deleted.</summary>
+public sealed class NoRecycleBinException(string message) : IOException(message);
+
+/// <summary>The file is too big for the Recycle Bin of its drive; nothing was deleted.</summary>
 public sealed class TooBigForRecycleBinException(string message) : IOException(message);

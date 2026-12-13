@@ -821,7 +821,8 @@ public sealed class UiHub : IEventSink
             newFailure = error is not null && (device is null ? _plugins[id].Status : _devices[id].GetValueOrDefault(device).Status) != "error";
             // Reached, but a rule failed (OBS answered with an error code, WLED with an HTTP status, Hue with an error other
             // than "not paired"): not a connection problem.
-            var ruleFailed = error is ObsException { Code: not null } or HttpRequestException { StatusCode: not null } or HueException { Type: not (1 or 101) };
+            // OBS: also a file that could not be moved or deleted, or ffmpeg failing.
+            var ruleFailed = id == "obs" ? error is not null && !ObsUnreachable(error) : error is HttpRequestException { StatusCode: not null } or HueException { Type: not (1 or 101) };
             state = (error is null ? (id is "sound" or "overlay" ? "ready" : "connected") : ruleFailed ? "ruleFailed" : "error",
                 error is null ? null : PluginMessage(id, error));
             if (device is null) _plugins[id] = state;
@@ -843,6 +844,13 @@ public sealed class UiHub : IEventSink
         if (newFailure && id is not ("homeassistant" or "overlay"))
             Problem?.Invoke(id switch { "obs" => "ObsFailed", "mqtt" => "MqttFailed", "wled" => "WledFailed", "hue" => "HueFailed", _ => "SoundFailed" }, "plugins");
     }
+
+    static bool ObsUnreachable(Exception e) => e switch
+    {
+        AggregateException all => all.InnerExceptions.Any(ObsUnreachable),
+        ObsException obs => obs.Connection,
+        _ => e is WebSocketException or OperationCanceledException or System.Net.Sockets.SocketException or HttpRequestException,
+    };
 
     static string PluginMessage(string id, Exception e) => e switch
     {
@@ -901,7 +909,7 @@ public sealed class UiHub : IEventSink
                 ["status"] = _plugins["obs"].Status,
                 ["lastError"] = _plugins["obs"].Error,
                 ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["highlightReel"] = obs.HighlightReel, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder, ["deleteReplays"] = obs.DeleteReplays,
-                    ["recordMatches"] = obs.RecordMatches, ["recordGames"] = obs.RecordGames, ["killThreshold"] = obs.KillThreshold, ["deleteTooBig"] = obs.DeleteTooBig,
+                    ["recordMatches"] = obs.RecordMatches, ["recordGames"] = obs.RecordGames, ["killThreshold"] = obs.KillThreshold, ["victorySeconds"] = obs.VictorySeconds,
                     ["victory"] = Outcome(obs.Victory), ["kills"] = Outcome(obs.Kills), ["otherwise"] = Outcome(obs.Otherwise) },
                 ["rules"] = new JsonArray([.. obs.Rules.Select(r => (JsonNode)new JsonObject
                 {
@@ -924,13 +932,18 @@ public sealed class UiHub : IEventSink
                 ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0))],
             (bool?)c["highlightReel"] ?? false, (double?)c["clipSeconds"] ?? 10, ((string?)c["reelFolder"] ?? "").Trim(), (bool?)c["deleteReplays"] ?? false,
             (bool?)c["recordMatches"] ?? false, (string?)c["recordGames"] ?? "both", (int?)c["killThreshold"] ?? 5,
-            OutcomeFrom(c["victory"]), OutcomeFrom(c["kills"]), OutcomeFrom(c["otherwise"]), (bool?)c["deleteTooBig"] ?? false);
+            OutcomeFrom(c["victory"]), OutcomeFrom(c["kills"]), OutcomeFrom(c["otherwise"]), (int?)c["victorySeconds"] ?? 15);
     }
 
-    static JsonObject Outcome(ObsOutcome o) => new() { ["handler"] = o.Handler, ["fileAction"] = o.FileAction, ["folder"] = o.Folder, ["shortcut"] = o.Shortcut };
+    static JsonObject Outcome(ObsOutcome o) => new()
+    {
+        ["handler"] = o.Handler, ["fileAction"] = o.FileAction, ["folder"] = o.Folder, ["shortcut"] = o.Shortcut,
+        ["deleteRecording"] = o.DeleteRecording, ["deleteReplays"] = o.DeleteReplays, ["deleteHighlight"] = o.DeleteHighlight,
+    };
 
     static ObsOutcome? OutcomeFrom(JsonNode? o) => o is null ? null
-        : new((string?)o["handler"] ?? "matchpulse", (string?)o["fileAction"] ?? "keep", ((string?)o["folder"] ?? "").Trim(), ((string?)o["shortcut"] ?? "").Trim());
+        : new((string?)o["handler"] ?? "matchpulse", (string?)o["fileAction"] ?? "keep", ((string?)o["folder"] ?? "").Trim(), ((string?)o["shortcut"] ?? "").Trim(),
+            (bool?)o["deleteRecording"] ?? true, (bool?)o["deleteReplays"] ?? false, (bool?)o["deleteHighlight"] ?? false);
 
     JsonObject OverlayPlugin(OverlaySettings o)
     {

@@ -138,28 +138,41 @@ public class ConfigTests
         Assert.False(obs.RecordMatches);
         Assert.Equal("both", obs.RecordGames);
         Assert.Equal(5, obs.KillThreshold);
-        Assert.False(obs.DeleteTooBig);
+        Assert.Equal(15, obs.VictorySeconds);
         Assert.All([obs.Victory, obs.Kills, obs.Otherwise], o => Assert.Equal(new ObsOutcome("matchpulse", "keep", "", ""), o));
+    }
+
+    [Fact]
+    public void Existing_delete_rules_default_to_the_full_match_recording()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+        File.WriteAllText(_path, """
+            { "webhooks": [], "obs": { "otherwise": { "fileAction": "delete" }, "deleteTooBig": false } }
+            """);
+
+        Assert.Equal(new ObsOutcome(FileAction: "delete"), Config.Load(_path).Obs.Otherwise);
     }
 
     [Fact]
     public void Outcomes_are_loaded_back_after_a_restart()
     {
         var saved = new Config([], Obs: new ObsSettings(RecordMatches: true, RecordGames: "redsec", KillThreshold: 3,
-            Victory: new("matchpulse", "move", "Wins/{date}"), Otherwise: new("obs", Shortcut: "Ctrl+Alt+F9"), DeleteTooBig: true));
+            Victory: new("matchpulse", "move", "Wins/{date}"),
+            Otherwise: new("matchpulse", "delete", DeleteRecording: false, DeleteReplays: true, DeleteHighlight: true)));
 
         saved.Save(_path);
         var obs = Config.Load(_path).Obs;
 
-        Assert.Equal((true, "redsec", 3, true), (obs.RecordMatches, obs.RecordGames, obs.KillThreshold, obs.DeleteTooBig));
+        Assert.Equal((true, "redsec", 3), (obs.RecordMatches, obs.RecordGames, obs.KillThreshold));
         Assert.Equal(new ObsOutcome("matchpulse", "move", "Wins/{date}"), obs.Victory);
         Assert.Equal(new ObsOutcome(), obs.Kills);
-        Assert.Equal(new ObsOutcome("obs", Shortcut: "Ctrl+Alt+F9"), obs.Otherwise);
+        Assert.Equal(saved.Obs.Otherwise, obs.Otherwise);
     }
 
     [Theory]
     [InlineData("""{ "recordGames": "battlefield" }""")]
     [InlineData("""{ "killThreshold": 0 }""")]
+    [InlineData("""{ "victorySeconds": 121 }""")]
     [InlineData("""{ "victory": { "handler": "script" } }""")]
     [InlineData("""{ "kills": { "fileAction": "copy" } }""")]
     [InlineData("""{ "otherwise": { "handler": "obs", "shortcut": "Ctrl+Banana" } }""")]

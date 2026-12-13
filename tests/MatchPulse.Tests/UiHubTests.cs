@@ -87,6 +87,18 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void OBS_file_that_could_not_be_deleted_is_not_a_connection_failure_but_a_rejected_password_is()
+    {
+        string? Status() => (string?)_hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "obs")!["status"];
+
+        _hub.Delivered(new ObsSink(new ObsSettings()), new IOException("locked"));
+        Assert.Equal("ruleFailed", Status());
+
+        _hub.Delivered(new ObsSink(new ObsSettings()), new ObsException("OBS rejected the password.", connection: true));
+        Assert.Equal("error", Status());
+    }
+
+    [Fact]
     public void Saved_sinks_become_the_webhooks_and_scripts_of_the_config()
     {
         _hub.Receive("""{"type":"saveSinks","payload":[{"id":"x","kind":"script","target":" obs.cmd "},{"id":"y","kind":"webhook","target":"https://example.net/hook"}]}""");
@@ -234,22 +246,24 @@ public sealed class UiHubTests : IDisposable
     public void Match_Recording_and_its_Outcomes_go_to_the_UI_and_are_saved_from_it()
     {
         var obs = () => _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "obs")!["config"]!;
-        Assert.Equal((false, "both", 5, false), ((bool?)obs()["recordMatches"], (string?)obs()["recordGames"], (int?)obs()["killThreshold"], (bool?)obs()["deleteTooBig"]));
+        Assert.Equal((false, "both", 5), ((bool?)obs()["recordMatches"], (string?)obs()["recordGames"], (int?)obs()["killThreshold"]));
         Assert.Equal(("matchpulse", "keep", "", ""), ((string?)obs()["victory"]!["handler"], (string?)obs()["victory"]!["fileAction"], (string?)obs()["victory"]!["folder"], (string?)obs()["victory"]!["shortcut"]));
 
         _hub.Receive("""
             {"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"",
-            "recordMatches":true,"recordGames":"redsec","killThreshold":3,"deleteTooBig":true,
+            "recordMatches":true,"recordGames":"redsec","killThreshold":3,"victorySeconds":30,
             "victory":{"handler":"matchpulse","fileAction":"move","folder":" Wins/{date} ","shortcut":""},
             "kills":{"handler":"obs","fileAction":"keep","folder":"","shortcut":" Ctrl+Alt+F9 "},
-            "otherwise":{"handler":"matchpulse","fileAction":"delete","folder":"","shortcut":""}},"rules":[]}}
+            "otherwise":{"handler":"matchpulse","fileAction":"delete","folder":"","shortcut":"","deleteRecording":false,"deleteReplays":true,"deleteHighlight":true}},"rules":[]}}
             """);
 
         var saved = _config.Obs;
-        Assert.Equal((true, "redsec", 3, true), (saved.RecordMatches, saved.RecordGames, saved.KillThreshold, saved.DeleteTooBig));
+        Assert.Equal((true, "redsec", 3), (saved.RecordMatches, saved.RecordGames, saved.KillThreshold));
+        Assert.Equal((30, 30), (saved.VictorySeconds, (int?)obs()["victorySeconds"]));
         Assert.Equal(new ObsOutcome("matchpulse", "move", "Wins/{date}"), saved.Victory);
         Assert.Equal(new ObsOutcome("obs", Shortcut: "Ctrl+Alt+F9"), saved.Kills);
-        Assert.Equal(new ObsOutcome("matchpulse", "delete"), saved.Otherwise);
+        Assert.Equal(new ObsOutcome("matchpulse", "delete", DeleteRecording: false, DeleteReplays: true, DeleteHighlight: true), saved.Otherwise);
+        Assert.Equal((false, true, true), ((bool?)obs()["otherwise"]!["deleteRecording"], (bool?)obs()["otherwise"]!["deleteReplays"], (bool?)obs()["otherwise"]!["deleteHighlight"]));
         Assert.Equal("Ctrl+Alt+F9", (string?)obs()["kills"]!["shortcut"]);
     }
 
