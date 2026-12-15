@@ -135,6 +135,7 @@ sealed class TrayApp : ApplicationContext
     void StartUpdates()
     {
         // MATCHPULSE_UPDATE_URL points the updater at a test release site (see UpdateTests and the ticket 17 notes).
+        // The release notes follow it: a github.com fork reads that fork's notes, any other site shows none.
         var updater = new Updater(_download, Updater.AppVersion, Environment.GetEnvironmentVariable("MATCHPULSE_UPDATE_URL") ?? Updater.DefaultBaseUrl);
         var updates = new UpdateService(updater, () => Config, () => Status.State != TrayState.GameNotRunning, Updater.IsInstalled,
             installer =>

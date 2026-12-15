@@ -143,10 +143,11 @@ public sealed class UpdateTests : IDisposable
     {
         _site.Notes = NotesJson;
 
-        var notes = await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default);
+        var (notes, complete) = await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default);
 
         Assert.Equal(new[] { "0.3.0", "0.2.0" }, notes.Select(n => n.Version.ToString()));
         Assert.Equal(new ReleaseNote(new Version(0, 2, 0), "Two", "**two**", $"{Base}/tag/v0.2.0"), notes[1]);
+        Assert.True(complete);
     }
 
     [Fact]
@@ -162,6 +163,7 @@ public sealed class UpdateTests : IDisposable
         Assert.Equal(new string?[] { "0.3.0", "0.2.0" }, changelog.Select(n => (string?)n!["version"]));
         Assert.Equal("three", (string?)changelog[0]!["body"]);
         Assert.Equal($"{Base}/tag/v0.3.0", (string?)changelog[0]!["url"]);
+        Assert.True((bool)updates.State()["changelogComplete"]!);
     }
 
     [Theory]
@@ -208,33 +210,159 @@ public sealed class UpdateTests : IDisposable
         _site.Pages[page2] = ("""[ { "tag_name": "v0.3.0", "body": "three" }, { "tag_name": "v0.2.0", "body": "two" } ]""",
             """<https://elsewhere.test/repos/x/releases?page=3>; rel="next" """);
 
-        var notes = await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 4, 0), default);
+        var (notes, complete) = await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 4, 0), default);
 
         Assert.Equal(new[] { "0.4.0", "0.3.0", "0.2.0" }, notes.Select(n => n.Version.ToString()));
         Assert.Equal("v0.4.0", notes[0].Name); // no name: the tag
         Assert.Equal(new[] { FirstPage, page2 }, _site.Requested);
+        Assert.False(complete); // the foreign next page was not read
     }
 
-    [Fact]
-    public async Task Release_notes_stop_paging_at_a_page_with_nothing_newer()
-    {
-        _site.Notes = """[ { "tag_name": "v0.1.0", "body": "one" } ]""";
-        _site.NotesLink = $"""<{FirstPage}&page=2>; rel="next" """;
+    const string Page2ById = "https://api.example.test/repositories/42/releases?per_page=100&page=2";
 
-        Assert.Empty(await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 2, 0), default));
-        Assert.Equal(new[] { FirstPage }, _site.Requested);
+    [Fact]
+    public async Task Release_notes_read_a_matching_page_behind_a_page_without_matches()
+    {
+        // GitHub lists by creation date: a later maintenance release and pre-releases fill the first page.
+        _site.Notes = """
+            [ { "tag_name": "v0.1.1", "body": "patch of the running version" },
+              { "tag_name": "v0.9.0", "body": "newer than offered" },
+              { "tag_name": "v0.3.0-rc1", "body": "rc", "prerelease": true } ]
+            """;
+        _site.NotesLink = $"""<{Page2ById}>; rel="next" """; // GitHub's own links use the numeric repository path
+        _site.Pages["https://api.example.test/repos/x"] = ("""{ "id": 42, "full_name": "x" }""", null);
+        _site.Pages[Page2ById] = ("""[ { "tag_name": "v0.3.0", "body": "three" } ]""", null);
+
+        var (notes, complete) = await Updater("0.1.1").ReleaseNotesAsync(new Version(0, 3, 0), default);
+
+        Assert.Equal("three", Assert.Single(notes).Body);
+        Assert.True(complete);
     }
 
     [Theory]
-    [InlineData("v0.2.0.1")] // four numbers are not a supported tag (the manifest and the links use three)
+    [InlineData("https://api.example.test/repositories/43/releases?page=2")] // another repository
+    [InlineData("https://api.elsewhere.test/repositories/42/releases?page=2")] // another host
+    [InlineData("https://api.elsewhere.test/repos/x/releases?page=2")]
+    [InlineData("http://api.example.test/repos/x/releases?page=2")] // not https
+    [InlineData("https://api.example.test:8443/repos/x/releases?page=2")]
+    [InlineData("https://user@api.example.test/repos/x/releases?page=2")]
+    [InlineData("https://api.example.test/repos/y/releases?page=2")]
+    public async Task Release_notes_never_follow_a_next_page_of_another_repository(string next)
+    {
+        _site.Notes = """[ { "tag_name": "v0.2.0", "body": "two" } ]""";
+        _site.NotesLink = $"""<{next}>; rel="next" """;
+        _site.Pages["https://api.example.test/repos/x"] = ("""{ "id": 42 }""", null);
+        _site.Pages[next] = ("""[ { "tag_name": "v0.3.0", "body": "foreign" } ]""", null);
+
+        var (notes, complete) = await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default);
+
+        Assert.Equal("two", Assert.Single(notes).Body);
+        Assert.False(complete);
+        Assert.DoesNotContain(next, _site.Requested);
+    }
+
+    [Fact]
+    public async Task Release_notes_beyond_the_page_limit_are_incomplete_but_the_update_stays_available()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        for (var page = 1; page <= MatchPulse.Updater.MaxNotePages + 1; page++)
+        {
+            var url = page == 1 ? FirstPage : $"{FirstPage}&page={page}";
+            _site.Pages[url] = (page == 1 ? """[ { "tag_name": "v0.3.0", "body": "three" } ]""" : "[]", $"""<{FirstPage}&page={page + 1}>; rel="next" """);
+        }
+        var updates = Service();
+
+        await updates.CheckAsync();
+
+        Assert.Equal(MatchPulse.Updater.MaxNotePages, _site.Requested.Count(u => u.StartsWith(Api)));
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        Assert.Single(updates.State()["changelog"]!.AsArray());
+        Assert.False((bool)updates.State()["changelogComplete"]!);
+        await updates.InstallAsync();
+        Assert.Single(_installs);
+    }
+
+    [Fact]
+    public async Task Rate_limit_on_a_later_page_keeps_the_notes_so_far_as_incomplete()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = """[ { "tag_name": "v0.3.0", "body": "three" } ]""";
+        _site.NotesLink = $"""<{FirstPage}&page=2>; rel="next" """;
+        _site.Pages[$"{FirstPage}&page=2"] = ("""[ { "tag_name": "v0.2.0", "body": "two" } ]""", null);
+        _site.LimitedPages.Add($"{FirstPage}&page=2");
+        var updates = Service();
+
+        await updates.CheckAsync();
+
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        Assert.Equal("three", (string?)Assert.Single(updates.State()["changelog"]!.AsArray())!["body"]);
+        Assert.False((bool)updates.State()["changelogComplete"]!);
+    }
+
+    [Fact]
+    public async Task Overlapping_checks_keep_the_notes_of_the_newer_check_for_the_same_version()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = """[ { "tag_name": "v0.3.0", "body": "old text" } ]""";
+        var gate = _site.NotesGate = new();
+        var updates = Service();
+
+        var first = updates.CheckAsync();
+        await Until(() => { lock (_site.Requested) return _site.Requested.Contains(FirstPage); });
+        _site.NotesGate = null;
+        _site.Notes = """[ { "tag_name": "v0.3.0", "body": "edited text" } ]""";
+        await updates.CheckAsync(); // same version, newer notes, answers first
+        gate.SetResult(); // the older check answers last
+        await first.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("edited text", (string?)Assert.Single(updates.State()["changelog"]!.AsArray())!["body"]);
+    }
+
+    const string ProductionFirstPage = MatchPulse.Updater.DefaultApiUrl + "?per_page=100";
+
+    [Fact]
+    public async Task Test_release_site_shows_no_release_notes_of_the_production_repository()
+    {
+        // MATCHPULSE_UPDATE_URL: the same version number exists on the test site and in the production repository.
+        _site.Latest("0.2.0", Sha(Installer));
+        _site.Pages[ProductionFirstPage] = ("""[ { "tag_name": "v0.2.0", "body": "production notes" } ]""", null);
+        var updater = new Updater(new HttpClient(_site), new Version(0, 1, 0), Base);
+        var updates = new UpdateService(updater, () => _config, () => _gameRunning, () => _installed, _installs.Add, _folder, NullLogger.Instance);
+
+        await updates.CheckAsync();
+
+        Assert.False(updater.HasReleaseNotes);
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        Assert.Empty(updates.State()["changelog"]!.AsArray());
+        Assert.DoesNotContain(_site.Requested, u => u.StartsWith("https://api."));
+    }
+
+    [Fact]
+    public async Task GitHub_release_site_reads_the_notes_of_its_own_repository()
+    {
+        const string fork = "https://github.com/someone/fork/releases";
+        _site.Pages[ProductionFirstPage] = ("""[ { "tag_name": "v0.2.0", "body": "production notes" } ]""", null);
+        _site.Pages["https://api.github.com/repos/someone/fork/releases?per_page=100"] = ("""[ { "tag_name": "v0.2.0", "body": "fork notes" } ]""", null);
+
+        var (notes, _) = await new Updater(new HttpClient(_site), new Version(0, 1, 0), fork).ReleaseNotesAsync(new Version(0, 2, 0), default);
+
+        var note = Assert.Single(notes);
+        Assert.Equal(("fork notes", $"{fork}/tag/v0.2.0"), (note.Body, note.Url));
+        Assert.Equal(MatchPulse.Updater.DefaultApiUrl, MatchPulse.Updater.ApiUrlFor(MatchPulse.Updater.DefaultBaseUrl));
+    }
+
+    [Theory]
+    [InlineData("v0.2.0-beta")]
+    [InlineData("nightly")]
     [InlineData("V0.2.0")]
-    [InlineData("v0.2")]
     [InlineData("v 0.2.0")]
+    [InlineData("v0.2.0 ")]
+    [InlineData("v99999999999.0.0")]
     public async Task Release_notes_skip_tags_not_like_v1_2_3(string tag)
     {
         _site.Notes = $$"""[ { "tag_name": "{{tag}}", "body": "x" }, { "tag_name": "v0.2.0", "body": "two" } ]""";
 
-        var note = Assert.Single(await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default));
+        var note = Assert.Single((await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default)).Notes);
         Assert.Equal("v0.2.0", note.Name);
     }
 
@@ -243,22 +371,22 @@ public sealed class UpdateTests : IDisposable
     {
         _site.Notes = """[ { "tag_name": "v0.02.0", "name": "Two", "body": "two" } ]""";
 
-        var note = Assert.Single(await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default));
+        var note = Assert.Single((await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default)).Notes);
         Assert.Equal((new Version(0, 2, 0), $"{Base}/tag/v0.02.0"), (note.Version, note.Url));
     }
 
-    [Theory]
-    [InlineData("0.2.0.1")]
-    [InlineData("v0.2.0")]
-    [InlineData("0.2")]
-    public async Task Manifest_with_a_version_not_like_1_2_3_is_rejected(string version)
+    [Fact]
+    public async Task Release_notes_accept_every_version_the_manifest_accepts()
     {
-        _site.Latest(version, Sha(Installer));
-
-        await Assert.ThrowsAsync<InvalidDataException>(() => Updater().CheckAsync(default));
+        // The release workflow takes any v* tag; latest.json is read with Version.Parse (unchanged by this ticket).
+        _site.Latest("0.2.0.1", Sha(Installer));
+        _site.Notes = """[ { "tag_name": "v0.2.0.1", "body": "hotfix" } ]""";
         var updates = Service();
+
         await updates.CheckAsync();
-        Assert.Equal("error", (string?)updates.State()["status"]);
+
+        Assert.Equal("0.2.0.1", (string?)updates.State()["latest"]);
+        Assert.Equal("hotfix", (string?)Assert.Single(updates.State()["changelog"]!.AsArray())!["body"]);
     }
 
     [Theory]
@@ -424,15 +552,21 @@ public sealed class UpdateTests : IDisposable
         public void Latest(string version, string sha) =>
             _latest = $$"""{ "version": "{{version}}", "installer": "MatchPulse-Setup-{{version}}.exe", "sha256": "{{sha.ToUpperInvariant()}}" }""";
 
+        /// <summary>API pages that answer like a used-up rate limit (403).</summary>
+        public HashSet<string> LimitedPages { get; } = [];
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var url = request.RequestUri!.ToString();
             lock (Requested) Requested.Add(url);
-            if (url.StartsWith(Api))
+            if (request.RequestUri.Host.StartsWith("api.", StringComparison.Ordinal))
             {
+                // The answer is fixed when the request arrives; a gate only delays it (overlapping checks get their own answer).
+                var found = Pages.TryGetValue(url, out var page);
+                var status = LimitedPages.Contains(url) ? HttpStatusCode.Forbidden : NotesStatus;
                 if (NotesGate is { } notesGate) await notesGate.Task.WaitAsync(cancellationToken);
-                if (!Pages.TryGetValue(url, out var page)) return new(HttpStatusCode.NotFound);
-                if (NotesStatus != HttpStatusCode.OK) return new(NotesStatus) { Content = new StringContent("""{ "message": "API rate limit exceeded" }""") };
+                if (!found) return new(HttpStatusCode.NotFound);
+                if (status != HttpStatusCode.OK) return new(status) { Content = new StringContent("""{ "message": "API rate limit exceeded" }""") };
                 var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(page.Json) };
                 if (page.Link is not null) response.Headers.TryAddWithoutValidation("Link", page.Link);
                 return response;
