@@ -26,8 +26,8 @@ public sealed class UpdateTests : IDisposable
 
     Updater Updater(string current = "0.1.0") => new(new HttpClient(_site), Version.Parse(current), Base, Api);
 
-    UpdateService Service(TimeSpan? notesTimeout = null) =>
-        new(Updater(), () => _config, () => _gameRunning, () => _installed, _installs.Add, _folder, NullLogger.Instance, notesTimeout);
+    UpdateService Service(TimeSpan? notesTimeout = null, Func<bool>? gameRunning = null) =>
+        new(Updater(), () => _config, gameRunning ?? (() => _gameRunning), () => _installed, _installs.Add, _folder, NullLogger.Instance, notesTimeout);
 
     static string Sha(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
@@ -844,6 +844,153 @@ public sealed class UpdateTests : IDisposable
         Assert.Single(_installs);
     }
 
+    [Fact]
+    public async Task Install_confirmed_for_one_version_is_dropped_when_a_check_finds_another_while_the_game_runs()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick(); // dialog for 0.2.0
+
+        _gameRunning = true; // the game starts before the download
+        await updates.InstallAsync(new Version(0, 2, 0)); // Install in that dialog
+        Assert.Equal("waitingForGame", (string?)updates.State()["status"]);
+
+        _site.Latest("0.3.0", Sha(Installer));
+        await updates.CheckAsync(); // "Check now" (or the daily check) finds 0.3.0 while the game runs
+        Assert.Equal("available", (string?)updates.State()["status"]);
+
+        _gameRunning = false;
+        await updates.Tick();
+
+        Assert.Empty(_installs); // 0.3.0 was never confirmed
+        Assert.DoesNotContain(_site.Requested, u => u.Contains("/download/v"));
+        Assert.Equal(new Version(0, 3, 0), prompts[^1].Latest); // asked for instead
+        Assert.Equal(2, prompts.Count);
+    }
+
+    [Fact]
+    public async Task Install_wanted_from_the_settings_is_dropped_too_when_another_version_is_offered()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _gameRunning = true;
+        var updates = Service();
+        await updates.CheckAsync();
+        await updates.InstallAsync(); // the settings' button for 0.2.0
+
+        _site.Latest("0.3.0", Sha(Installer));
+        await updates.CheckAsync();
+        _gameRunning = false;
+        await updates.Tick();
+
+        Assert.Empty(_installs);
+    }
+
+    [Fact]
+    public async Task Game_started_while_the_installer_is_checked_again_holds_it_until_the_game_closes()
+    {
+        // The game "starts" as soon as the verified installer is held open, i.e. after the download and the second
+        // SHA-256 check: the last look at the game must come after that, right before the installer starts.
+        var startGame = true;
+        bool InstallerHeld()
+        {
+            if (!Directory.Exists(_folder)) return false;
+            foreach (var file in Directory.EnumerateFiles(_folder, "*", SearchOption.AllDirectories))
+            {
+                try { using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)) { } }
+                catch (IOException) { return true; }
+            }
+            return false;
+        }
+        _site.Latest("0.2.0", Sha(Installer));
+        var updates = Service(gameRunning: () => _gameRunning || startGame && InstallerHeld());
+        await updates.CheckAsync();
+
+        await updates.InstallAsync(new Version(0, 2, 0));
+
+        Assert.Empty(_installs);
+        Assert.Equal("waitingForGame", (string?)updates.State()["status"]);
+
+        startGame = false; // the game closes again
+        await updates.Tick();
+        Assert.Equal(Installer, File.ReadAllBytes(Assert.Single(_installs)));
+        Assert.Equal(2, _site.Requested.Count(u => u.Contains("/download/v"))); // fetched and checked again
+    }
+
+    [Fact]
+    public async Task Later_is_kept_per_version_A_B_A()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick();
+        updates.Later(new Version(0, 2, 0)); // A put off
+
+        _site.Latest("0.3.0", Sha(Installer));
+        await updates.CheckAsync();
+        await updates.Tick(); // B asks
+        Assert.Equal(new Version(0, 3, 0), prompts[^1].Latest);
+        updates.Deferred(new Version(0, 3, 0)); // the dialog for B is withdrawn: does not undo the Later for A
+
+        _site.Latest("0.2.0", Sha(Installer)); // the channel offers A again (B pulled)
+        await updates.CheckAsync();
+        await updates.Tick();
+        await updates.Tick();
+        Assert.Equal(2, prompts.Count); // A does not ask again
+
+        _site.Latest("0.3.0", Sha(Installer)); // B was only withdrawn, not put off: it asks again
+        await updates.CheckAsync();
+        await updates.Tick();
+        Assert.Equal(3, prompts.Count);
+        Assert.Equal(new Version(0, 3, 0), prompts[^1].Latest);
+        Assert.Empty(_installs);
+    }
+
+    [Fact]
+    public async Task Late_dialog_request_is_validated_apart_from_a_visible_dialog()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick();
+        Assert.True(updates.CanShow(new Version(0, 2, 0)));
+
+        // A request that reaches the UI thread after another version was found may not replace anything.
+        _site.Latest("0.3.0", Sha(Installer));
+        await updates.CheckAsync();
+        Assert.False(updates.CanShow(new Version(0, 2, 0)));
+        Assert.False(updates.CanShow(new Version(0, 3, 0))); // not requested yet
+        await updates.Tick();
+        Assert.True(updates.CanShow(new Version(0, 3, 0)));
+        updates.Deferred(new Version(0, 2, 0)); // the stale request is dropped: the request for 0.3.0 stays
+        Assert.True(updates.CanShow(new Version(0, 3, 0)));
+
+        // While a check runs, a visible dialog stays, but no new one opens.
+        var gate = _site.LatestGate = new();
+        var check = updates.CheckAsync();
+        await Until(() => (string?)updates.State()["status"] == "checking");
+        Assert.True(updates.Offers(new Version(0, 3, 0)));
+        Assert.False(updates.CanShow(new Version(0, 3, 0)));
+        gate.SetResult();
+        await check.WaitAsync(TimeSpan.FromSeconds(10));
+        _site.LatestGate = null;
+        Assert.True(updates.CanShow(new Version(0, 3, 0))); // same version: the request still stands
+
+        // A failed check withdraws a visible dialog and lets no new one open.
+        _site.NoLatest();
+        await updates.CheckAsync();
+        Assert.Equal("error", (string?)updates.State()["status"]);
+        Assert.False(updates.Offers(new Version(0, 3, 0)));
+        Assert.False(updates.CanShow(new Version(0, 3, 0)));
+
+        // The game started before the UI thread got the request.
+        _site.Latest("0.3.0", Sha(Installer));
+        await updates.CheckAsync();
+        _gameRunning = true;
+        Assert.False(updates.CanShow(new Version(0, 3, 0)));
+        Assert.Empty(_installs);
+    }
+
     static async Task Until(Func<bool> condition)
     {
         for (var waited = 0; !condition(); waited += 10)
@@ -875,6 +1022,9 @@ public sealed class UpdateTests : IDisposable
             get => Pages.TryGetValue(FirstPage, out var p) ? p.Link : null;
             set => Pages[FirstPage] = (Notes ?? "[]", value);
         }
+
+        /// <summary>latest.json answers 404 (the check fails).</summary>
+        public void NoLatest() => _latest = null;
 
         public void Latest(string version, string sha) =>
             _latest = $$"""{ "version": "{{version}}", "installer": "MatchPulse-Setup-{{version}}.exe", "sha256": "{{sha.ToUpperInvariant()}}" }""";

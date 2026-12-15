@@ -184,21 +184,20 @@ sealed class TrayApp : ApplicationContext
     bool GameRunning() => Status.State != TrayState.GameNotRunning || GameWatcher.IsGameRunning();
 
     // The changelog dialog; at most one at a time, always for the version offered now. Install installs exactly the shown
-    // version with the verified download, which still waits for the game; Later (button, Escape, close box) puts it off.
+    // version with the verified download, which still waits for the game; Later (button, Escape, close box) puts that
+    // version off for the session.
     void ShowUpdateDialog(UpdatePrompt prompt)
     {
         if (_updates is not { } updates) return;
-        if (_updateDialog is { IsDisposed: false } open)
+        if (_updateDialog is { IsDisposed: false } same && same.Version == prompt.Latest) return;
+        // First validate the queued request (it was raised on the timer thread and may be late: the game started, another
+        // version was found, Silent was switched on, a check failed). A stale request never closes a dialog still valid.
+        if (!updates.CanShow(prompt.Latest))
         {
-            if (open.Version == prompt.Latest) return;
-            open.Withdraw(); // a dialog for another version: replaced by this one
-        }
-        // The game may have started since the prompt was raised on the timer thread: ask again after it.
-        if (GameRunning() || !updates.Offers(prompt.Latest))
-        {
-            updates.Deferred(prompt.Latest);
+            updates.Deferred(prompt.Latest); // asks again when it fits; a newer request is not touched
             return;
         }
+        if (_updateDialog is { IsDisposed: false } open) open.Withdraw(); // a dialog for another version: replaced
         var dialog = _updateDialog = new UpdateDialog(prompt, Config.UiLanguage, AppIcon);
         dialog.FormClosed += (_, _) =>
         {
