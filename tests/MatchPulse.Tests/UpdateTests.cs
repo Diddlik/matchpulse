@@ -352,7 +352,8 @@ public sealed class UpdateTests : IDisposable
         _site.LatestGate = null;
         await updates.CheckAsync();
         Assert.Equal("available", (string?)updates.State()["status"]);
-        Assert.Equal(2, updates.State()["changelog"]!.AsArray().Count);
+        var note = Assert.Single(updates.State()["changelog"]!.AsArray()); // 0.1.0 < v <= 0.2.0: only v0.2.0
+        Assert.Equal("0.2.0", (string?)note!["version"]);
     }
 
     [Fact]
