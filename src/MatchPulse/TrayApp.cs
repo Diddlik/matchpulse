@@ -37,6 +37,7 @@ sealed class TrayApp : ApplicationContext
     readonly CancellationTokenSource _stop = new();
     readonly Thread _watcher;
     MainWindow? _window, _liveWindow;
+    UpdateDialog? _updateDialog;
     Hotkey? _hotkey;
     string _balloonPage = "status";
 
@@ -149,11 +150,13 @@ sealed class TrayApp : ApplicationContext
         updates.Changed += () =>
         {
             // Only on the change to "available": the release notes arrive later with another Changed and the same status.
+            // An installed copy asks with the changelog dialog instead (PromptRequested), so only a portable copy gets the notice.
             var status = (string?)updates.State()["status"];
             var previous = Interlocked.Exchange(ref lastStatus, status);
-            if (status == "available" && previous != "available" && !Config.AutoInstallUpdates)
+            if (status == "available" && previous != "available" && !Config.AutoInstallUpdates && !Updater.IsInstalled())
                 _ui.Post(_ => Notify("UpdateAvailable", "setup"), null);
         };
+        updates.PromptRequested += prompt => _ui.Post(_ => ShowUpdateDialog(updates, prompt), null);
         // First check shortly after start (if enabled), then once a minute for the daily check and a waiting install.
         _updateTimer = new System.Threading.Timer(_ => _ = updates.Tick(), null, TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1));
         _pluginTimer = new System.Threading.Timer(_ => { _ = _hub.CheckWledAsync(); _ = _hub.CheckHueAsync(); _ = _hub.CheckObsAsync(); }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(30));
@@ -172,6 +175,21 @@ sealed class TrayApp : ApplicationContext
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+
+    // The changelog dialog; at most one at a time. Install uses the verified download, which still waits for the game.
+    void ShowUpdateDialog(UpdateService updates, UpdatePrompt prompt)
+    {
+        if (_updateDialog is { IsDisposed: false }) return;
+        var dialog = _updateDialog = new UpdateDialog(prompt, Config.UiLanguage, AppIcon);
+        dialog.FormClosed += (_, _) =>
+        {
+            if (dialog.DialogResult == DialogResult.OK) _ = updates.InstallAsync();
+            else updates.Later(prompt.Latest);
+            if (_updateDialog == dialog) _updateDialog = null;
+            dialog.Dispose();
+        };
+        dialog.Show();
     }
 
     /// <summary>Adds Match Names read for the first time to the list the Player can correct in the settings.</summary>
@@ -342,6 +360,7 @@ sealed class TrayApp : ApplicationContext
         _hotkey?.Dispose();
         _window?.Close();
         _liveWindow?.Close();
+        _updateDialog?.Close();
         _noteForm?.Close();
         _notePreview?.Close();
         _tray.Visible = false;

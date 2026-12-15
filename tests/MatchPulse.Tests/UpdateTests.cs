@@ -518,6 +518,127 @@ public sealed class UpdateTests : IDisposable
         Assert.Equal(expected, Config.Load(path).AutoInstallUpdates);
     }
 
+    UpdateService Prompting(List<UpdatePrompt> prompts)
+    {
+        var updates = Service();
+        updates.PromptRequested += prompts.Add;
+        return updates;
+    }
+
+    [Fact]
+    public async Task Changelog_prompt_waits_until_the_game_is_closed_and_comes_once()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        _gameRunning = true;
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        await updates.Tick(); // the first tick runs the check
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        Assert.Empty(prompts);
+        Assert.Empty(_installs);
+
+        _gameRunning = false;
+        await updates.Tick();
+        await updates.Tick();
+
+        var prompt = Assert.Single(prompts);
+        Assert.Equal((new Version(0, 1, 0), new Version(0, 3, 0), $"{Base}/tag/v0.3.0"), (prompt.Current, prompt.Latest, prompt.ReleaseUrl));
+        Assert.Equal(new[] { "0.3.0", "0.2.0" }, prompt.Notes.Notes.Select(n => n.Version.ToString()));
+        Assert.True(prompt.Notes.Complete);
+        Assert.Empty(_installs);
+    }
+
+    [Fact]
+    public async Task Later_keeps_the_prompt_away_until_a_newer_version()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        await updates.CheckAsync();
+        updates.Later(new Version(0, 2, 0));
+        await updates.Tick();
+        await updates.Tick();
+        Assert.Empty(prompts);
+
+        _site.Latest("0.3.0", Sha(Installer));
+        await updates.CheckAsync();
+        await updates.Tick();
+        await updates.Tick();
+
+        Assert.Equal(new Version(0, 3, 0), Assert.Single(prompts).Latest);
+        Assert.Empty(_installs);
+    }
+
+    [Fact]
+    public async Task Silent_install_shows_no_prompt_and_installs_after_the_game()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _config = _config with { AutoInstallUpdates = true };
+        _gameRunning = true;
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        await updates.Tick();
+        Assert.Empty(_installs);
+        _gameRunning = false;
+        await updates.Tick();
+        await updates.Tick();
+
+        Assert.Empty(prompts);
+        Assert.Single(_installs);
+    }
+
+    [Fact]
+    public async Task Portable_copy_gets_no_prompt()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _installed = false;
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        await updates.Tick();
+        await updates.Tick();
+
+        Assert.Empty(prompts);
+        Assert.Empty(_installs);
+    }
+
+    [Fact]
+    public async Task Install_after_the_prompt_installs_the_verified_file_once()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        await updates.Tick();
+        Assert.Single(prompts);
+        await updates.InstallAsync();
+        await updates.Tick();
+
+        var installer = Assert.Single(_installs);
+        Assert.Equal(Installer, File.ReadAllBytes(installer));
+        Assert.Single(prompts);
+    }
+
+    [Fact]
+    public async Task Install_after_the_prompt_with_a_wrong_checksum_installs_nothing()
+    {
+        _site.Latest("0.2.0", Sha(Encoding.UTF8.GetBytes("something else")));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        await updates.Tick();
+        await updates.InstallAsync();
+        await updates.Tick();
+
+        Assert.Single(prompts);
+        Assert.Empty(_installs);
+        Assert.Equal("error", (string?)updates.State()["status"]);
+    }
+
     static async Task Until(Func<bool> condition)
     {
         for (var waited = 0; !condition(); waited += 10)

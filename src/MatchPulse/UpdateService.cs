@@ -3,10 +3,16 @@ using Microsoft.Extensions.Logging;
 
 namespace MatchPulse;
 
+/// <summary>What the changelog dialog shows: the running and the offered version, the release notes in between
+/// (untrusted markdown, shown as plain text) and the release page.</summary>
+public sealed record UpdatePrompt(Version Current, Version Latest, Changelog Notes, string ReleaseUrl);
+
 /// <summary>
 /// When to check and install updates. With <see cref="Config.CheckForUpdates"/> it checks at start and every 24 h;
 /// with <see cref="Config.AutoInstallUpdates"/> a found update is downloaded, verified and installed silently, but
-/// never while the game runs. A portable copy only reports the update. <see cref="Tick"/> is called about once a minute.
+/// never while the game runs. Without it, an installed copy asks once per version with <see cref="PromptRequested"/> (the
+/// changelog dialog), at the first tick while the game is not running; <see cref="Later"/> keeps that version from asking
+/// again in this session. A portable copy only reports the update. <see cref="Tick"/> is called about once a minute.
 /// </summary>
 public sealed class UpdateService(Updater updater, Func<Config> config, Func<bool> gameRunning, Func<bool> installed,
     Action<string> install, string downloadFolder, ILogger log, TimeSpan? notesTimeout = null)
@@ -21,9 +27,13 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
     string? _error;
     DateTimeOffset? _checkedAt;
     bool _installWanted, _busy;
+    Version? _prompted; // the version already offered in the dialog (or put off with Later) in this session
 
     /// <summary>The state changed; read it with <see cref="State"/>.</summary>
     public event Action? Changed;
+
+    /// <summary>Ask the Player whether to install the update now; raised once per version, on the timer thread.</summary>
+    public event Action<UpdatePrompt>? PromptRequested;
 
     public JsonObject State()
     {
@@ -106,13 +116,34 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         await InstallIfWantedAsync(cancellationToken);
     }
 
-    /// <summary>About once a minute: the daily check, and a wanted install once the game has closed.</summary>
+    /// <summary>The Player put off the update to <paramref name="version"/>: it does not ask again in this session.</summary>
+    public void Later(Version version)
+    {
+        lock (_lock) _prompted = version;
+    }
+
+    /// <summary>About once a minute: the daily check, a wanted install once the game has closed, and the question
+    /// whether to install an offered update (also only while the game is not running).</summary>
     public async Task Tick(CancellationToken cancellationToken = default)
     {
         bool due;
         lock (_lock) due = config().CheckForUpdates && !_busy && (_checkedAt is null || DateTimeOffset.Now - _checkedAt >= Every);
         if (due) await CheckAsync(cancellationToken);
         else await InstallIfWantedAsync(cancellationToken);
+        PromptIfDue();
+    }
+
+    void PromptIfDue()
+    {
+        UpdatePrompt prompt;
+        lock (_lock)
+        {
+            if (_latest is null || _status != "available" || _busy || _installWanted || _prompted == _latest.Version) return;
+            if (config().AutoInstallUpdates || !installed() || gameRunning()) return;
+            _prompted = _latest.Version;
+            prompt = new UpdatePrompt(updater.Current, _latest.Version, _notes, updater.ReleasePage(_latest.Version));
+        }
+        PromptRequested?.Invoke(prompt);
     }
 
     async Task InstallIfWantedAsync(CancellationToken cancellationToken)
