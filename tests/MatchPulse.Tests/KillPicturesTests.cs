@@ -10,7 +10,14 @@ public sealed class KillPicturesTests : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(_folder)) Directory.Delete(_folder, true);
+        // A virus scanner or the search indexer can briefly hold the freshly written JPEG open,
+        // so retry the cleanup and never fail the test over a leftover temp folder.
+        for (var attempt = 0; attempt < 10 && Directory.Exists(_folder); attempt++)
+        {
+            try { Directory.Delete(_folder, true); }
+            catch (IOException) { Thread.Sleep(100); }
+            catch (UnauthorizedAccessException) { Thread.Sleep(100); }
+        }
     }
 
     [Fact]

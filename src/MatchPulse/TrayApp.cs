@@ -135,6 +135,7 @@ sealed class TrayApp : ApplicationContext
     void StartUpdates()
     {
         // MATCHPULSE_UPDATE_URL points the updater at a test release site (see UpdateTests and the ticket 17 notes).
+        // The release notes follow it: a github.com fork reads that fork's notes, any other site shows none.
         var updater = new Updater(_download, Updater.AppVersion, Environment.GetEnvironmentVariable("MATCHPULSE_UPDATE_URL") ?? Updater.DefaultBaseUrl);
         var updates = new UpdateService(updater, () => Config, () => Status.State != TrayState.GameNotRunning, Updater.IsInstalled,
             installer =>
@@ -144,9 +145,13 @@ sealed class TrayApp : ApplicationContext
             },
             Path.Combine(Path.GetTempPath(), "MatchPulse-update"), _log);
         _hub.Updates = updates;
+        string? lastStatus = null;
         updates.Changed += () =>
         {
-            if ((string?)updates.State()["status"] == "available" && !Config.AutoInstallUpdates)
+            // Only on the change to "available": the release notes arrive later with another Changed and the same status.
+            var status = (string?)updates.State()["status"];
+            var previous = Interlocked.Exchange(ref lastStatus, status);
+            if (status == "available" && previous != "available" && !Config.AutoInstallUpdates)
                 _ui.Post(_ => Notify("UpdateAvailable", "setup"), null);
         };
         // First check shortly after start (if enabled), then once a minute for the daily check and a waiting install.

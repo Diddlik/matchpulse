@@ -9,11 +9,14 @@ namespace MatchPulse;
 /// never while the game runs. A portable copy only reports the update. <see cref="Tick"/> is called about once a minute.
 /// </summary>
 public sealed class UpdateService(Updater updater, Func<Config> config, Func<bool> gameRunning, Func<bool> installed,
-    Action<string> install, string downloadFolder, ILogger log)
+    Action<string> install, string downloadFolder, ILogger log, TimeSpan? notesTimeout = null)
 {
     static readonly TimeSpan Every = TimeSpan.FromHours(24);
+    readonly TimeSpan _notesTimeout = notesTimeout ?? TimeSpan.FromSeconds(15); // the updater's HttpClient allows 10 min for downloads
     readonly Lock _lock = new();
     UpdateManifest? _latest;
+    Changelog _notes = Changelog.None;
+    long _check; // counts the checks that found a result; only the newest one's release notes are taken
     string _status = "idle"; // idle, checking, upToDate, available, waitingForGame, downloading, installing, error
     string? _error;
     DateTimeOffset? _checkedAt;
@@ -34,18 +37,33 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
                 ["checkedAt"] = _checkedAt,
                 ["installable"] = installed(),
                 ["releaseUrl"] = _latest is null ? null : updater.ReleasePage(_latest.Version),
+                ["changelog"] = new JsonArray(_notes.Notes.Select(n => (JsonNode)new JsonObject
+                {
+                    ["version"] = n.Version.ToString(),
+                    ["name"] = n.Name,
+                    ["body"] = n.Body,
+                    ["url"] = n.Url,
+                }).ToArray()),
+                // False while the notes load, when they failed or when some pages could not be read.
+                ["changelogComplete"] = _notes.Complete,
             };
     }
 
-    /// <summary>Checks now (at start, by the timer or the "Check now" button).</summary>
+    /// <summary>Checks now (at start, by the timer or the "Check now" button). The update is offered (and an automatic
+    /// install starts) as soon as <c>latest.json</c> is read; the release notes load next to it, limited to the notes timeout,
+    /// and only change the state while no later check has found a result (even one with the same version).</summary>
     public async Task CheckAsync(CancellationToken cancellationToken = default)
     {
-        if (!Begin("checking")) return;
+        if (!Begin("checking", out var before)) return;
+        UpdateManifest? latest = null;
+        long check = 0;
         try
         {
-            var latest = await updater.CheckAsync(cancellationToken);
+            latest = await updater.CheckAsync(cancellationToken);
             lock (_lock)
             {
+                check = ++_check;
+                if (_latest?.Version != latest?.Version) _notes = Changelog.None;
                 _latest = latest;
                 _checkedAt = DateTimeOffset.Now;
                 _status = latest is null ? "upToDate" : "available";
@@ -55,12 +73,26 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             }
             if (latest is not null) log.LogInformation("Update {Version} available (running {Current})", latest.Version, updater.Current);
         }
-        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            lock (_lock) { _status = before; _busy = false; } // a cancelled check leaves the service ready for the next one
+            Changed?.Invoke();
+            throw;
+        }
+        catch (Exception e)
         {
             Fail($"Update check failed: {e.Message}");
         }
         Changed?.Invoke();
-        await InstallIfWantedAsync(cancellationToken);
+        var notes = latest is null || !updater.HasReleaseNotes ? Task.CompletedTask : LoadNotesAsync(check, latest.Version, cancellationToken);
+        try
+        {
+            await InstallIfWantedAsync(cancellationToken);
+        }
+        finally
+        {
+            await notes; // never throws
+        }
     }
 
     /// <summary>The Player asked to install the available update.</summary>
@@ -107,7 +139,13 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             log.LogInformation("Installing update {Version}", latest.Version);
             install(installer);
         }
-        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            lock (_lock) { _status = "available"; _busy = false; } // still wanted; the next tick tries again
+            Changed?.Invoke();
+            throw;
+        }
+        catch (Exception e)
         {
             lock (_lock) _installWanted = false; // no retry loop on a bad download; the next check tries again
             Fail($"Update {latest.Version} not installed: {e.Message}");
@@ -115,10 +153,41 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         }
     }
 
-    bool Begin(string status)
+    /// <summary>Loads the release notes for the <paramref name="version"/> offered by <paramref name="check"/>. Never throws
+    /// and never holds the service busy: a failed, slow or cancelled request only costs the notes, never the update.</summary>
+    async Task LoadNotesAsync(long check, Version version, CancellationToken cancellationToken)
+    {
+        Changelog notes;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_notesTimeout);
+        try
+        {
+            notes = await updater.ReleaseNotesAsync(version, timeout.Token);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception e)
+        {
+            log.LogWarning("Release notes for {Version} not loaded: {Message}", version,
+                timeout.IsCancellationRequested ? $"no answer within {_notesTimeout.TotalSeconds:0.#} s" : e.Message);
+            return;
+        }
+        lock (_lock)
+        {
+            if (_check != check) return; // a later check has its own notes (or offers another version) by now
+            _notes = notes;
+        }
+        if (!notes.Complete) log.LogWarning("Release notes for {Version} are incomplete: not every page of releases could be read", version);
+        Changed?.Invoke();
+    }
+
+    bool Begin(string status, out string before)
     {
         lock (_lock)
         {
+            before = _status;
             if (_busy) return false;
             _busy = true;
             _status = status;

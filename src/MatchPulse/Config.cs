@@ -27,7 +27,7 @@ public sealed record Config(
     bool LiveMonitor = false,
     ObsSettings? Obs = null,
     bool CheckForUpdates = true,
-    bool AutoInstallUpdates = true,
+    bool AutoInstallUpdates = false,
     MqttSettings? Mqtt = null,
     HomeAssistantSettings? HomeAssistant = null,
     WledSettings? Wled = null,
