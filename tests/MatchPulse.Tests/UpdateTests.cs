@@ -21,7 +21,9 @@ public sealed class UpdateTests : IDisposable
         if (Directory.Exists(_folder)) Directory.Delete(_folder, true);
     }
 
-    Updater Updater(string current = "0.1.0") => new(new HttpClient(_site), Version.Parse(current), Base);
+    const string Api = "https://api.example.test/repos/x/releases";
+
+    Updater Updater(string current = "0.1.0") => new(new HttpClient(_site), Version.Parse(current), Base, Api);
 
     UpdateService Service() => new(Updater(), () => _config, () => _gameRunning, () => _installed, _installs.Add, _folder, NullLogger.Instance);
 
@@ -63,6 +65,7 @@ public sealed class UpdateTests : IDisposable
     {
         _site.Latest("0.2.0", Sha(Installer));
         _gameRunning = true;
+        _config = _config with { AutoInstallUpdates = true };
         var updates = Service();
 
         await updates.CheckAsync();
@@ -121,9 +124,83 @@ public sealed class UpdateTests : IDisposable
         Assert.Empty(_site.Requested);
     }
 
+    const string NotesJson = """
+        [
+          { "tag_name": "v0.4.0", "name": "0.4.0", "body": "future", "draft": false, "prerelease": false },
+          { "tag_name": "v0.3.0-beta", "name": "beta", "body": "pre", "draft": false, "prerelease": true },
+          { "tag_name": "v0.2.5", "name": "draft", "body": "draft", "draft": true, "prerelease": false },
+          { "tag_name": "v0.2.0", "name": "Two", "body": "**two**", "draft": false, "prerelease": false },
+          { "tag_name": "v0.3.0", "name": "Three", "body": "three", "draft": false, "prerelease": false },
+          { "tag_name": "nightly", "name": "nightly", "body": "x", "draft": false, "prerelease": false },
+          { "tag_name": "v0.1.0", "name": "One", "body": "one", "draft": false, "prerelease": false }
+        ]
+        """;
+
+    [Fact]
+    public async Task Release_notes_cover_only_the_versions_between_current_and_latest_newest_first()
+    {
+        _site.Notes = NotesJson;
+
+        var notes = await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default);
+
+        Assert.Equal(new[] { "0.3.0", "0.2.0" }, notes.Select(n => n.Version.ToString()));
+        Assert.Equal(new ReleaseNote(new Version(0, 2, 0), "Two", "**two**", $"{Base}/tag/v0.2.0"), notes[1]);
+    }
+
+    [Fact]
+    public async Task State_contains_the_changelog_of_the_found_update()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        var updates = Service();
+
+        await updates.CheckAsync();
+
+        var changelog = updates.State()["changelog"]!.AsArray();
+        Assert.Equal(new string?[] { "0.3.0", "0.2.0" }, changelog.Select(n => (string?)n!["version"]));
+        Assert.Equal("three", (string?)changelog[0]!["body"]);
+        Assert.Equal($"{Base}/tag/v0.3.0", (string?)changelog[0]!["url"]);
+    }
+
+    [Theory]
+    [InlineData(null)] // 404
+    [InlineData("{ not json")]
+    [InlineData("""{ "message": "API rate limit exceeded" }""")]
+    public async Task Failed_release_notes_do_not_stop_the_check_or_the_install(string? notes)
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _site.Notes = notes;
+        var updates = Service();
+
+        await updates.CheckAsync();
+        Assert.Equal(("available", "0.2.0"), ((string?)updates.State()["status"], (string?)updates.State()["latest"]));
+        Assert.Empty(updates.State()["changelog"]!.AsArray());
+
+        await updates.InstallAsync();
+        Assert.Single(_installs);
+    }
+
+    [Fact]
+    public async Task Changelog_is_empty_when_up_to_date()
+    {
+        _site.Latest("0.1.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        var updates = Service();
+
+        await updates.CheckAsync();
+
+        Assert.Equal("upToDate", (string?)updates.State()["status"]);
+        Assert.Empty(updates.State()["changelog"]!.AsArray());
+        Assert.DoesNotContain(Api, _site.Requested);
+    }
+
+    [Fact]
+    public void Updates_are_not_installed_silently_by_default() => Assert.False(new Config([]).AutoInstallUpdates);
+
     sealed class Releases : HttpMessageHandler
     {
         string? _latest;
+        public string? Notes { get; set; }
         public List<string> Requested { get; } = [];
 
         public void Latest(string version, string sha) =>
@@ -133,7 +210,9 @@ public sealed class UpdateTests : IDisposable
         {
             var url = request.RequestUri!.ToString();
             lock (Requested) Requested.Add(url);
-            HttpResponseMessage response = url.EndsWith("/latest/download/latest.json") && _latest is not null
+            HttpResponseMessage response = url == Api
+                ? Notes is null ? new(HttpStatusCode.NotFound) : new(HttpStatusCode.OK) { Content = new StringContent(Notes) }
+                : url.EndsWith("/latest/download/latest.json") && _latest is not null
                 ? new(HttpStatusCode.OK) { Content = new StringContent(_latest) }
                 : url.Contains("/download/v") ? new(HttpStatusCode.OK) { Content = new ByteArrayContent(Installer) }
                 : new(HttpStatusCode.NotFound);

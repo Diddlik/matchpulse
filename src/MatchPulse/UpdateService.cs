@@ -14,6 +14,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
     static readonly TimeSpan Every = TimeSpan.FromHours(24);
     readonly Lock _lock = new();
     UpdateManifest? _latest;
+    IReadOnlyList<ReleaseNote> _notes = [];
     string _status = "idle"; // idle, checking, upToDate, available, waitingForGame, downloading, installing, error
     string? _error;
     DateTimeOffset? _checkedAt;
@@ -34,6 +35,13 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
                 ["checkedAt"] = _checkedAt,
                 ["installable"] = installed(),
                 ["releaseUrl"] = _latest is null ? null : updater.ReleasePage(_latest.Version),
+                ["changelog"] = new JsonArray(_notes.Select(n => (JsonNode)new JsonObject
+                {
+                    ["version"] = n.Version.ToString(),
+                    ["name"] = n.Name,
+                    ["body"] = n.Body,
+                    ["url"] = n.Url,
+                }).ToArray()),
             };
     }
 
@@ -44,9 +52,11 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         try
         {
             var latest = await updater.CheckAsync(cancellationToken);
+            IReadOnlyList<ReleaseNote> notes = latest is null ? [] : await NotesAsync(latest.Version, cancellationToken);
             lock (_lock)
             {
                 _latest = latest;
+                _notes = notes;
                 _checkedAt = DateTimeOffset.Now;
                 _status = latest is null ? "upToDate" : "available";
                 _error = null;
@@ -112,6 +122,20 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             lock (_lock) _installWanted = false; // no retry loop on a bad download; the next check tries again
             Fail($"Update {latest.Version} not installed: {e.Message}");
             Changed?.Invoke();
+        }
+    }
+
+    /// <summary>The release notes for the found update; a failed request only costs the notes, never the update.</summary>
+    async Task<IReadOnlyList<ReleaseNote>> NotesAsync(Version latest, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await updater.ReleaseNotesAsync(latest, cancellationToken);
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            log.LogWarning("Release notes for {Version} not loaded: {Message}", latest, e.Message);
+            return [];
         }
     }
 
