@@ -295,7 +295,7 @@ public static class GameWatcher
     }
 
     // Process enumeration takes a system snapshot; no handle to the game process is opened.
-    static bool IsGameRunning()
+    internal static bool IsGameRunning()
     {
         var processes = Process.GetProcessesByName("bf6");
         foreach (var p in processes) p.Dispose();

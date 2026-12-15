@@ -38,6 +38,7 @@ sealed class TrayApp : ApplicationContext
     readonly Thread _watcher;
     MainWindow? _window, _liveWindow;
     UpdateDialog? _updateDialog;
+    UpdateService? _updates;
     Hotkey? _hotkey;
     string _balloonPage = "status";
 
@@ -119,6 +120,7 @@ sealed class TrayApp : ApplicationContext
         {
             if (before.Active != config.Active) ShowActive();
             if (before.ToggleHotkey != config.ToggleHotkey) RegisterHotkey();
+            if (before.AutoInstallUpdates != config.AutoInstallUpdates) WithdrawStaleUpdateDialog(); // Silent on: the next tick installs
             if (before.MatchNote != config.MatchNote || before.UiLanguage != config.UiLanguage || before.Theme != config.Theme)
             {
                 _noteMonitor = null;
@@ -138,7 +140,7 @@ sealed class TrayApp : ApplicationContext
         // MATCHPULSE_UPDATE_URL points the updater at a test release site (see UpdateTests and the ticket 17 notes).
         // The release notes follow it: a github.com fork reads that fork's notes, any other site shows none.
         var updater = new Updater(_download, Updater.AppVersion, Environment.GetEnvironmentVariable("MATCHPULSE_UPDATE_URL") ?? Updater.DefaultBaseUrl);
-        var updates = new UpdateService(updater, () => Config, () => Status.State != TrayState.GameNotRunning, Updater.IsInstalled,
+        var updates = _updates = new UpdateService(updater, () => Config, GameRunning, Updater.IsInstalled,
             installer =>
             {
                 Updater.StartInstaller(installer);
@@ -155,8 +157,9 @@ sealed class TrayApp : ApplicationContext
             var previous = Interlocked.Exchange(ref lastStatus, status);
             if (status == "available" && previous != "available" && !Config.AutoInstallUpdates && !Updater.IsInstalled())
                 _ui.Post(_ => Notify("UpdateAvailable", "setup"), null);
+            _ui.Post(_ => WithdrawStaleUpdateDialog(), null); // a newer version, an install from the settings
         };
-        updates.PromptRequested += prompt => _ui.Post(_ => ShowUpdateDialog(updates, prompt), null);
+        updates.PromptRequested += prompt => _ui.Post(_ => ShowUpdateDialog(prompt), null);
         // First check shortly after start (if enabled), then once a minute for the daily check and a waiting install.
         _updateTimer = new System.Threading.Timer(_ => _ = updates.Tick(), null, TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1));
         _pluginTimer = new System.Threading.Timer(_ => { _ = _hub.CheckWledAsync(); _ = _hub.CheckHueAsync(); _ = _hub.CheckObsAsync(); }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(30));
@@ -177,19 +180,43 @@ sealed class TrayApp : ApplicationContext
         catch (UnauthorizedAccessException) { }
     }
 
-    // The changelog dialog; at most one at a time. Install uses the verified download, which still waits for the game.
-    void ShowUpdateDialog(UpdateService updates, UpdatePrompt prompt)
+    // The Game Watcher reports the game only once its window exists; the process check also sees a game still starting.
+    bool GameRunning() => Status.State != TrayState.GameNotRunning || GameWatcher.IsGameRunning();
+
+    // The changelog dialog; at most one at a time, always for the version offered now. Install installs exactly the shown
+    // version with the verified download, which still waits for the game; Later (button, Escape, close box) puts it off.
+    void ShowUpdateDialog(UpdatePrompt prompt)
     {
-        if (_updateDialog is { IsDisposed: false }) return;
+        if (_updates is not { } updates) return;
+        if (_updateDialog is { IsDisposed: false } open)
+        {
+            if (open.Version == prompt.Latest) return;
+            open.Withdraw(); // a dialog for another version: replaced by this one
+        }
+        // The game may have started since the prompt was raised on the timer thread: ask again after it.
+        if (GameRunning() || !updates.Offers(prompt.Latest))
+        {
+            updates.Deferred(prompt.Latest);
+            return;
+        }
         var dialog = _updateDialog = new UpdateDialog(prompt, Config.UiLanguage, AppIcon);
         dialog.FormClosed += (_, _) =>
         {
-            if (dialog.DialogResult == DialogResult.OK) _ = updates.InstallAsync();
-            else updates.Later(prompt.Latest);
             if (_updateDialog == dialog) _updateDialog = null;
-            dialog.Dispose();
+            switch (dialog.Choice)
+            {
+                case UpdateChoice.Install: _ = updates.InstallAsync(dialog.Version); break;
+                case UpdateChoice.Later: updates.Later(dialog.Version); break;
+                default: updates.Deferred(dialog.Version); break; // withdrawn: may ask again when it fits again
+            }
         };
         dialog.Show();
+    }
+
+    // Closes the dialog when its offer no longer fits: another version, Silent switched on, the install already wanted.
+    void WithdrawStaleUpdateDialog()
+    {
+        if (_updates is { } updates && _updateDialog is { IsDisposed: false } open && !updates.Offers(open.Version)) open.Withdraw();
     }
 
     /// <summary>Adds Match Names read for the first time to the list the Player can correct in the settings.</summary>

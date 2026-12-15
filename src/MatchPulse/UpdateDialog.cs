@@ -6,16 +6,38 @@ using System.Windows.Forms;
 
 namespace MatchPulse;
 
+/// <summary>The Player's answer in the <see cref="UpdateDialog"/>; Withdrawn: closed by MatchPulse without an answer.</summary>
+enum UpdateChoice { Later, Install, Withdrawn }
+
 /// <summary>
 /// The changelog dialog for an offered update (see <see cref="UpdateService.PromptRequested"/>): the versions, the release
 /// notes as plain text (they are untrusted markdown and never rendered as HTML), a link to the release page, and
-/// Install / Later. <see cref="DialogResult.OK"/> means Install; anything else (Later, closing) means Later.
-/// Never topmost: it only appears while the game is not running.
+/// Install / Later. It is shown modeless (<see cref="Form.Show()"/>), where button DialogResults do not close a form, so
+/// both buttons set <see cref="Choice"/> and call <see cref="Form.Close"/> themselves. Form.ProcessDialogKey (modal or
+/// not) turns Enter into a click on the focused button, else on Install (AcceptButton), and Escape into a click on Later
+/// (CancelButton), so keys go through the same Click handlers; the window's close box leaves the choice at
+/// Later. Only the Install button gives <see cref="UpdateChoice.Install"/>. <see cref="Withdraw"/> closes it without an
+/// answer. Never topmost: it only appears while the game is not running.
 /// </summary>
 sealed class UpdateDialog : Form
 {
+    /// <summary>The offered version this dialog asks about.</summary>
+    public Version Version { get; }
+
+    /// <summary>The answer, read when the dialog has closed.</summary>
+    public UpdateChoice Choice { get; private set; } = UpdateChoice.Later;
+
+    /// <summary>Closes the dialog without an answer: the offer no longer fits (a newer version, Silent switched on, the
+    /// install started from the settings).</summary>
+    public void Withdraw()
+    {
+        Choice = UpdateChoice.Withdrawn;
+        Close();
+    }
+
     public UpdateDialog(UpdatePrompt prompt, string language, Icon icon)
     {
+        Version = prompt.Latest;
         string T(string key) => Ui.T(language, key);
         Text = T("UpdateTitle");
         Icon = icon;
@@ -69,8 +91,10 @@ sealed class UpdateDialog : Form
         };
         link.LinkClicked += (_, _) => OpenReleasePage(prompt.ReleaseUrl);
 
-        var install = new Button { Text = T("UpdateInstall"), DialogResult = DialogResult.OK, AutoSize = true, MinimumSize = new Size(100, 0) };
-        var later = new Button { Text = T("UpdateLater"), DialogResult = DialogResult.Cancel, AutoSize = true, MinimumSize = new Size(100, 0) };
+        var install = new Button { Text = T("UpdateInstall"), AutoSize = true, MinimumSize = new Size(100, 0) };
+        var later = new Button { Text = T("UpdateLater"), AutoSize = true, MinimumSize = new Size(100, 0) };
+        install.Click += (_, _) => { Choice = UpdateChoice.Install; Close(); };
+        later.Click += (_, _) => { Choice = UpdateChoice.Later; Close(); };
         AcceptButton = install;
         CancelButton = later;
 

@@ -9,10 +9,14 @@ public sealed record UpdatePrompt(Version Current, Version Latest, Changelog Not
 
 /// <summary>
 /// When to check and install updates. With <see cref="Config.CheckForUpdates"/> it checks at start and every 24 h;
-/// with <see cref="Config.AutoInstallUpdates"/> a found update is downloaded, verified and installed silently, but
-/// never while the game runs. Without it, an installed copy asks once per version with <see cref="PromptRequested"/> (the
-/// changelog dialog), at the first tick while the game is not running; <see cref="Later"/> keeps that version from asking
-/// again in this session. A portable copy only reports the update. <see cref="Tick"/> is called about once a minute.
+/// with <see cref="Config.AutoInstallUpdates"/> ("Silent") a found update is downloaded, verified and installed silently,
+/// but never while the game runs (checked before the download and again right before the installer starts). Silent is
+/// read on every tick: switched on, an update already offered installs; switched off, a pending silent install is dropped.
+/// Without it, an installed copy asks once per version with <see cref="PromptRequested"/> (the changelog dialog), at the
+/// first tick while the game is not running and the release notes no longer load (they are limited by the notes timeout).
+/// <see cref="Later"/> keeps that version from asking again in this session; <see cref="Deferred"/> (a dialog that could
+/// not be shown or was withdrawn) lets it ask again. <see cref="InstallAsync"/> with a version only installs that version.
+/// A portable copy only reports the update. <see cref="Tick"/> is called about once a minute.
 /// </summary>
 public sealed class UpdateService(Updater updater, Func<Config> config, Func<bool> gameRunning, Func<bool> installed,
     Action<string> install, string downloadFolder, ILogger log, TimeSpan? notesTimeout = null)
@@ -27,7 +31,9 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
     string? _error;
     DateTimeOffset? _checkedAt;
     bool _installWanted, _busy;
-    Version? _prompted; // the version already offered in the dialog (or put off with Later) in this session
+    bool _silentInstall; // _installWanted comes from Silent (not from the Player), so switching Silent off drops it
+    long _notesLoading; // the check whose release notes still load (0: none); no prompt meanwhile
+    Version? _prompted; // the newest version offered in the dialog (or put off with Later) in this session
 
     /// <summary>The state changed; read it with <see cref="State"/>.</summary>
     public event Action? Changed;
@@ -79,7 +85,8 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
                 _status = latest is null ? "upToDate" : "available";
                 _error = null;
                 _busy = false;
-                if (latest is not null && config().AutoInstallUpdates && installed()) _installWanted = true;
+                if (latest is not null && updater.HasReleaseNotes) _notesLoading = check;
+                // A silent install is wanted by InstallIfWantedAsync below (FollowSilent).
             }
             if (latest is not null) log.LogInformation("Update {Version} available (running {Current})", latest.Version, updater.Current);
         }
@@ -105,21 +112,43 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         }
     }
 
-    /// <summary>The Player asked to install the available update.</summary>
-    public async Task InstallAsync(CancellationToken cancellationToken = default)
+    /// <summary>The Player asked to install the available update (settings: any offered version; the changelog dialog:
+    /// only the <paramref name="version"/> it showed, so a dialog left open while a newer version was found never installs
+    /// that newer version unseen). Still waits for the game to close.</summary>
+    public async Task InstallAsync(Version? version = null, CancellationToken cancellationToken = default)
     {
         lock (_lock)
         {
             if (_latest is null || !installed()) return;
+            if (version is not null && _latest.Version != version) return;
             _installWanted = true;
+            _silentInstall = false;
         }
         await InstallIfWantedAsync(cancellationToken);
     }
 
-    /// <summary>The Player put off the update to <paramref name="version"/>: it does not ask again in this session.</summary>
+    /// <summary>The Player put off the update to <paramref name="version"/>: it does not ask again in this session. A late
+    /// answer for an older version never lets a newer one, already offered, ask again.</summary>
     public void Later(Version version)
     {
-        lock (_lock) _prompted = version;
+        lock (_lock)
+            if (_prompted is null || version > _prompted) _prompted = version;
+    }
+
+    /// <summary>The dialog for <paramref name="version"/> was not shown (the game had started) or was withdrawn: it asks
+    /// again at the next suitable tick. Has no effect once another version was offered.</summary>
+    public void Deferred(Version version)
+    {
+        lock (_lock)
+            if (_prompted == version) _prompted = null;
+    }
+
+    /// <summary>True while a dialog for <paramref name="version"/> still fits: the version is still the offered one, the
+    /// Player has not started its install elsewhere, Silent is off and the copy is installed.</summary>
+    public bool Offers(Version version)
+    {
+        lock (_lock)
+            return _latest?.Version == version && !_installWanted && !config().AutoInstallUpdates && installed();
     }
 
     /// <summary>About once a minute: the daily check, a wanted install once the game has closed, and the question
@@ -138,7 +167,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         UpdatePrompt prompt;
         lock (_lock)
         {
-            if (_latest is null || _status != "available" || _busy || _installWanted || _prompted == _latest.Version) return;
+            if (_latest is null || _status != "available" || _busy || _installWanted || _notesLoading != 0 || _prompted == _latest.Version) return;
             if (config().AutoInstallUpdates || !installed() || gameRunning()) return;
             _prompted = _latest.Version;
             prompt = new UpdatePrompt(updater.Current, _latest.Version, _notes, updater.ReleasePage(_latest.Version));
@@ -146,29 +175,65 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         PromptRequested?.Invoke(prompt);
     }
 
+    /// <summary>Follows the current Silent setting (under the lock): switched on, an offered update becomes wanted;
+    /// switched off, a silent install not yet started is dropped. True when the status changed.</summary>
+    bool FollowSilent()
+    {
+        var silent = config().AutoInstallUpdates && installed();
+        if (_silentInstall && _installWanted && !silent)
+        {
+            _installWanted = _silentInstall = false;
+            if (_status == "waitingForGame") { _status = "available"; return true; }
+        }
+        else if (silent && !_installWanted && !_busy && _latest is not null && _status == "available")
+            _installWanted = _silentInstall = true;
+        return false;
+    }
+
     async Task InstallIfWantedAsync(CancellationToken cancellationToken)
     {
-        UpdateManifest latest;
+        UpdateManifest? latest = null;
+        bool changed;
         lock (_lock)
         {
-            if (!_installWanted || _busy || _latest is null) return;
-            if (gameRunning())
+            changed = FollowSilent();
+            if (!_installWanted || _busy || _latest is null) { }
+            else if (gameRunning())
             {
-                if (_status != "waitingForGame") { _status = "waitingForGame"; Changed?.Invoke(); }
-                return;
+                changed |= _status != "waitingForGame";
+                _status = "waitingForGame";
             }
-            latest = _latest;
-            _busy = true;
-            _status = "downloading";
+            else
+            {
+                latest = _latest;
+                _busy = true;
+                _status = "downloading";
+                changed = true;
+            }
         }
-        Changed?.Invoke();
+        if (changed) Changed?.Invoke();
+        if (latest is null) return;
         try
         {
             var installer = await updater.DownloadAsync(latest, downloadFolder, cancellationToken);
-            lock (_lock) _status = "installing";
+            bool start;
+            lock (_lock)
+            {
+                FollowSilent(); // Silent switched off during the download
+                // The game may have started during the download: wait for its end again (the file is fetched again then).
+                start = _installWanted && !gameRunning();
+                if (start) _status = "installing";
+                else
+                {
+                    _busy = false;
+                    _status = _installWanted ? "waitingForGame" : "available";
+                }
+            }
             Changed?.Invoke();
+            if (!start) return;
             log.LogInformation("Installing update {Version}", latest.Version);
-            install(installer);
+            using (Updater.OpenVerified(installer, latest.Sha256)) // checked again and locked against replacement while it starts
+                install(installer);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -178,7 +243,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         }
         catch (Exception e)
         {
-            lock (_lock) _installWanted = false; // no retry loop on a bad download; the next check tries again
+            lock (_lock) _installWanted = _silentInstall = false; // no retry loop on a bad download; the next check tries again
             Fail($"Update {latest.Version} not installed: {e.Message}");
             Changed?.Invoke();
         }
@@ -187,6 +252,18 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
     /// <summary>Loads the release notes for the <paramref name="version"/> offered by <paramref name="check"/>. Never throws
     /// and never holds the service busy: a failed, slow or cancelled request only costs the notes, never the update.</summary>
     async Task LoadNotesAsync(long check, Version version, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ReadNotesAsync(check, version, cancellationToken);
+        }
+        finally
+        {
+            lock (_lock) if (_notesLoading == check) _notesLoading = 0; // loaded, failed or timed out: the dialog may ask now
+        }
+    }
+
+    async Task ReadNotesAsync(long check, Version version, CancellationToken cancellationToken)
     {
         Changelog notes;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

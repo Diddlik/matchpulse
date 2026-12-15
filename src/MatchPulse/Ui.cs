@@ -17,7 +17,7 @@ static class Ui
         ["HueFailed"] = ("Hue hat eine Regel nicht ausgeführt. Klicken für Details.", "Hue did not run a rule. Click for details."),
         ["SoundFailed"] = ("Ein Sound konnte nicht abgespielt werden. Klicken für Details.", "A sound could not be played. Click for details."),
         ["ObsFailed"] = ("OBS hat eine Regel nicht ausgeführt. Klicken für Details.", "OBS did not run a rule. Click for details."),
-        ["UpdateAvailable"] = ("Eine neue Version von MatchPulse ist verfügbar. Klicken zum Installieren.", "A new version of MatchPulse is available. Click to install."),
+        ["UpdateAvailable"] = ("Eine neue Version von MatchPulse ist verfügbar. Klicken für Details.", "A new version of MatchPulse is available. Click for details."),
         ["UpdateTitle"] = ("MatchPulse-Update verfügbar", "MatchPulse update available"),
         ["UpdateVersions"] = ("Version {0} → {1}", "Version {0} → {1}"),
         ["UpdateInstall"] = ("Installieren", "Install"),

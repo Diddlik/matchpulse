@@ -59,7 +59,29 @@ public sealed class UpdateTests : IDisposable
         var manifest = (await updater.CheckAsync(default))!;
 
         await Assert.ThrowsAsync<InvalidDataException>(() => updater.DownloadAsync(manifest, _folder, default));
-        Assert.Empty(Directory.GetFiles(_folder));
+        Assert.Empty(Directory.GetFiles(_folder, "*", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task Each_download_gets_a_new_folder_and_the_verified_installer_cannot_be_replaced_while_held()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        var updater = Updater();
+        var manifest = (await updater.CheckAsync(default))!;
+
+        var first = await updater.DownloadAsync(manifest, _folder, default);
+        var second = await updater.DownloadAsync(manifest, _folder, default);
+
+        Assert.NotEqual(Path.GetDirectoryName(first), Path.GetDirectoryName(second));
+        Assert.False(File.Exists(first)); // the older attempt is removed
+        using (MatchPulse.Updater.OpenVerified(second, manifest.Sha256))
+        {
+            Assert.Equal(Installer, File.ReadAllBytes(second)); // can still be read (and so started)
+            Assert.ThrowsAny<IOException>(() => File.WriteAllText(second, "replaced"));
+            Assert.ThrowsAny<IOException>(() => File.Move(second, second + ".old"));
+        }
+        File.WriteAllText(second, "replaced");
+        Assert.Throws<InvalidDataException>(() => MatchPulse.Updater.OpenVerified(second, manifest.Sha256).Dispose());
     }
 
     [Fact]
@@ -639,6 +661,189 @@ public sealed class UpdateTests : IDisposable
         Assert.Equal("error", (string?)updates.State()["status"]);
     }
 
+    [Fact]
+    public async Task Game_started_during_the_download_holds_the_installer_until_it_closes_again()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        var updates = Service();
+        await updates.CheckAsync();
+        var gate = _site.DownloadGate = new();
+
+        var install = updates.InstallAsync(new Version(0, 2, 0));
+        await Until(() => (string?)updates.State()["status"] == "downloading");
+        _gameRunning = true;
+        gate.SetResult();
+        await install.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Empty(_installs);
+        Assert.Equal("waitingForGame", (string?)updates.State()["status"]);
+        await updates.Tick();
+        Assert.Empty(_installs);
+
+        _gameRunning = false;
+        await updates.Tick();
+        Assert.Equal(Installer, File.ReadAllBytes(Assert.Single(_installs)));
+    }
+
+    [Fact]
+    public async Task Install_from_a_dialog_for_an_older_version_never_installs_the_newer_one()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick(); // dialog for 0.2.0
+        _site.Latest("0.3.0", Sha(Installer));
+        await updates.CheckAsync(); // "Check now" while that dialog is open
+
+        Assert.False(updates.Offers(new Version(0, 2, 0))); // the tray withdraws the 0.2.0 dialog
+        await updates.InstallAsync(new Version(0, 2, 0)); // a click that came first
+        Assert.Empty(_installs);
+
+        await updates.Tick();
+        Assert.Equal(new Version(0, 3, 0), prompts[^1].Latest);
+        updates.Later(new Version(0, 2, 0)); // a late answer of the old dialog
+        updates.Deferred(new Version(0, 2, 0)); // or its withdrawal
+        await updates.Tick();
+        Assert.Equal(2, prompts.Count); // 0.3.0 stays offered once
+
+        await updates.InstallAsync(new Version(0, 3, 0));
+        Assert.Equal($"{Base}/download/v0.3.0/MatchPulse-Setup-0.3.0.exe", _site.Requested[^1]);
+        Assert.Single(_installs);
+    }
+
+    [Fact]
+    public async Task Dialog_not_shown_because_the_game_started_asks_again_after_the_game()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick();
+        Assert.Single(prompts);
+
+        _gameRunning = true; // the tray finds the game before it shows the dialog
+        updates.Deferred(new Version(0, 2, 0));
+        await updates.Tick();
+        Assert.Single(prompts);
+
+        _gameRunning = false;
+        await updates.Tick();
+        Assert.Equal(2, prompts.Count);
+        Assert.Empty(_installs);
+    }
+
+    [Fact]
+    public async Task Prompt_waits_for_release_notes_still_loading_after_a_manual_check()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        var gate = _site.NotesGate = new();
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        var check = updates.CheckAsync(); // "Check now"
+        await Until(() => (string?)updates.State()["status"] == "available");
+        await updates.Tick(); // the timer while the notes load
+        Assert.Empty(prompts);
+
+        gate.SetResult();
+        await check.WaitAsync(TimeSpan.FromSeconds(10));
+        await updates.Tick();
+
+        Assert.Equal(new[] { "0.3.0", "0.2.0" }, Assert.Single(prompts).Notes.Notes.Select(n => n.Version.ToString()));
+    }
+
+    [Fact]
+    public async Task Prompt_comes_with_incomplete_notes_once_the_notes_time_out()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        _site.NotesGate = new(); // never answers
+        List<UpdatePrompt> prompts = [];
+        var updates = Service(TimeSpan.FromMilliseconds(200));
+        updates.PromptRequested += prompts.Add;
+
+        await updates.Tick().WaitAsync(TimeSpan.FromSeconds(10));
+
+        var prompt = Assert.Single(prompts);
+        Assert.Empty(prompt.Notes.Notes);
+        Assert.False(prompt.Notes.Complete);
+    }
+
+    [Fact]
+    public async Task Silent_switched_on_installs_an_update_already_offered()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick();
+        Assert.Single(prompts);
+
+        _config = _config with { AutoInstallUpdates = true };
+        Assert.False(updates.Offers(new Version(0, 2, 0))); // the open dialog is withdrawn
+        await updates.Tick();
+
+        Assert.Single(_installs);
+        Assert.Single(prompts);
+    }
+
+    [Fact]
+    public async Task Silent_switched_off_drops_a_silent_install_waiting_for_the_game()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _config = _config with { AutoInstallUpdates = true };
+        _gameRunning = true;
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick();
+        Assert.Equal("waitingForGame", (string?)updates.State()["status"]);
+
+        _config = _config with { AutoInstallUpdates = false };
+        _gameRunning = false;
+        await updates.Tick();
+
+        Assert.Empty(_installs);
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        Assert.Equal(new Version(0, 2, 0), Assert.Single(prompts).Latest); // asked instead
+    }
+
+    [Fact]
+    public async Task Silent_switched_off_during_the_download_installs_nothing()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _config = _config with { AutoInstallUpdates = true };
+        var gate = _site.DownloadGate = new();
+        var updates = Service();
+
+        var check = updates.CheckAsync();
+        await Until(() => (string?)updates.State()["status"] == "downloading");
+        _config = _config with { AutoInstallUpdates = false };
+        gate.SetResult();
+        await check.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Empty(_installs);
+        Assert.Equal("available", (string?)updates.State()["status"]);
+    }
+
+    [Fact]
+    public async Task Install_from_the_settings_withdraws_the_offer_of_the_dialog()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _gameRunning = false;
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick();
+        Assert.True(updates.Offers(new Version(0, 2, 0)));
+
+        _gameRunning = true;
+        await updates.InstallAsync(); // the settings' button while the dialog is open
+        Assert.False(updates.Offers(new Version(0, 2, 0)));
+        await updates.InstallAsync(new Version(0, 2, 0)); // the dialog's Install as well
+        _gameRunning = false;
+        await updates.Tick();
+
+        Assert.Single(_installs);
+    }
+
     static async Task Until(Func<bool> condition)
     {
         for (var waited = 0; !condition(); waited += 10)
@@ -655,6 +860,7 @@ public sealed class UpdateTests : IDisposable
         public HttpStatusCode NotesStatus { get; set; } = HttpStatusCode.OK;
         public TaskCompletionSource? NotesGate { get; set; }
         public TaskCompletionSource? LatestGate { get; set; }
+        public TaskCompletionSource? DownloadGate { get; set; }
         public List<string> Requested { get; } = [];
 
         /// <summary>The first page of the release notes; null: 404.</summary>
@@ -697,7 +903,9 @@ public sealed class UpdateTests : IDisposable
                 if (LatestGate is { } latestGate) await latestGate.Task.WaitAsync(cancellationToken);
                 return new(HttpStatusCode.OK) { Content = new StringContent(_latest) };
             }
-            return url.Contains("/download/v") ? new(HttpStatusCode.OK) { Content = new ByteArrayContent(Installer) } : new(HttpStatusCode.NotFound);
+            if (!url.Contains("/download/v")) return new(HttpStatusCode.NotFound);
+            if (DownloadGate is { } downloadGate) await downloadGate.Task.WaitAsync(cancellationToken);
+            return new(HttpStatusCode.OK) { Content = new ByteArrayContent(Installer) };
         }
     }
 }
