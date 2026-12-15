@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace MatchPulse;
@@ -30,41 +32,85 @@ public sealed class Updater(HttpClient http, Version current, string baseUrl = U
 
     public string ReleasePage(Version version) => $"{baseUrl}/tag/v{version}";
 
+    /// <summary>The supported version format, shared by <c>latest.json</c>, the download and tag links and the release notes:
+    /// exactly three numbers (<c>1.2.3</c>), the form <see cref="AppVersion"/> has. Release tags are that version with a
+    /// lowercase <c>v</c> (<c>v1.2.3</c>), as the release workflow and <see cref="DownloadAsync"/> use them.
+    /// Other tags (<c>v1.2.3.4</c>, <c>v1.2.3-beta</c>, <c>nightly</c>) are not releases the updater knows.</summary>
+    static readonly Regex VersionFormat = new(@"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\z", RegexOptions.CultureInvariant); // ASCII digits only, no trailing newline
+
+    public static bool TryParseVersion(string? text, [NotNullWhen(true)] out Version? version)
+    {
+        version = text is not null && VersionFormat.IsMatch(text) ? Version.Parse(text) : null;
+        return version is not null;
+    }
+
+    public static bool TryParseTag(string? tag, [NotNullWhen(true)] out Version? version)
+    {
+        version = null;
+        return tag is not null && tag.StartsWith('v') && TryParseVersion(tag[1..], out version);
+    }
+
+    /// <summary>At most this many pages (of 100 releases) of release notes are read.</summary>
+    const int MaxNotePages = 10;
+
     /// <summary>The newest release's manifest if it is newer than the running version, else null.</summary>
     public async Task<UpdateManifest?> CheckAsync(CancellationToken cancellationToken)
     {
         var json = JsonNode.Parse(await http.GetStringAsync($"{baseUrl}/latest/download/latest.json", cancellationToken))!;
+        if (!TryParseVersion((string?)json["version"], out var version))
+            throw new InvalidDataException($"latest.json has version \"{json["version"]}\", expected one like 1.2.3.");
         var manifest = new UpdateManifest(
-            Version.Parse((string)json["version"]!),
+            version,
             Path.GetFileName((string)json["installer"]!),
             ((string)json["sha256"]!).ToLowerInvariant());
         return manifest.Version > current ? manifest : null;
     }
 
     /// <summary>The notes of every published release newer than the running version up to <paramref name="latest"/>,
-    /// newest first. Drafts, pre-releases and tags that are no version are skipped.</summary>
+    /// newest first. Drafts, pre-releases and tags not like <c>v1.2.3</c> are skipped. Follows the API's
+    /// <c>Link: rel="next"</c> pages (only to <c>apiUrl</c> itself) until a page holds no release newer than
+    /// the running version; GitHub lists releases newest first.</summary>
     public async Task<IReadOnlyList<ReleaseNote>> ReleaseNotesAsync(Version latest, CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, apiUrl);
-        request.Headers.UserAgent.ParseAdd("MatchPulse-Updater"); // the GitHub API rejects requests without one
-        request.Headers.Accept.ParseAdd("application/vnd.github+json");
-        using var response = await http.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
-        var releases = JsonNode.Parse(await response.Content.ReadAsStringAsync(cancellationToken)) as JsonArray
-            ?? throw new InvalidDataException("Release notes are not a JSON array.");
         var notes = new List<ReleaseNote>();
-        foreach (var release in releases)
+        string? url = $"{apiUrl}?per_page=100";
+        for (var page = 0; url is not null && page < MaxNotePages; page++)
         {
-            if (release is not JsonObject r) continue;
-            if (Flag(r, "draft") || Flag(r, "prerelease")) continue;
-            var tag = Text(r, "tag_name");
-            if (tag is null || !Version.TryParse(tag.TrimStart('v', 'V'), out var version)) continue;
-            version = new Version(version.Major, version.Minor, Math.Max(0, version.Build));
-            if (version <= current || version > latest) continue;
-            notes.Add(new ReleaseNote(version, Text(r, "name") ?? tag, Text(r, "body") ?? "", ReleasePage(version))); // own link, not the API's html_url
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.UserAgent.ParseAdd("MatchPulse-Updater"); // the GitHub API rejects requests without one
+            request.Headers.Accept.ParseAdd("application/vnd.github+json");
+            using var response = await http.SendAsync(request, cancellationToken);
+            response.EnsureSuccessStatusCode();
+            var releases = JsonNode.Parse(await response.Content.ReadAsStringAsync(cancellationToken)) as JsonArray
+                ?? throw new InvalidDataException("Release notes are not a JSON array.");
+            var newerOnPage = false;
+            foreach (var release in releases)
+            {
+                if (release is not JsonObject r) continue;
+                if (Flag(r, "draft") || Flag(r, "prerelease")) continue;
+                var tag = Text(r, "tag_name");
+                if (!TryParseTag(tag, out var version) || version <= current) continue;
+                newerOnPage = true;
+                if (version > latest) continue;
+                // Own link from the original tag, not the API's html_url.
+                notes.Add(new ReleaseNote(version, Text(r, "name") ?? tag!, Text(r, "body") ?? "", $"{baseUrl}/tag/{Uri.EscapeDataString(tag!)}"));
+            }
+            url = newerOnPage ? NextPage(response) : null;
         }
         notes.Sort((a, b) => b.Version.CompareTo(a.Version));
         return notes;
+    }
+
+    /// <summary>The <c>rel="next"</c> URL of a GitHub API answer, if it stays on <c>apiUrl</c> (the header is not trusted).</summary>
+    string? NextPage(HttpResponseMessage response)
+    {
+        if (!response.Headers.TryGetValues("Link", out var links)) return null;
+        foreach (var link in links.SelectMany(l => l.Split(',')))
+        {
+            var match = Regex.Match(link, @"^\s*<([^>]+)>\s*;\s*rel=""next""\s*$");
+            if (match.Success && match.Groups[1].Value.StartsWith(apiUrl + "?", StringComparison.Ordinal)) return match.Groups[1].Value;
+        }
+        return null;
     }
 
     static bool Flag(JsonObject o, string name) => o[name] is JsonValue v && v.TryGetValue<bool>(out var b) && b;

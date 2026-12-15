@@ -22,10 +22,12 @@ public sealed class UpdateTests : IDisposable
     }
 
     const string Api = "https://api.example.test/repos/x/releases";
+    const string FirstPage = Api + "?per_page=100";
 
     Updater Updater(string current = "0.1.0") => new(new HttpClient(_site), Version.Parse(current), Base, Api);
 
-    UpdateService Service() => new(Updater(), () => _config, () => _gameRunning, () => _installed, _installs.Add, _folder, NullLogger.Instance);
+    UpdateService Service(TimeSpan? notesTimeout = null) =>
+        new(Updater(), () => _config, () => _gameRunning, () => _installed, _installs.Add, _folder, NullLogger.Instance, notesTimeout);
 
     static string Sha(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
@@ -191,32 +193,255 @@ public sealed class UpdateTests : IDisposable
 
         Assert.Equal("upToDate", (string?)updates.State()["status"]);
         Assert.Empty(updates.State()["changelog"]!.AsArray());
-        Assert.DoesNotContain(Api, _site.Requested);
+        Assert.DoesNotContain(_site.Requested, url => url.StartsWith(Api));
     }
 
     [Fact]
     public void Updates_are_not_installed_silently_by_default() => Assert.False(new Config([]).AutoInstallUpdates);
 
+    [Fact]
+    public async Task Release_notes_follow_the_next_pages_but_never_leave_the_api()
+    {
+        const string page2 = FirstPage + "&page=2";
+        _site.Notes = """[ { "tag_name": "v0.5.0", "body": "five" }, { "tag_name": "v0.4.0", "body": "four" } ]""";
+        _site.NotesLink = $"""<{page2}>; rel="next", <{page2}>; rel="last" """;
+        _site.Pages[page2] = ("""[ { "tag_name": "v0.3.0", "body": "three" }, { "tag_name": "v0.2.0", "body": "two" } ]""",
+            """<https://elsewhere.test/repos/x/releases?page=3>; rel="next" """);
+
+        var notes = await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 4, 0), default);
+
+        Assert.Equal(new[] { "0.4.0", "0.3.0", "0.2.0" }, notes.Select(n => n.Version.ToString()));
+        Assert.Equal("v0.4.0", notes[0].Name); // no name: the tag
+        Assert.Equal(new[] { FirstPage, page2 }, _site.Requested);
+    }
+
+    [Fact]
+    public async Task Release_notes_stop_paging_at_a_page_with_nothing_newer()
+    {
+        _site.Notes = """[ { "tag_name": "v0.1.0", "body": "one" } ]""";
+        _site.NotesLink = $"""<{FirstPage}&page=2>; rel="next" """;
+
+        Assert.Empty(await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 2, 0), default));
+        Assert.Equal(new[] { FirstPage }, _site.Requested);
+    }
+
+    [Theory]
+    [InlineData("v0.2.0.1")] // four numbers are not a supported tag (the manifest and the links use three)
+    [InlineData("V0.2.0")]
+    [InlineData("v0.2")]
+    [InlineData("v 0.2.0")]
+    public async Task Release_notes_skip_tags_not_like_v1_2_3(string tag)
+    {
+        _site.Notes = $$"""[ { "tag_name": "{{tag}}", "body": "x" }, { "tag_name": "v0.2.0", "body": "two" } ]""";
+
+        var note = Assert.Single(await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default));
+        Assert.Equal("v0.2.0", note.Name);
+    }
+
+    [Fact]
+    public async Task Release_note_links_use_the_original_tag()
+    {
+        _site.Notes = """[ { "tag_name": "v0.02.0", "name": "Two", "body": "two" } ]""";
+
+        var note = Assert.Single(await Updater("0.1.0").ReleaseNotesAsync(new Version(0, 3, 0), default));
+        Assert.Equal((new Version(0, 2, 0), $"{Base}/tag/v0.02.0"), (note.Version, note.Url));
+    }
+
+    [Theory]
+    [InlineData("0.2.0.1")]
+    [InlineData("v0.2.0")]
+    [InlineData("0.2")]
+    public async Task Manifest_with_a_version_not_like_1_2_3_is_rejected(string version)
+    {
+        _site.Latest(version, Sha(Installer));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => Updater().CheckAsync(default));
+        var updates = Service();
+        await updates.CheckAsync();
+        Assert.Equal("error", (string?)updates.State()["status"]);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden)] // GitHub's answer when the rate limit is used up
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task Rate_limited_release_notes_do_not_stop_the_check_or_the_install(HttpStatusCode status)
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        _site.NotesStatus = status;
+        var updates = Service();
+
+        await updates.CheckAsync();
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        Assert.Empty(updates.State()["changelog"]!.AsArray());
+
+        await updates.InstallAsync();
+        Assert.Single(_installs);
+    }
+
+    [Fact]
+    public async Task Hanging_release_notes_give_up_after_their_timeout()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        _site.NotesGate = new(); // never answers
+        var updates = Service(TimeSpan.FromMilliseconds(200));
+
+        await updates.CheckAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        Assert.Empty(updates.State()["changelog"]!.AsArray());
+        await updates.InstallAsync();
+        Assert.Single(_installs);
+    }
+
+    [Fact]
+    public async Task Update_is_offered_and_installable_while_the_release_notes_still_load()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        var gate = _site.NotesGate = new();
+        var updates = Service();
+
+        var check = updates.CheckAsync();
+        await Until(() => (string?)updates.State()["status"] == "available");
+        await updates.InstallAsync(); // not held back by the notes
+        Assert.Single(_installs);
+        Assert.False(check.IsCompleted);
+
+        gate.SetResult();
+        await check.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, updates.State()["changelog"]!.AsArray().Count);
+    }
+
+    [Fact]
+    public async Task Late_release_notes_for_a_version_no_longer_offered_are_dropped()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        var gate = _site.NotesGate = new();
+        var updates = Service();
+
+        var first = updates.CheckAsync();
+        await Until(() => (string?)updates.State()["status"] == "available");
+        _site.NotesGate = null;
+        _site.Latest("0.3.0", Sha(Installer));
+        await updates.CheckAsync(); // the service is free again while the first notes still load
+        gate.SetResult();
+        await first.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("0.3.0", (string?)updates.State()["latest"]);
+        Assert.Equal(new string?[] { "0.3.0", "0.2.0" }, updates.State()["changelog"]!.AsArray().Select(n => (string?)n!["version"]));
+    }
+
+    [Fact]
+    public async Task Cancelled_check_frees_the_service_for_the_next_one()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        _site.LatestGate = new(); // latest.json hangs
+        var updates = Service();
+        using var cancel = new CancellationTokenSource();
+
+        var check = updates.CheckAsync(cancel.Token);
+        await Until(() => _site.Requested.Count > 0);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => check);
+        Assert.Equal("idle", (string?)updates.State()["status"]);
+
+        _site.LatestGate = null;
+        await updates.CheckAsync();
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        Assert.Equal(2, updates.State()["changelog"]!.AsArray().Count);
+    }
+
+    [Fact]
+    public async Task Cancelled_release_notes_load_again_with_the_next_check()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        _site.NotesGate = new();
+        var updates = Service();
+        using var cancel = new CancellationTokenSource();
+
+        var check = updates.CheckAsync(cancel.Token);
+        await Until(() => { lock (_site.Requested) return _site.Requested.Contains(FirstPage); });
+        cancel.Cancel();
+        await check.WaitAsync(TimeSpan.FromSeconds(10)); // the update itself was already found
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        Assert.Empty(updates.State()["changelog"]!.AsArray());
+
+        _site.NotesGate = null;
+        await updates.CheckAsync();
+        Assert.Equal(2, updates.State()["changelog"]!.AsArray().Count);
+    }
+
+    [Theory]
+    [InlineData("""{ "webhooks": [] }""", false)] // a config saved before the switch existed
+    [InlineData("""{ "webhooks": [], "autoInstallUpdates": true }""", true)] // the Player's earlier choice stays
+    [InlineData("""{ "webhooks": [], "autoInstallUpdates": false }""", false)]
+    public void Loaded_config_turns_silent_install_on_only_when_saved_so(string json, bool expected)
+    {
+        Directory.CreateDirectory(_folder);
+        var path = Path.Combine(_folder, "config.json");
+        File.WriteAllText(path, json);
+
+        Assert.Equal(expected, Config.Load(path).AutoInstallUpdates);
+    }
+
+    static async Task Until(Func<bool> condition)
+    {
+        for (var waited = 0; !condition(); waited += 10)
+        {
+            if (waited > 10_000) throw new TimeoutException("Condition not reached.");
+            await Task.Delay(10);
+        }
+    }
+
     sealed class Releases : HttpMessageHandler
     {
         string? _latest;
-        public string? Notes { get; set; }
+        public Dictionary<string, (string Json, string? Link)> Pages { get; } = [];
+        public HttpStatusCode NotesStatus { get; set; } = HttpStatusCode.OK;
+        public TaskCompletionSource? NotesGate { get; set; }
+        public TaskCompletionSource? LatestGate { get; set; }
         public List<string> Requested { get; } = [];
+
+        /// <summary>The first page of the release notes; null: 404.</summary>
+        public string? Notes
+        {
+            get => Pages.TryGetValue(FirstPage, out var p) ? p.Json : null;
+            set { if (value is null) Pages.Remove(FirstPage); else Pages[FirstPage] = (value, NotesLink); }
+        }
+
+        public string? NotesLink
+        {
+            get => Pages.TryGetValue(FirstPage, out var p) ? p.Link : null;
+            set => Pages[FirstPage] = (Notes ?? "[]", value);
+        }
 
         public void Latest(string version, string sha) =>
             _latest = $$"""{ "version": "{{version}}", "installer": "MatchPulse-Setup-{{version}}.exe", "sha256": "{{sha.ToUpperInvariant()}}" }""";
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var url = request.RequestUri!.ToString();
             lock (Requested) Requested.Add(url);
-            HttpResponseMessage response = url == Api
-                ? Notes is null ? new(HttpStatusCode.NotFound) : new(HttpStatusCode.OK) { Content = new StringContent(Notes) }
-                : url.EndsWith("/latest/download/latest.json") && _latest is not null
-                ? new(HttpStatusCode.OK) { Content = new StringContent(_latest) }
-                : url.Contains("/download/v") ? new(HttpStatusCode.OK) { Content = new ByteArrayContent(Installer) }
-                : new(HttpStatusCode.NotFound);
-            return Task.FromResult(response);
+            if (url.StartsWith(Api))
+            {
+                if (NotesGate is { } notesGate) await notesGate.Task.WaitAsync(cancellationToken);
+                if (!Pages.TryGetValue(url, out var page)) return new(HttpStatusCode.NotFound);
+                if (NotesStatus != HttpStatusCode.OK) return new(NotesStatus) { Content = new StringContent("""{ "message": "API rate limit exceeded" }""") };
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(page.Json) };
+                if (page.Link is not null) response.Headers.TryAddWithoutValidation("Link", page.Link);
+                return response;
+            }
+            if (url.EndsWith("/latest/download/latest.json") && _latest is not null)
+            {
+                if (LatestGate is { } latestGate) await latestGate.Task.WaitAsync(cancellationToken);
+                return new(HttpStatusCode.OK) { Content = new StringContent(_latest) };
+            }
+            return url.Contains("/download/v") ? new(HttpStatusCode.OK) { Content = new ByteArrayContent(Installer) } : new(HttpStatusCode.NotFound);
         }
     }
 }

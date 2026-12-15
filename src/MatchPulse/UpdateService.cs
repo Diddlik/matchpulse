@@ -9,9 +9,10 @@ namespace MatchPulse;
 /// never while the game runs. A portable copy only reports the update. <see cref="Tick"/> is called about once a minute.
 /// </summary>
 public sealed class UpdateService(Updater updater, Func<Config> config, Func<bool> gameRunning, Func<bool> installed,
-    Action<string> install, string downloadFolder, ILogger log)
+    Action<string> install, string downloadFolder, ILogger log, TimeSpan? notesTimeout = null)
 {
     static readonly TimeSpan Every = TimeSpan.FromHours(24);
+    readonly TimeSpan _notesTimeout = notesTimeout ?? TimeSpan.FromSeconds(15); // the updater's HttpClient allows 10 min for downloads
     readonly Lock _lock = new();
     UpdateManifest? _latest;
     IReadOnlyList<ReleaseNote> _notes = [];
@@ -45,18 +46,20 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             };
     }
 
-    /// <summary>Checks now (at start, by the timer or the "Check now" button).</summary>
+    /// <summary>Checks now (at start, by the timer or the "Check now" button). The update is offered (and an automatic
+    /// install starts) as soon as <c>latest.json</c> is read; the release notes load next to it, limited to the notes timeout,
+    /// and only change the state while their version is still the one offered.</summary>
     public async Task CheckAsync(CancellationToken cancellationToken = default)
     {
-        if (!Begin("checking")) return;
+        if (!Begin("checking", out var before)) return;
+        UpdateManifest? latest = null;
         try
         {
-            var latest = await updater.CheckAsync(cancellationToken);
-            IReadOnlyList<ReleaseNote> notes = latest is null ? [] : await NotesAsync(latest.Version, cancellationToken);
+            latest = await updater.CheckAsync(cancellationToken);
             lock (_lock)
             {
+                if (_latest?.Version != latest?.Version) _notes = [];
                 _latest = latest;
-                _notes = notes;
                 _checkedAt = DateTimeOffset.Now;
                 _status = latest is null ? "upToDate" : "available";
                 _error = null;
@@ -65,12 +68,26 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             }
             if (latest is not null) log.LogInformation("Update {Version} available (running {Current})", latest.Version, updater.Current);
         }
-        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            lock (_lock) { _status = before; _busy = false; } // a cancelled check leaves the service ready for the next one
+            Changed?.Invoke();
+            throw;
+        }
+        catch (Exception e)
         {
             Fail($"Update check failed: {e.Message}");
         }
         Changed?.Invoke();
-        await InstallIfWantedAsync(cancellationToken);
+        var notes = latest is null ? Task.CompletedTask : LoadNotesAsync(latest.Version, cancellationToken);
+        try
+        {
+            await InstallIfWantedAsync(cancellationToken);
+        }
+        finally
+        {
+            await notes; // never throws
+        }
     }
 
     /// <summary>The Player asked to install the available update.</summary>
@@ -117,7 +134,13 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             log.LogInformation("Installing update {Version}", latest.Version);
             install(installer);
         }
-        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            lock (_lock) { _status = "available"; _busy = false; } // still wanted; the next tick tries again
+            Changed?.Invoke();
+            throw;
+        }
+        catch (Exception e)
         {
             lock (_lock) _installWanted = false; // no retry loop on a bad download; the next check tries again
             Fail($"Update {latest.Version} not installed: {e.Message}");
@@ -125,24 +148,40 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         }
     }
 
-    /// <summary>The release notes for the found update; a failed request only costs the notes, never the update.</summary>
-    async Task<IReadOnlyList<ReleaseNote>> NotesAsync(Version latest, CancellationToken cancellationToken)
+    /// <summary>Loads the release notes for the offered <paramref name="version"/>. Never throws and never holds the
+    /// service busy: a failed, slow or cancelled request only costs the notes, never the update.</summary>
+    async Task LoadNotesAsync(Version version, CancellationToken cancellationToken)
     {
+        IReadOnlyList<ReleaseNote> notes;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_notesTimeout);
         try
         {
-            return await updater.ReleaseNotesAsync(latest, cancellationToken);
+            notes = await updater.ReleaseNotesAsync(version, timeout.Token);
         }
-        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            log.LogWarning("Release notes for {Version} not loaded: {Message}", latest, e.Message);
-            return [];
+            return;
         }
+        catch (Exception e)
+        {
+            log.LogWarning("Release notes for {Version} not loaded: {Message}", version,
+                timeout.IsCancellationRequested ? $"no answer within {_notesTimeout.TotalSeconds:0.#} s" : e.Message);
+            return;
+        }
+        lock (_lock)
+        {
+            if (_latest?.Version != version) return; // a later check offers another version by now
+            _notes = notes;
+        }
+        Changed?.Invoke();
     }
 
-    bool Begin(string status)
+    bool Begin(string status, out string before)
     {
         lock (_lock)
         {
+            before = _status;
             if (_busy) return false;
             _busy = true;
             _status = status;
