@@ -6,22 +6,27 @@ using System.Text.Json.Nodes;
 
 namespace MatchPulse.Tests;
 
-// The OBS plugin against a fake OBS WebSocket v5 server on localhost.
+// The OBS plugin against a fake OBS WebSocket v5 server on the loopback address.
+[Collection("OBS")]
 public sealed class ObsSinkTests : IDisposable
 {
     static readonly DateTimeOffset Start = new(2026, 11, 23, 20, 0, 0, TimeSpan.FromHours(1));
+    /// <summary>Upper limit for an expected event; only reached when the test fails, so it can be generous for slow CI runners.</summary>
+    static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
     readonly FakeObs _obs = new("secret");
 
     public void Dispose() => _obs.Dispose();
 
-    ObsSettings Settings(string password = "secret", params ObsRule[] rules) => new(true, "localhost", _obs.Port, password, rules);
+    // 127.0.0.1, not localhost: the fake listens on IPv4 only, and a client trying ::1 first could lose time.
+    ObsSettings Settings(string password = "secret", params ObsRule[] rules) => new(true, "127.0.0.1", _obs.Port, password, rules);
 
     static GameEvent Event(string type, int sequence = 1) =>
         new(type, "m1", sequence, Start, type == "kill" ? new Dictionary<string, string> { ["kills"] = (sequence - 1).ToString() } : new Dictionary<string, string>());
 
     static async Task Until(Func<bool> condition)
     {
-        for (var i = 0; i < 100 && !condition(); i++) await Task.Delay(50);
+        var deadline = DateTime.UtcNow + Patience;
+        while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(20);
         Assert.True(condition());
     }
 
@@ -281,7 +286,7 @@ public sealed class ObsSinkTests : IDisposable
         await sink.SendAsync(Ended("m1", "redsec", "victory"), default);
 
         Assert.Equal(["StartRecord"], _obs.Requests.Select(r => r.Type));
-        Assert.Null(await done.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Null(await done.Task.WaitAsync(Patience));
         Assert.Equal(["StartRecord", "StopRecord"], _obs.Requests.Select(r => r.Type));
     }
 
@@ -293,7 +298,7 @@ public sealed class ObsSinkTests : IDisposable
         await sink.SendAsync(Started("m1", "redsec"), default);
         await sink.SendAsync(Ended("m1", "redsec", "victory"), default);
 
-        await sink.SendAsync(Started("m2", "redsec"), default).WaitAsync(TimeSpan.FromSeconds(10));
+        await sink.SendAsync(Started("m2", "redsec"), default).WaitAsync(Patience);
 
         Assert.Equal(["StartRecord", "StopRecord", "StartRecord"], _obs.Requests.Select(r => r.Type));
         Assert.Empty(log);
@@ -358,7 +363,7 @@ public sealed class ObsSinkTests : IDisposable
             // The Outcome's file action runs in the background and reports to later.
             if (ended.Data["reason"] == "end_screen" && settings.OutcomeOf(ended).Outcome is
                 { Handler: "matchpulse", FileAction: "move" } or { Handler: "matchpulse", FileAction: "delete", DeleteRecording: true }
-                && await done.Task.WaitAsync(TimeSpan.FromSeconds(10)) is { } error)
+                && await done.Task.WaitAsync(Patience) is { } error)
                 throw error;
 
             return ([.. Directory.GetFiles(folder, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(folder, f).Replace('\\', '/')).Order()], log);
@@ -457,7 +462,7 @@ public sealed class ObsSinkTests : IDisposable
             await Task.Delay(1500);
             held.Dispose();
 
-            Assert.Null(await done.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Null(await done.Task.WaitAsync(Patience));
             Assert.True(File.Exists(Path.Combine(folder, "Other", "rec.mkv")));
         }
         finally
@@ -493,12 +498,12 @@ public sealed class ObsSinkTests : IDisposable
                 (_, e) => done.TrySetResult(e), recycle: _ => gate.Task);
 
             await sink.SendAsync(Started("m1", "redsec"), default);
-            await sink.SendAsync(Ended("m1", "redsec"), default).WaitAsync(TimeSpan.FromSeconds(5)); // not held up by the file action
+            await sink.SendAsync(Ended("m1", "redsec"), default).WaitAsync(Patience); // not held up by the file action (the gate stays shut until below)
 
             Assert.Equal(["StartRecord", "StopRecord", "SetCurrentProgramScene"], _obs.Requests.Select(r => r.Type));
             Assert.False(done.Task.IsCompleted);
             gate.SetResult();
-            Assert.Null(await done.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Null(await done.Task.WaitAsync(Patience));
         }
         finally
         {
@@ -608,7 +613,8 @@ public sealed class ObsSinkTests : IDisposable
         _obs.DelayMs["StopRecord"] = 500;
 
         var ending = old.SendAsync(Ended("m1", "redsec"), default);
-        await Task.Delay(150);
+        // The old plugin's StopRecord is with OBS (answered after 500 ms) before the new plugin starts the next Match.
+        await Until(() => { lock (_obs.Requests) return _obs.Requests.Any(r => r.Type == "StopRecord"); });
         await renewed.SendAsync(Started("m2", "redsec"), default);
         await ending;
 
@@ -655,7 +661,7 @@ public sealed class ObsSinkTests : IDisposable
             await Task.Delay(1000);
             Assert.False(complete.IsCompleted);
             gate.SetResult();
-            await complete.WaitAsync(TimeSpan.FromSeconds(5));
+            await complete.WaitAsync(Patience);
         }
         finally
         {
@@ -678,7 +684,8 @@ public sealed class ObsSinkTests : IDisposable
             await sink.SendAsync(Started("m1", "redsec"), default);
             await sink.SendAsync(Ended("m1", "redsec"), default);
 
-            Assert.Null(await done.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+            // A held file would be retried and then reported as an error, so a generous limit still checks "at once".
+            Assert.Null(await done.Task.WaitAsync(Patience));
             Assert.True(File.Exists(Path.Combine(folder, "Other", "rec.mkv")));
         }
         finally
@@ -849,32 +856,19 @@ public sealed class ObsSinkTests : IDisposable
     sealed class FakeObs : IDisposable
     {
         const string Salt = "c2FsdA==", Challenge = "Y2hhbGxlbmdl";
-        readonly HttpListener _listener;
+        const string WebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", SubProtocol = "obswebsocket.json";
+        // Port 0: the OS hands out a free port while binding, so no other process can take it in between.
+        readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        readonly List<TcpClient> _clients = [];
         readonly string _password;
+        volatile bool _disposed;
 
         public FakeObs(string password)
         {
             _password = password;
-            // The probed port can be taken or reserved (http.sys "Access is denied") before the listener
-            // binds it, e.g. when several test runs share the machine, so retry on a fresh port.
-            for (var attempt = 1; ; attempt++)
-            {
-                var listener = new HttpListener();
-                var port = FreePort();
-                listener.Prefixes.Add($"http://localhost:{port}/");
-                try
-                {
-                    listener.Start();
-                    _listener = listener;
-                    Port = port;
-                    break;
-                }
-                catch (HttpListenerException) when (attempt < 10)
-                {
-                    listener.Close();
-                }
-            }
-            _ = Task.Run(AcceptAsync);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _ = AcceptAsync();
         }
 
         public int Port { get; }
@@ -890,18 +884,77 @@ public sealed class ObsSinkTests : IDisposable
 
         async Task AcceptAsync()
         {
-            while (_listener.IsListening)
+            while (!_disposed)
             {
-                HttpListenerContext context;
-                try { context = await _listener.GetContextAsync(); } catch (Exception) { return; }
-                _ = Task.Run(() => ServeAsync(context));
+                TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(); } catch (Exception) { return; } // stopped by Dispose
+                lock (_clients)
+                {
+                    if (_disposed) { client.Dispose(); return; }
+                    _clients.Add(client);
+                }
+                _ = ServeAsync(client);
             }
         }
 
-        async Task ServeAsync(HttpListenerContext context)
+        async Task ServeAsync(TcpClient client)
+        {
+            try
+            {
+                client.NoDelay = true;
+                var stream = client.GetStream();
+                if (await UpgradeAsync(stream) is not { } ws) return;
+                using (ws) await ServeAsync(ws);
+            }
+            catch (Exception) when (_disposed)
+            {
+                // The test ended and closed the connection under it.
+            }
+            catch (Exception e) when (e is IOException or WebSocketException or ObjectDisposedException or OperationCanceledException)
+            {
+                // The client (an ObsSession) dropped the connection, e.g. after a timeout of its own.
+            }
+            finally
+            {
+                lock (_clients) _clients.Remove(client);
+                client.Dispose();
+            }
+        }
+
+        /// <summary>The HTTP/1.1 WebSocket upgrade (RFC 6455): reads the request headers and answers 101 with the subprotocol OBS speaks.</summary>
+        static async Task<WebSocket?> UpgradeAsync(NetworkStream stream)
+        {
+            var request = new List<byte>();
+            var one = new byte[1];
+            // Byte by byte up to the blank line: the client sends no frames before it has read the 101.
+            while (!(request.Count >= 4 && request[^4] == '\r' && request[^3] == '\n' && request[^2] == '\r' && request[^1] == '\n'))
+            {
+                if (await stream.ReadAsync(one) == 0) return null;
+                request.Add(one[0]);
+            }
+            var key = Encoding.ASCII.GetString([.. request]).Split("\r\n")
+                .Select(line => line.Split(':', 2))
+                .Where(parts => parts.Length == 2 && parts[0].Trim().Equals("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))
+                .Select(parts => parts[1].Trim())
+                .FirstOrDefault();
+            if (key is null)
+            {
+                await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                return null;
+            }
+            var accept = Convert.ToBase64String(System.Security.Cryptography.SHA1.HashData(Encoding.ASCII.GetBytes(key + WebSocketGuid)));
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                "HTTP/1.1 101 Switching Protocols\r\n" +
+                "Upgrade: websocket\r\n" +
+                "Connection: Upgrade\r\n" +
+                $"Sec-WebSocket-Accept: {accept}\r\n" +
+                $"Sec-WebSocket-Protocol: {SubProtocol}\r\n\r\n"));
+            return WebSocket.CreateFromStream(stream, isServer: true, SubProtocol, Timeout.InfiniteTimeSpan);
+        }
+
+        async Task ServeAsync(WebSocket ws)
         {
             {
-                var ws = (await context.AcceptWebSocketAsync("obswebsocket.json")).WebSocket;
                 await SendAsync(ws, new JsonObject { ["op"] = 0, ["d"] = new JsonObject { ["rpcVersion"] = 1, ["authentication"] = new JsonObject { ["salt"] = Salt, ["challenge"] = Challenge } } });
                 var identify = await ReceiveAsync(ws);
                 if ((string?)identify!["d"]!["authentication"] != ObsSession.Authentication(_password, Salt, Challenge))
@@ -948,23 +1001,30 @@ public sealed class ObsSinkTests : IDisposable
 
         static async Task<JsonNode?> ReceiveAsync(WebSocket ws)
         {
+            var message = new MemoryStream();
             var buffer = new byte[65536];
-            var result = await ws.ReceiveAsync(buffer, default);
-            if (result.MessageType == WebSocketMessageType.Close)
+            while (true)
             {
-                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, default);
-                return null;
+                var result = await ws.ReceiveAsync(buffer, default);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, default);
+                    return null;
+                }
+                message.Write(buffer, 0, result.Count);
+                if (result.EndOfMessage) return JsonNode.Parse(message.ToArray());
             }
-            return JsonNode.Parse(buffer.AsSpan(0, result.Count));
         }
 
-        static int FreePort()
+        public void Dispose()
         {
-            using var probe = new TcpListener(IPAddress.Loopback, 0);
-            probe.Start();
-            return ((IPEndPoint)probe.LocalEndpoint).Port;
+            _disposed = true;
+            _listener.Stop();
+            lock (_clients)
+            {
+                foreach (var client in _clients) client.Dispose();
+                _clients.Clear();
+            }
         }
-
-        public void Dispose() => _listener.Close();
     }
 }
