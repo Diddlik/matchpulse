@@ -862,6 +862,8 @@ public sealed class ObsSinkTests : IDisposable
         var settings = Settings() with
         {
             Recording = new(recordMatches),
+            // The victory-tail tests cover timing. This test checks the shortcut and recording handoff.
+            VictorySeconds = 0,
             Outcomes = [new("victory", 1, Shortcut: "Ctrl+Alt+F9"), new("otherwise", 4, Shortcut: "Ctrl+Alt+F10"), new("no_end", 5)],
         };
         var sink = new ObsSink(settings, press: pressed.Add);
