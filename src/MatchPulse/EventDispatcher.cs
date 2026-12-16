@@ -18,6 +18,7 @@ public sealed class EventDispatcher
     readonly Lock _lock = new();
     List<(Channel<GameEvent> Queue, Task Worker)> _sinks;
     readonly List<Task> _replaced = []; // workers of replaced sinks, still delivering their queues
+    Task _obsDelivery = Task.CompletedTask;
 
     /// <summary>After each delivery attempt: the sink and the failure, or null on success. Raised on the sink's worker.</summary>
     public event Action<IEventSink, Exception?>? Delivered;
@@ -40,9 +41,9 @@ public sealed class EventDispatcher
     /// <summary>Sends later Game Events to <paramref name="sinks"/>; events already queued still reach the old sinks.</summary>
     public void ReplaceSinks(IEnumerable<IEventSink> sinks)
     {
-        var started = Start(sinks);
         lock (_lock)
         {
+            var started = Start(sinks);
             foreach (var (queue, worker) in _sinks)
             {
                 queue.Writer.TryComplete();
@@ -62,12 +63,26 @@ public sealed class EventDispatcher
         }
     }
 
-    List<(Channel<GameEvent> Queue, Task Worker)> Start(IEnumerable<IEventSink> sinks) =>
-        sinks.Select(sink =>
+    List<(Channel<GameEvent> Queue, Task Worker)> Start(IEnumerable<IEventSink> sinks)
+    {
+        List<Task> obsDeliveries = [];
+        List<(Channel<GameEvent>, Task)> workers = [];
+        foreach (var sink in sinks)
         {
             var queue = Channel.CreateUnbounded<GameEvent>(new UnboundedChannelOptions { SingleReader = true });
-            return (queue, Task.Run(() => DeliverAsync(sink, queue.Reader)));
-        }).ToList();
+            // An old OBS queue may still contain the end of the Match the new queue is about to replace.
+            var previous = sink is ObsSink ? _obsDelivery : Task.CompletedTask;
+            var delivery = Task.Run(async () =>
+            {
+                await previous.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                await DeliverAsync(sink, queue.Reader);
+            });
+            if (sink is ObsSink) obsDeliveries.Add(delivery);
+            workers.Add((queue, DisposeAfterDeliveryAsync(sink, delivery)));
+        }
+        if (obsDeliveries.Count > 0) _obsDelivery = Task.WhenAll(obsDeliveries);
+        return workers;
+    }
 
     async Task DeliverAsync(IEventSink sink, ChannelReader<GameEvent> events)
     {
@@ -84,7 +99,12 @@ public sealed class EventDispatcher
                 Delivered?.Invoke(sink, e);
             }
         }
-        // The sink was replaced or the dispatcher completed: let it close what it holds open (an MQTT connection).
+    }
+
+    async Task DisposeAfterDeliveryAsync(IEventSink sink, Task delivery)
+    {
+        await delivery;
+        // The new OBS queue can deliver while the old sink finishes background media work.
         if (sink is IAsyncDisposable disposable)
             try { await disposable.DisposeAsync(); }
             catch (Exception e) { _log.LogWarning(e, "Event Sink {Sink} did not close cleanly", sink); }

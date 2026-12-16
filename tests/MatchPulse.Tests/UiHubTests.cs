@@ -632,7 +632,7 @@ public sealed class UiHubTests : IDisposable
         Assert.Equal(before, _config.Obs);
         Assert.Equal(savedJson, File.ReadAllText(path));
         Assert.False(_config.Obs.DeleteReplaysAfterExport);
-        Assert.False(_config.Obs.DeleteReplays); // what ObsSink reads: no replays are deleted after the export
+        Assert.False(_config.Obs.DeleteReplays); // The legacy alias agrees with the current setting.
         Assert.Contains(_posted, p => p.Type == "log"
             && ((string?)p.Payload![0]!["message"])?.Contains("OBS outcome 'kills': replays are set to keep") == true);
         // The window gets the settings in force back, so its checkbox is reset.
@@ -645,9 +645,8 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
-    public void Web_export_cleanup_is_rejected_if_an_aborted_match_can_export_and_must_keep_replays()
+    public void Web_export_cleanup_is_allowed_when_the_no_end_Outcome_skips_the_highlight()
     {
-        // FinishReplays exports on abort with global highlights enabled, even when no_end says to delete the highlight.
         _config = _config with { Obs = new ObsSettings
         {
             Highlight = new(true), Replays = new(true),
@@ -657,19 +656,15 @@ public sealed class UiHubTests : IDisposable
                 new("no_end", 5, Replays: new("keep"), Highlight: new("delete")),
             ],
         } };
-        var before = _config.Obs;
         var path = Path.Combine(_data, "config.json");
         _config.Save(path);
-        var savedJson = File.ReadAllText(path);
 
         SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { ["deleteReplaysAfterExport"] = true } });
 
-        Assert.Equal(before, _config.Obs);
-        Assert.Equal(savedJson, File.ReadAllText(path));
-        Assert.False(_config.Obs.DeleteReplays);
-        Assert.Contains(_posted, p => p.Type == "log"
-            && ((string?)p.Payload![0]!["message"])?.Contains("OBS outcome 'no_end': replays are set to keep") == true);
-        Assert.False((bool?)_posted.Last(p => p.Type == "plugin").Payload!["config"]!["deleteReplaysAfterExport"]);
+        Assert.True(_config.Obs.DeleteReplaysAfterExport);
+        Assert.True(Config.Load(path).Obs.DeleteReplaysAfterExport);
+        Assert.Equal("keep", _config.Obs.OutcomeRule("no_end")!.Replays.Action);
+        Assert.True((bool?)_posted.Last(p => p.Type == "plugin").Payload!["config"]!["deleteReplaysAfterExport"]);
     }
 
     [Fact]

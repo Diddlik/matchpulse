@@ -21,11 +21,11 @@ The visible note about the running Match on one of the Player's monitors: Match 
 _Avoid_: overlay (that is the OBS page), toast, popup
 
 **Match Recording**:
-The OBS recording of one Match, started at its start and stopped at its end. In regular multiplayer one per round. A Match without end (the game closed, or the next Match started first) stops its recording without an Outcome.
+The OBS recording of one Match, started at its start and stopped at its end. In regular multiplayer there is one per round. If the next Match starts before an end arrives, OBS media for the previous Match are finished using the No end Outcome.
 _Avoid_: clip (that is a replay), video (ambiguous with the highlight video)
 
 **Outcome**:
-What happens with the media of a Match (Match Recording, replays, highlight video) at its end. One per condition: Victory (a won REDSEC Match, even with 0 Kills), at least N Kills, Defeat, Otherwise and No end (the Match had no end screen); of those that fit, the one with the lowest priority number wins. Each is handled by MatchPulse (keep, move or delete, per medium) or by OBS (a shortcut OBS reacts to). Old settings with three Outcomes (Victory, Kills, Otherwise) are migrated when loaded. For now the Match still runs Victory, Kills, Otherwise in that order; Defeat, No end and the priorities are not acted on yet.
+What happens with the media of a Match (Match Recording, replays, highlight video) at its end. No end applies when the game closes, MatchPulse stops, the HUD disappears with an unknown result, or the next Match starts before an end arrives. For other ends in REDSEC and multiplayer, the matching Victory, Defeat or Kills rule with the lowest priority number wins. Otherwise applies when none of those rules match. The selected rule supplies each medium's action and can hand off the recording to OBS through a shortcut. Old settings with three Outcomes (Victory, Kills, Otherwise) are migrated when loaded.
 _Avoid_: result (that is victory or defeat), rule
 
 **Player**:
