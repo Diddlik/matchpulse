@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace MatchPulse;
@@ -76,7 +78,13 @@ public sealed record Config(
 
     public static Config Load(string path)
     {
-        var config = JsonSerializer.Deserialize<Config>(File.ReadAllText(path), Json)
+        var node = JsonNode.Parse(File.ReadAllText(path), new JsonNodeOptions { PropertyNameCaseInsensitive = true })
+            ?? throw new InvalidDataException($"{path} is empty.");
+        // OBS settings of before are read in the new schema, and saved in it by the next Save.
+        if (node is JsonObject root && root["obs"] is JsonObject obs)
+            try { ObsMigration.Migrate(obs); }
+            catch (InvalidDataException e) { throw new InvalidDataException($"{path}: {e.Message}", e); }
+        var config = node.Deserialize<Config>(Json)
             ?? throw new InvalidDataException($"{path} is empty.");
         config.Validate(path);
         return config;
@@ -105,18 +113,7 @@ public sealed record Config(
         if (!CaptureSources.Contains(CaptureSource))
             throw new InvalidDataException($"{path}: \"captureSource\" must be one of {string.Join(", ", CaptureSources)}.");
         if (!Languages.Contains(UiLanguage)) throw new InvalidDataException($"{path}: \"uiLanguage\" must be de or en.");
-        if (Obs.Port is < 1 or > 65535) throw new InvalidDataException($"{path}: OBS port must be between 1 and 65535.");
-        if (Obs.Rules.Any(r => r is null || !ObsSettings.Events.Contains(r.Event) || !ObsSettings.Actions.Contains(r.Action)))
-            throw new InvalidDataException($"{path}: an OBS rule has an unknown event or action.");
-        if (Obs.Rules.Any(r => r.DelaySeconds is < 0 or > 60 || r.DurationSeconds is < 0 or > 60))
-            throw new InvalidDataException($"{path}: OBS rule delays and durations must be between 0 and 60 seconds.");
-        if (Obs.ClipSeconds is < 3 or > 60) throw new InvalidDataException($"{path}: the highlight clip length must be between 3 and 60 seconds.");
-        if (!ObsSettings.Games.Contains(Obs.RecordGames)) throw new InvalidDataException($"{path}: the OBS Match Recording games must be redsec, multiplayer or both.");
-        if (Obs.KillThreshold is < 1 or > 99) throw new InvalidDataException($"{path}: the OBS Kills Outcome needs 1 to 99 Kills.");
-        if (Obs.VictorySeconds is < 0 or > 120) throw new InvalidDataException($"{path}: the OBS recording can go on for 0 to 120 seconds after a Victory.");
-        if (new[] { Obs.Victory, Obs.Kills, Obs.Otherwise }.Any(o => !ObsOutcome.Handlers.Contains(o.Handler) || !ObsOutcome.FileActions.Contains(o.FileAction)
-                || o.Folder is null || o.Shortcut is null || o.Shortcut != "" && Hotkey.Parse(o.Shortcut) is null))
-            throw new InvalidDataException($"{path}: an OBS Outcome has an unknown handler or file action, no folder or a shortcut not like Ctrl+Alt+F9.");
+        ValidateObs(path, Obs);
         if (Overlay.Port is < 1 or > 65535) throw new InvalidDataException($"{path}: the overlay port must be between 1 and 65535.");
         if (Mqtt.Port is < 1 or > 65535) throw new InvalidDataException($"{path}: MQTT port must be between 1 and 65535.");
         if (Mqtt.Qos is < 0 or > 2) throw new InvalidDataException($"{path}: MQTT QoS must be 0, 1 or 2.");
@@ -141,27 +138,189 @@ public sealed record Config(
         if (KillMarkerColor is null || !Regex.IsMatch(KillMarkerColor, "^#[0-9A-Fa-f]{6}$"))
             throw new InvalidDataException($"{path}: \"killMarkerColor\" must be a colour like #FF0000.");
     }
+
+    static void ValidateObs(string path, ObsSettings obs)
+    {
+        if (obs.Port is < 1 or > 65535) throw new InvalidDataException($"{path}: OBS port must be between 1 and 65535.");
+        if (obs.ReplayTriggers.Any(t => t is null || t.Id is null || !ObsSettings.Events.Contains(t.Event) || t.DelaySeconds is < 0 or > 60 || t.FileName is null))
+            throw new InvalidDataException($"{path}: an OBS replay trigger has an unknown event, no file name or a delay outside 0-60 seconds.");
+        if (obs.ActionRules.Any(r => r is null || !ObsSettings.Events.Contains(r.Event) || !ObsSettings.Actions.Contains(r.Action)))
+            throw new InvalidDataException($"{path}: an OBS rule has an unknown event or action.");
+        if (obs.ActionRules.Any(r => r.DelaySeconds is < 0 or > 60 || r.DurationSeconds is < 0 or > 60))
+            throw new InvalidDataException($"{path}: OBS rule delays and durations must be between 0 and 60 seconds.");
+        if (obs.ClipSeconds is < 3 or > 60) throw new InvalidDataException($"{path}: the highlight clip length must be between 3 and 60 seconds.");
+        foreach (var (name, media) in new[] { ("recording", obs.Recording), ("replays", obs.Replays), ("highlight", obs.Highlight) })
+            if (!ObsSettings.Games.Contains(media.Games))
+                throw new InvalidDataException($"{path}: the OBS {name} games must be redsec, multiplayer or both.");
+        if (obs.KillThreshold is < 1 or > 99) throw new InvalidDataException($"{path}: the OBS Kills Outcome needs 1 to 99 Kills.");
+        if (obs.VictorySeconds is < 0 or > 120) throw new InvalidDataException($"{path}: the OBS recording can go on for 0 to 120 seconds after a Victory.");
+
+        if (obs.Outcomes.Any(o => o is null)) throw new InvalidDataException($"{path}: an OBS outcome is empty.");
+        foreach (var outcome in obs.Outcomes)
+        {
+            var condition = outcome.Condition;
+            if (!ObsOutcomeRule.Conditions.Contains(condition))
+                throw new InvalidDataException($"{path}: the OBS outcome '{condition}' is unknown; conditions are {string.Join(", ", ObsOutcomeRule.Conditions)}.");
+            foreach (var (medium, action) in outcome.Media)
+            {
+                if (action is null || !ObsOutcomeRule.MediaActions.Contains(action.Action))
+                    throw new InvalidDataException($"{path}: OBS outcome '{condition}': the {medium} action '{action?.Action}' is unknown; actions are {string.Join(", ", ObsOutcomeRule.MediaActions)}.");
+                if (action.Folder is null || action.Action == "move" && !IsMoveFolder(action.Folder))
+                    throw new InvalidDataException($"{path}: OBS outcome '{condition}': moving the {medium} needs a folder that is a full path or relative.");
+            }
+            if (!ObsOutcome.Handlers.Contains(outcome.Handler))
+                throw new InvalidDataException($"{path}: OBS outcome '{condition}': the handler '{outcome.Handler}' is unknown; handlers are {string.Join(", ", ObsOutcome.Handlers)}.");
+            if (outcome.Shortcut is null || outcome.Shortcut != "" && Hotkey.Parse(outcome.Shortcut) is null)
+                throw new InvalidDataException($"{path}: OBS outcome '{condition}': the shortcut must be like Ctrl+Alt+F9 (or empty for none).");
+        }
+        if (obs.Outcomes.GroupBy(o => o.Priority).FirstOrDefault(g => g.Count() > 1) is { } samePriority)
+            throw new InvalidDataException($"{path}: the OBS outcomes {string.Join(" and ", samePriority.Select(o => $"'{o.Condition}'"))} have the same priority {samePriority.Key}.");
+        if (obs.Outcomes.GroupBy(o => o.Condition).FirstOrDefault(g => g.Count() > 1) is { } twice)
+            throw new InvalidDataException($"{path}: there is more than one OBS outcome '{twice.Key}'.");
+        foreach (var required in new[] { "otherwise", "no_end" })
+            if (obs.OutcomeRule(required) is null) throw new InvalidDataException($"{path}: the OBS outcome '{required}' is missing.");
+
+        // The replays of a highlight video are deleted after it: an outcome that keeps or moves them while it builds the video contradicts that.
+        if (obs is { DeleteReplaysAfterExport: true, Highlight.Enabled: true }
+            && obs.Outcomes.FirstOrDefault(o => o.Highlight.Action != "delete" && o.Replays.Action is "keep" or "move") is { } conflict)
+            throw new InvalidDataException($"{path}: OBS outcome '{conflict.Condition}': replays are set to {conflict.Replays.Action}, but 'delete replays after the highlight video' deletes them.");
+    }
+
+    /// <summary>A move's folder: not empty, and a full path or a relative one (not <c>C:x</c> or <c>\x</c>, which depend on the current folder),
+    /// like <see cref="ObsSink"/> moves.</summary>
+    static bool IsMoveFolder(string folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder)) return false;
+        var root = Path.GetPathRoot(folder) ?? "";
+        return root == "" || Path.IsPathFullyQualified(folder);
+    }
 }
 
 /// <summary>OBS plugin: OBS WebSocket (v5) connection and the rules "when Game Event, do action".
 /// The password is stored as typed, like OBS stores it in its own settings.
-/// <see cref="HighlightReel"/>: after each Match, join the last <see cref="ClipSeconds"/> of every replay saved in it into one video (needs ffmpeg),
-/// written to <see cref="ReelFolder"/>: a folder under the replay folder (or an absolute path), filled like a rule's text, "" for the replay folder.
-/// <see cref="DeleteReplays"/>: after the video is built, its replays go to the Recycle Bin.
-/// <see cref="RecordMatches"/>: a Match Recording of every Match in <see cref="RecordGames"/> (<c>redsec</c>, <c>multiplayer</c> or <c>both</c>);
-/// at its end the first Outcome that fits runs: <see cref="Victory"/> (REDSEC), <see cref="Kills"/> (at least <see cref="KillThreshold"/>),
-/// <see cref="Otherwise"/>.
-/// <see cref="VictorySeconds"/>: how long a Victory keeps recording after the end of its Match, before its Outcome runs.</summary>
-public sealed record ObsSettings(bool Enabled = false, string Host = "localhost", int Port = 4455, string Password = "", IReadOnlyList<ObsRule>? Rules = null,
-    bool HighlightReel = false, double ClipSeconds = 10, string ReelFolder = "", bool DeleteReplays = false,
-    bool RecordMatches = false, string RecordGames = "both", int KillThreshold = 5,
-    ObsOutcome? Victory = null, ObsOutcome? Kills = null, ObsOutcome? Otherwise = null, int VictorySeconds = 15)
+/// Three media: <see cref="Recording"/> (a Match Recording of every Match in its games: <c>redsec</c>, <c>multiplayer</c> or <c>both</c>),
+/// <see cref="Replays"/> (replays saved by the <see cref="ReplayTriggers"/>) and <see cref="Highlight"/>: after each Match, join the last
+/// <see cref="ClipSeconds"/> of every replay saved in it into one video (needs ffmpeg), written to <see cref="ReelFolder"/>: a folder under the
+/// replay folder (or an absolute path), filled like a rule's text, "" for the replay folder.
+/// <see cref="DeleteReplaysAfterExport"/>: after the video is built, its replays go to the Recycle Bin.
+/// <see cref="Outcomes"/>: what happens with each medium at the end of a Match, by condition (<see cref="ObsOutcomeRule.Conditions"/>);
+/// <see cref="KillThreshold"/> is the least Kills of the <c>kills</c> condition.
+/// <see cref="VictorySeconds"/>: how long a Victory keeps recording after the end of its Match, before its Outcome runs.
+/// The members marked "legacy" are the settings of before (one Outcome object per condition, <c>save_replay</c> rules),
+/// computed from the new ones and written into them, for <see cref="ObsSink"/>.</summary>
+public sealed record ObsSettings
 {
+    /// <summary>Default settings; also used by System.Text.Json, which fills the properties.</summary>
+    public ObsSettings() { }
+
+    /// <summary>Legacy constructor: the settings of before, written into the new model.</summary>
+    public ObsSettings(bool Enabled = false, string Host = "localhost", int Port = 4455, string Password = "", IReadOnlyList<ObsRule>? Rules = null,
+        bool HighlightReel = false, double ClipSeconds = 10, string ReelFolder = "", bool DeleteReplays = false,
+        bool RecordMatches = false, string RecordGames = "both", int KillThreshold = 5,
+        ObsOutcome? Victory = null, ObsOutcome? Kills = null, ObsOutcome? Otherwise = null, int VictorySeconds = 15)
+    {
+        this.Enabled = Enabled;
+        this.Host = Host;
+        this.Port = Port;
+        this.Password = Password;
+        this.Rules = Rules ?? [];
+        this.HighlightReel = HighlightReel;
+        this.ClipSeconds = ClipSeconds;
+        this.ReelFolder = ReelFolder;
+        this.DeleteReplays = DeleteReplays;
+        this.RecordMatches = RecordMatches;
+        this.RecordGames = RecordGames;
+        this.KillThreshold = KillThreshold;
+        if (Victory is not null) this.Victory = Victory;
+        if (Kills is not null) this.Kills = Kills;
+        if (Otherwise is not null) this.Otherwise = Otherwise;
+        this.VictorySeconds = VictorySeconds;
+    }
+
     public static readonly string[] Games = ["redsec", "multiplayer", "both"];
 
-    public ObsOutcome Victory { get; init; } = Victory ?? new();
-    public ObsOutcome Kills { get; init; } = Kills ?? new();
-    public ObsOutcome Otherwise { get; init; } = Otherwise ?? new();
+    public bool Enabled { get; init; }
+    public string Host { get; init; } = "localhost";
+    public int Port { get; init; } = 4455;
+    public string Password { get; init; } = "";
+
+    /// <summary>The rules "when Game Event, do action", without <c>save_replay</c> (those are <see cref="ReplayTriggers"/>).</summary>
+    [JsonPropertyName("rules")]
+    public IReadOnlyList<ObsRule> ActionRules { get; init => field = value ?? []; } = [];
+
+    public double ClipSeconds { get; init; } = 10;
+    public string ReelFolder { get; init; } = "";
+    public int KillThreshold { get; init; } = 5;
+    public int VictorySeconds { get; init; } = 15;
+
+    public ObsMedia Recording { get; init => field = value ?? new(); } = new();
+    public ObsMedia Replays { get; init => field = value ?? new(); } = new();
+    public ObsMedia Highlight { get; init => field = value ?? new(); } = new();
+
+    /// <summary>What happens with each medium at the end of a Match: the rule of the first condition that fits, by <see cref="ObsOutcomeRule.Priority"/>.</summary>
+    public IReadOnlyList<ObsOutcomeRule> Outcomes { get; init => field = value ?? ObsOutcomeRule.Defaults; } = ObsOutcomeRule.Defaults;
+
+    /// <summary>When to save a replay (the <c>save_replay</c> rules of before).</summary>
+    public IReadOnlyList<ReplayTrigger> ReplayTriggers { get; init => field = value ?? []; } = [];
+
+    /// <summary>After the highlight video is built, its replays go to the Recycle Bin.</summary>
+    public bool DeleteReplaysAfterExport { get; init; }
+
+    /// <summary>Legacy: <see cref="Recording"/> is on.</summary>
+    [JsonIgnore]
+    public bool RecordMatches { get => Recording.Enabled; init => Recording = Recording with { Enabled = value }; }
+
+    /// <summary>Legacy: the games of <see cref="Recording"/>.</summary>
+    [JsonIgnore]
+    public string RecordGames { get => Recording.Games; init => Recording = Recording with { Games = value }; }
+
+    /// <summary>Legacy: <see cref="Highlight"/> is on.</summary>
+    [JsonIgnore]
+    public bool HighlightReel { get => Highlight.Enabled; init => Highlight = Highlight with { Enabled = value }; }
+
+    /// <summary>Legacy: <see cref="DeleteReplaysAfterExport"/>.</summary>
+    [JsonIgnore]
+    public bool DeleteReplays { get => DeleteReplaysAfterExport; init => DeleteReplaysAfterExport = value; }
+
+    /// <summary>Legacy: the <c>victory</c> rule of <see cref="Outcomes"/>.</summary>
+    [JsonIgnore]
+    public ObsOutcome Victory { get => LegacyOutcome("victory"); init => Outcomes = WithLegacy("victory", value); }
+
+    /// <summary>Legacy: the <c>kills</c> rule of <see cref="Outcomes"/>.</summary>
+    [JsonIgnore]
+    public ObsOutcome Kills { get => LegacyOutcome("kills"); init => Outcomes = WithLegacy("kills", value); }
+
+    /// <summary>Legacy: the <c>otherwise</c> rule of <see cref="Outcomes"/>.</summary>
+    [JsonIgnore]
+    public ObsOutcome Otherwise { get => LegacyOutcome("otherwise"); init => Outcomes = WithLegacy("otherwise", value); }
+
+    /// <summary>Legacy: the <see cref="ReplayTriggers"/> as <c>save_replay</c> rules (first, so a replay is saved as close to its
+    /// Game Event as it can), then <see cref="ActionRules"/>. Setting it splits the <c>save_replay</c> rules off into <see cref="ReplayTriggers"/>.</summary>
+    [JsonIgnore]
+    public IReadOnlyList<ObsRule> Rules
+    {
+        get => [.. ReplayTriggers.Select(t => t.ToRule()), .. ActionRules];
+        init
+        {
+            value ??= [];
+            ActionRules = [.. value.Where(r => r?.Action != "save_replay")];
+            ReplayTriggers = [.. value.Where(r => r?.Action == "save_replay").Select(ReplayTrigger.FromRule)];
+        }
+    }
+
+    /// <summary>The rule of <paramref name="condition"/> in <see cref="Outcomes"/>, if any.</summary>
+    public ObsOutcomeRule? OutcomeRule(string condition) => Outcomes.FirstOrDefault(o => o?.Condition == condition);
+
+    ObsOutcome LegacyOutcome(string condition) => OutcomeRule(condition)?.ToLegacy() ?? new();
+
+    IReadOnlyList<ObsOutcomeRule> WithLegacy(string condition, ObsOutcome? outcome) =>
+        WithOutcome(ObsOutcomeRule.FromLegacy(condition, OutcomeRule(condition)?.Priority ?? ObsOutcomeRule.DefaultPriority(condition), outcome ?? new()));
+
+    /// <summary><see cref="Outcomes"/> with <paramref name="rule"/> in place of the rule of its condition (or added).</summary>
+    public IReadOnlyList<ObsOutcomeRule> WithOutcome(ObsOutcomeRule rule) =>
+        Outcomes.Any(o => o?.Condition == rule.Condition)
+            ? [.. Outcomes.Select(o => o?.Condition == rule.Condition ? rule : o)]
+            : [.. Outcomes, rule];
 
     /// <summary>The Outcome of the Match that <paramref name="ended"/> (a <c>match_ended</c>): the first that fits of
     /// <c>victory</c> (a won REDSEC Match, any Kills), <c>kills</c> (at least <see cref="KillThreshold"/>) and <c>otherwise</c>.</summary>
@@ -181,11 +340,167 @@ public sealed record ObsSettings(bool Enabled = false, string Host = "localhost"
         "start_recording", "stop_recording", "pause_recording", "resume_recording", "split_recording", "record_chapter",
         "start_replay_buffer", "stop_replay_buffer", "save_replay", "switch_scene", "set_text", "show_source", "start_streaming", "stop_streaming",
     ];
-
-    public IReadOnlyList<ObsRule> Rules { get; init; } = Rules ?? [];
 }
 
-/// <summary>What happens with a Match Recording at the end of its Match. <see cref="Handler"/> <c>matchpulse</c>: stop the recording,
+/// <summary>A medium of the OBS plugin (Match Recording, replays, highlight video): whether it is on and for which games
+/// (<see cref="ObsSettings.Games"/>).</summary>
+public sealed record ObsMedia(bool Enabled = false, string Games = "both");
+
+/// <summary>What an Outcome does with one medium: <see cref="Action"/> <c>keep</c>, <c>move</c> (to <see cref="Folder"/>: relative to the
+/// medium's folder or absolute, <see cref="ObsTemplate"/> placeholders) or <c>delete</c>.</summary>
+public sealed record ObsMediaAction(string Action = "keep", string Folder = "");
+
+/// <summary>What happens at the end of a Match that fits <see cref="Condition"/> (<see cref="Conditions"/>); of the conditions that fit,
+/// the one with the lowest <see cref="Priority"/> runs. <see cref="Handler"/> <c>matchpulse</c>: MatchPulse stops the recording and applies
+/// the media actions; <c>obs</c>: OBS handles the recording itself, MatchPulse only presses <see cref="Shortcut"/> (like <c>Ctrl+Alt+F9</c>, "" for none)
+/// and keeps every medium. <c>no_end</c>: the Match had no end screen (the game was closed or MatchPulse stopped).</summary>
+public sealed record ObsOutcomeRule(string Condition, int Priority, ObsMediaAction? Recording = null, ObsMediaAction? Replays = null,
+    ObsMediaAction? Highlight = null, string Shortcut = "", string Handler = "matchpulse")
+{
+    public static readonly string[] Conditions = ["victory", "kills", "defeat", "otherwise", "no_end"];
+    public static readonly string[] MediaActions = ["keep", "move", "delete"];
+
+    /// <summary>All conditions in their default order, keeping every medium.</summary>
+    public static readonly IReadOnlyList<ObsOutcomeRule> Defaults = [.. Conditions.Select(c => new ObsOutcomeRule(c, DefaultPriority(c)))];
+
+    public static int DefaultPriority(string condition) => Array.IndexOf(Conditions, condition) + 1;
+
+    public ObsMediaAction Recording { get; init; } = Recording ?? new();
+    public ObsMediaAction Replays { get; init; } = Replays ?? new();
+    public ObsMediaAction Highlight { get; init; } = Highlight ?? new();
+
+    /// <summary>The media by their name in settings and messages.</summary>
+    public IEnumerable<(string Name, ObsMediaAction Action)> Media => [("recording", Recording), ("replays", Replays), ("highlight", Highlight)];
+
+    /// <summary>The rule for a legacy Outcome: <c>obs</c> keeps its <see cref="Shortcut"/> and every medium; <c>move</c> moves the recording;
+    /// <c>delete</c> deletes each medium selected by its Delete flag.</summary>
+    public static ObsOutcomeRule FromLegacy(string condition, int priority, ObsOutcome outcome)
+    {
+        if (outcome.Handler == "obs") return new(condition, priority, Shortcut: outcome.Shortcut ?? "", Handler: "obs");
+        static ObsMediaAction Delete(bool delete) => new(delete ? "delete" : "keep");
+        return outcome.FileAction switch
+        {
+            "move" => new(condition, priority, new("move", outcome.Folder ?? "")),
+            "delete" => new(condition, priority, Delete(outcome.DeleteRecording), Delete(outcome.DeleteReplays), Delete(outcome.DeleteHighlight)),
+            _ => new(condition, priority),
+        };
+    }
+
+    /// <summary>The legacy Outcome of this rule (what <see cref="ObsSink"/> runs): handler <c>obs</c> with its shortcut, a moved recording is
+    /// a <c>move</c>, any deleted medium a <c>delete</c> with its Delete flags.</summary>
+    public ObsOutcome ToLegacy() =>
+        Handler == "obs" ? new("obs", Shortcut: Shortcut ?? "")
+        : Recording?.Action == "move" ? new("matchpulse", "move", Recording.Folder ?? "")
+        : Media.Any(m => m.Action?.Action == "delete")
+            ? new("matchpulse", "delete", DeleteRecording: Recording?.Action == "delete", DeleteReplays: Replays?.Action == "delete", DeleteHighlight: Highlight?.Action == "delete")
+        : new();
+}
+
+/// <summary>When <see cref="Event"/> happens, save a replay after <see cref="DelaySeconds"/>, named <see cref="FileName"/>
+/// (<see cref="ObsTemplate"/> placeholders, empty keeps the OBS name).</summary>
+public sealed record ReplayTrigger(string Id, string Event, double DelaySeconds = 0, string FileName = "")
+{
+    public ObsRule ToRule() => new(Id, Event, "save_replay", FileName, "", DelaySeconds);
+
+    public static ReplayTrigger FromRule(ObsRule rule) => new(rule.Id, rule.Event, rule.DelaySeconds, rule.Param ?? "");
+}
+
+/// <summary>Turns the OBS settings of before (<c>recordMatches</c>, <c>highlightReel</c>, <c>victory</c>/<c>kills</c>/<c>otherwise</c>,
+/// <c>save_replay</c> rules, ...) into the new model, as JSON of a config file or of the settings window.</summary>
+public static class ObsMigration
+{
+    public static readonly string[] LegacyKeys = ["recordMatches", "recordGames", "highlightReel", "deleteReplays", "victory", "kills", "otherwise"];
+
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    /// <summary>Rewrites <paramref name="obs"/> (the <c>obs</c> object of a config file) in the new schema, if it has legacy keys or
+    /// <c>save_replay</c> rules. Throws <see cref="InvalidDataException"/> for a legacy Outcome that cannot be migrated.</summary>
+    public static void Migrate(JsonObject obs)
+    {
+        if (!LegacyKeys.Any(obs.ContainsKey) && !HasReplayRules(obs)) return;
+        var migrated = JsonSerializer.SerializeToNode(Read(obs), Json)!.AsObject();
+        obs.Clear();
+        foreach (var key in migrated.Select(p => p.Key).ToList())
+        {
+            var value = migrated[key];
+            migrated.Remove(key);
+            obs[key] = value;
+        }
+    }
+
+    /// <summary>The settings in <paramref name="obs"/>: the new keys, with the legacy keys on top where they say something else than
+    /// the new ones (the settings window of before sends both). <c>save_replay</c> rules become <see cref="ReplayTrigger"/>s without duplicates.</summary>
+    public static ObsSettings Read(JsonObject obs)
+    {
+        var legacy = LegacyKeys.Where(obs.ContainsKey).ToList();
+        var clean = obs.DeepClone().AsObject();
+        foreach (var key in LegacyKeys) clean.Remove(key);
+        // The settings window of before only knows save_replay rules: those are all the triggers.
+        if (legacy.Count > 0) clean.Remove("replayTriggers");
+        var settings = clean.Deserialize<ObsSettings>(Json) ?? new();
+
+        if (legacy.Count > 0)
+        {
+            if (obs.ContainsKey("recordMatches")) settings = settings with { RecordMatches = Get<bool>(obs, "recordMatches") };
+            if (obs.ContainsKey("recordGames")) settings = settings with { RecordGames = Get<string>(obs, "recordGames")! };
+            if (obs.ContainsKey("highlightReel")) settings = settings with { HighlightReel = Get<bool>(obs, "highlightReel") };
+            if (obs.ContainsKey("deleteReplays")) settings = settings with { DeleteReplays = Get<bool>(obs, "deleteReplays") };
+            foreach (var condition in new[] { "victory", "kills", "otherwise" }.Where(obs.ContainsKey))
+            {
+                var outcome = LegacyOutcome(condition, obs[condition]);
+                var current = settings.OutcomeRule(condition);
+                if (current is not null && current.ToLegacy() == outcome) continue;
+                var rule = ObsOutcomeRule.FromLegacy(condition, current?.Priority ?? ObsOutcomeRule.DefaultPriority(condition), outcome);
+                // A move to no folder went to a folder named after the Outcome.
+                if (rule.Recording.Action == "move" && string.IsNullOrWhiteSpace(rule.Recording.Folder))
+                    rule = rule with
+                    {
+                        Recording = new("move", condition switch { "victory" => "Victory", "kills" => $"{settings.KillThreshold}+ Kills", _ => "Other" }),
+                    };
+                settings = settings with { Outcomes = settings.WithOutcome(rule) };
+            }
+            // Before, the replays of a highlight video were deleted after it whatever its Outcome said; now the Outcome says so.
+            if (settings is { DeleteReplaysAfterExport: true, Highlight.Enabled: true })
+                settings = settings with
+                {
+                    Outcomes = [.. settings.Outcomes.Select(o => o is null || o.Highlight.Action == "delete" || o.Replays.Action == "delete" ? o
+                        : o with { Replays = new("delete") })],
+                };
+        }
+
+        if (settings.ActionRules.Any(r => r?.Action == "save_replay"))
+        {
+            var triggers = settings.ReplayTriggers
+                .Concat(settings.ActionRules.Where(r => r?.Action == "save_replay").Select(ReplayTrigger.FromRule))
+                .DistinctBy(t => (t?.Event, t?.DelaySeconds, t?.FileName))
+                .ToList();
+            settings = settings with
+            {
+                ActionRules = [.. settings.ActionRules.Where(r => r?.Action != "save_replay")],
+                ReplayTriggers = triggers,
+                Replays = settings.Replays with { Enabled = true },
+            };
+        }
+        else if (legacy.Count > 0 && settings.ReplayTriggers.Count > 0)
+            settings = settings with { Replays = settings.Replays with { Enabled = true } };
+        return settings;
+    }
+
+    static bool HasReplayRules(JsonObject obs) => obs["rules"] is JsonArray rules
+        && rules.Any(r => r is JsonObject o && o["action"] is JsonValue a && a.TryGetValue<string>(out var action) && action == "save_replay");
+
+    static T? Get<T>(JsonObject obs, string key) => obs[key] is { } node ? node.Deserialize<T>(Json) : default;
+
+    static ObsOutcome LegacyOutcome(string condition, JsonNode? node)
+    {
+        var outcome = node?.Deserialize<ObsOutcome>(Json) ?? new();
+        if (!ObsOutcome.Handlers.Contains(outcome.Handler) || !ObsOutcome.FileActions.Contains(outcome.FileAction) || outcome.Folder is null || outcome.Shortcut is null)
+            throw new InvalidDataException($"the OBS Outcome '{condition}' has an unknown handler or file action, no folder or no shortcut.");
+        return outcome with { Folder = outcome.Folder.Trim(), Shortcut = outcome.Shortcut.Trim() };
+    }
+}
+
+/// <summary>Legacy: what happens with a Match Recording at the end of its Match. <see cref="Handler"/> <c>matchpulse</c>: stop the recording,
 /// then <see cref="FileAction"/> <c>keep</c>, <c>move</c> (to <see cref="Folder"/>: relative to the recording's folder or absolute,
 /// <see cref="ObsTemplate"/> placeholders, "" for a folder named after the Outcome) or <c>delete</c> for the selected media.
 /// <c>obs</c>: press <see cref="Shortcut"/> (like <c>Ctrl+Alt+F9</c>) while OBS records; OBS does the rest.</summary>

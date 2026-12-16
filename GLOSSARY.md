@@ -25,7 +25,7 @@ The OBS recording of one Match, started at its start and stopped at its end. In 
 _Avoid_: clip (that is a replay), video (ambiguous with the highlight video)
 
 **Outcome**:
-What happens with a Match Recording at the end of its Match. Exactly three, the first that fits wins: Victory (a won REDSEC Match, even with 0 Kills), at least N Kills, Otherwise. Each is handled by MatchPulse (keep, move or delete the file) or by OBS (a shortcut OBS reacts to).
+What happens with the media of a Match (Match Recording, replays, highlight video) at its end. One per condition: Victory (a won REDSEC Match, even with 0 Kills), at least N Kills, Defeat, Otherwise and No end (the Match had no end screen); of those that fit, the one with the lowest priority number wins. Each is handled by MatchPulse (keep, move or delete, per medium) or by OBS (a shortcut OBS reacts to). Old settings with three Outcomes (Victory, Kills, Otherwise) are migrated when loaded. For now the Match still runs Victory, Kills, Otherwise in that order; Defeat, No end and the priorities are not acted on yet.
 _Avoid_: result (that is victory or defeat), rule
 
 **Player**:

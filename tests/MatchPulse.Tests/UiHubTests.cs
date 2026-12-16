@@ -267,6 +267,67 @@ public sealed class UiHubTests : IDisposable
         Assert.Equal("Ctrl+Alt+F9", (string?)obs()["kills"]!["shortcut"]);
     }
 
+    JsonNode ObsPlugin() => _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "obs")!;
+
+    [Fact]
+    public void OBS_settings_in_the_new_schema_go_to_the_UI_and_are_saved_from_it()
+    {
+        _hub.Receive("""
+            {"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"",
+            "recording":{"enabled":true,"games":"multiplayer"},"replays":{"enabled":true,"games":"both"},"highlight":{"enabled":true,"games":"redsec"},
+            "deleteReplaysAfterExport":false,
+            "outcomes":[{"condition":"victory","priority":2,"recording":{"action":"move","folder":"Wins"}},
+              {"condition":"defeat","priority":1,"recording":{"action":"delete"},"highlight":{"action":"delete"}},
+              {"condition":"otherwise","priority":3,"shortcut":"Ctrl+Alt+F9","handler":"obs"},{"condition":"no_end","priority":4}],
+            "replayTriggers":[{"id":"t1","event":"kill","delaySeconds":1,"fileName":"{kills}"}]},
+            "rules":[{"id":"r1","event":"match_started","action":"start_recording"}]}}
+            """);
+
+        var saved = _config.Obs;
+        Assert.Equal((new ObsMedia(true, "multiplayer"), new ObsMedia(true), new ObsMedia(true, "redsec")), (saved.Recording, saved.Replays, saved.Highlight));
+        Assert.Equal(new ObsOutcomeRule("defeat", 1, new("delete"), null, new("delete")), saved.OutcomeRule("defeat"));
+        Assert.Equal([new ReplayTrigger("t1", "kill", 1, "{kills}")], saved.ReplayTriggers);
+        Assert.Equal("r1", Assert.Single(saved.ActionRules).Id);
+
+        var config = ObsPlugin()["config"]!;
+        Assert.Equal(["victory", "defeat", "otherwise", "no_end"], config["outcomes"]!.AsArray().Select(o => (string?)o!["condition"]));
+        Assert.Equal(("delete", "obs"), ((string?)config["outcomes"]![1]!["recording"]!["action"], (string?)config["outcomes"]![2]!["handler"]));
+        Assert.Equal(("multiplayer", "{kills}"), ((string?)config["recording"]!["games"], (string?)config["replayTriggers"]![0]!["fileName"]));
+        // The legacy keys for the settings window of before, from the new ones.
+        Assert.Equal((true, "move", "Wins"), ((bool?)config["recordMatches"], (string?)config["victory"]!["fileAction"], (string?)config["victory"]!["folder"]));
+        Assert.Equal(["save_replay", "start_recording"], ObsPlugin()["rules"]!.AsArray().Select(r => (string?)r!["action"]));
+    }
+
+    [Fact]
+    public void Old_settings_window_changing_a_legacy_key_keeps_what_only_the_new_schema_says()
+    {
+        _config = _config with { Obs = new ObsSettings() with { Outcomes = new ObsSettings().WithOutcome(new("defeat", 3, new("delete"))) } };
+        var plugin = ObsPlugin().AsObject();
+        plugin.Remove("status");
+        plugin.Remove("lastError");
+        plugin["config"]!["recordMatches"] = true;
+        plugin["config"]!["otherwise"]!["fileAction"] = "delete";
+
+        _hub.Receive(new JsonObject { ["type"] = "savePlugin", ["payload"] = plugin.DeepClone() }.ToJsonString());
+
+        Assert.True(_config.Obs.RecordMatches);
+        Assert.Equal("delete", _config.Obs.OutcomeRule("defeat")!.Recording.Action);
+        Assert.Equal(new ObsOutcome(FileAction: "delete"), _config.Obs.Otherwise);
+    }
+
+    [Fact]
+    public void New_schema_with_an_outcome_keeping_replays_deleted_after_the_highlight_video_is_not_saved()
+    {
+        _hub.Receive("""
+            {"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"",
+            "highlight":{"enabled":true,"games":"both"},"deleteReplaysAfterExport":true,
+            "outcomes":[{"condition":"otherwise","priority":1},{"condition":"no_end","priority":2,"replays":{"action":"delete"}}]},"rules":[]}}
+            """);
+
+        Assert.False(_config.Obs.Enabled);
+        Assert.False(_config.Obs.DeleteReplaysAfterExport);
+    }
+
     [Fact]
     public void Saving_the_Match_Note_keeps_its_position()
     {

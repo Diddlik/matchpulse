@@ -343,7 +343,14 @@ public sealed class UiHub : IEventSink
                 break;
             case "savePlugin" when (string?)payload!["id"] == "obs":
                 var reelWasOn = _config().Obs.HighlightReel;
-                Apply(_config() with { Obs = ObsFrom(payload!.AsObject()) });
+                ObsSettings obsSettings;
+                try { obsSettings = ObsFrom(payload!.AsObject()); }
+                catch (Exception e) when (e is InvalidDataException or JsonException)
+                {
+                    Logged(DateTimeOffset.Now, LogLevel.Error, $"Settings not saved: {e.Message}");
+                    break;
+                }
+                Apply(_config() with { Obs = obsSettings });
                 if (!reelWasOn && _config().Obs.HighlightReel) SendFfmpeg();
                 break;
             case "checkFfmpeg": SendFfmpeg(); break;
@@ -911,9 +918,15 @@ public sealed class UiHub : IEventSink
                 ["enabled"] = obs.Enabled,
                 ["status"] = _plugins["obs"].Status,
                 ["lastError"] = _plugins["obs"].Error,
-                ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["highlightReel"] = obs.HighlightReel, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder, ["deleteReplays"] = obs.DeleteReplays,
-                    ["recordMatches"] = obs.RecordMatches, ["recordGames"] = obs.RecordGames, ["killThreshold"] = obs.KillThreshold, ["victorySeconds"] = obs.VictorySeconds,
+                ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder,
+                    ["killThreshold"] = obs.KillThreshold, ["victorySeconds"] = obs.VictorySeconds,
+                    ["recording"] = JsonSerializer.SerializeToNode(obs.Recording, ObsJson), ["replays"] = JsonSerializer.SerializeToNode(obs.Replays, ObsJson),
+                    ["highlight"] = JsonSerializer.SerializeToNode(obs.Highlight, ObsJson), ["outcomes"] = JsonSerializer.SerializeToNode(obs.Outcomes, ObsJson),
+                    ["replayTriggers"] = JsonSerializer.SerializeToNode(obs.ReplayTriggers, ObsJson), ["deleteReplaysAfterExport"] = obs.DeleteReplaysAfterExport,
+                    // Legacy keys, from the new ones, for the settings window of before. A payload with them is read by ObsMigration.Read.
+                    ["highlightReel"] = obs.HighlightReel, ["deleteReplays"] = obs.DeleteReplays, ["recordMatches"] = obs.RecordMatches, ["recordGames"] = obs.RecordGames,
                     ["victory"] = Outcome(obs.Victory), ["kills"] = Outcome(obs.Kills), ["otherwise"] = Outcome(obs.Otherwise) },
+                // Legacy: the action rules and the replay triggers as save_replay rules.
                 ["rules"] = new JsonArray([.. obs.Rules.Select(r => (JsonNode)new JsonObject
                 {
                     ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["param"] = r.Param,
@@ -922,20 +935,33 @@ public sealed class UiHub : IEventSink
             };
     }
 
+    static readonly JsonSerializerOptions ObsJson = new(JsonSerializerDefaults.Web);
+
+    static readonly string[] ObsKeys = ["recording", "replays", "highlight", "outcomes", "replayTriggers", "deleteReplaysAfterExport"];
+
+    /// <summary>The OBS settings of the settings window: the new schema (<c>recording</c>, <c>outcomes</c>, ...), the legacy one
+    /// (<c>recordMatches</c>, <c>victory</c>, ...) or both, where the legacy keys win when they say something else.
+    /// Throws <see cref="InvalidDataException"/> for a legacy Outcome that cannot be read.</summary>
     public static ObsSettings ObsFrom(JsonObject p)
     {
         var c = p["config"]!;
-        return new ObsSettings(
-            (bool?)p["enabled"] ?? false,
-            ((string?)c["host"] ?? "").Trim(),
-            (int?)c["port"] ?? 0,
-            (string?)c["password"] ?? "",
-            [.. p["rules"]!.AsArray().Select(r => new ObsRule(
+        var obs = new JsonObject
+        {
+            ["enabled"] = (bool?)p["enabled"] ?? false,
+            ["host"] = ((string?)c["host"] ?? "").Trim(),
+            ["port"] = (int?)c["port"] ?? 0,
+            ["password"] = (string?)c["password"] ?? "",
+            ["clipSeconds"] = (double?)c["clipSeconds"] ?? 10,
+            ["reelFolder"] = ((string?)c["reelFolder"] ?? "").Trim(),
+            ["killThreshold"] = (int?)c["killThreshold"] ?? 5,
+            ["victorySeconds"] = (int?)c["victorySeconds"] ?? 15,
+            ["rules"] = JsonSerializer.SerializeToNode(p["rules"]?.AsArray().Select(r => new ObsRule(
                 (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
-                ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0))],
-            (bool?)c["highlightReel"] ?? false, (double?)c["clipSeconds"] ?? 10, ((string?)c["reelFolder"] ?? "").Trim(), (bool?)c["deleteReplays"] ?? false,
-            (bool?)c["recordMatches"] ?? false, (string?)c["recordGames"] ?? "both", (int?)c["killThreshold"] ?? 5,
-            OutcomeFrom(c["victory"]), OutcomeFrom(c["kills"]), OutcomeFrom(c["otherwise"]), (int?)c["victorySeconds"] ?? 15);
+                ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0)).ToList() ?? [], ObsJson),
+        };
+        foreach (var key in ObsKeys.Concat(ObsMigration.LegacyKeys))
+            if (c[key] is { } value) obs[key] = value.DeepClone();
+        return ObsMigration.Read(obs);
     }
 
     static JsonObject Outcome(ObsOutcome o) => new()
@@ -943,10 +969,6 @@ public sealed class UiHub : IEventSink
         ["handler"] = o.Handler, ["fileAction"] = o.FileAction, ["folder"] = o.Folder, ["shortcut"] = o.Shortcut,
         ["deleteRecording"] = o.DeleteRecording, ["deleteReplays"] = o.DeleteReplays, ["deleteHighlight"] = o.DeleteHighlight,
     };
-
-    static ObsOutcome? OutcomeFrom(JsonNode? o) => o is null ? null
-        : new((string?)o["handler"] ?? "matchpulse", (string?)o["fileAction"] ?? "keep", ((string?)o["folder"] ?? "").Trim(), ((string?)o["shortcut"] ?? "").Trim(),
-            (bool?)o["deleteRecording"] ?? true, (bool?)o["deleteReplays"] ?? false, (bool?)o["deleteHighlight"] ?? false);
 
     JsonObject OverlayPlugin(OverlaySettings o)
     {
