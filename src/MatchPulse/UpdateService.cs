@@ -4,24 +4,30 @@ using Microsoft.Extensions.Logging;
 namespace MatchPulse;
 
 /// <summary>What the changelog dialog shows: the running and the offered version, the release notes in between
-/// (untrusted markdown, shown as plain text) and the release page.</summary>
-public sealed record UpdatePrompt(Version Current, Version Latest, Changelog Notes, string ReleaseUrl);
+/// (untrusted markdown, shown as plain text) and the release page. <see cref="Id"/> identifies this one request (every
+/// <see cref="UpdateService.PromptRequested"/> has its own); <see cref="Offer"/> the offer it shows (see
+/// <see cref="UpdateService.InstallAsync"/>).</summary>
+public sealed record UpdatePrompt(long Id, long Offer, Version Current, Version Latest, Changelog Notes, string ReleaseUrl);
 
 /// <summary>
 /// When to check and install updates. With <see cref="Config.CheckForUpdates"/> it checks at start and every 24 h;
 /// with <see cref="Config.AutoInstallUpdates"/> ("Silent") a found update is downloaded, verified and installed silently,
 /// but never while the game runs (checked before the download and again right before the installer starts, after its
-/// SHA-256 was checked again through the handle held while it starts). Silent is read on every tick: switched on, an
-/// update already offered installs; switched off, a pending silent install is dropped.
-/// Every install wish (the dialog, the settings, Silent) is bound to the version offered when it was made: a check that
-/// finds another version (or none) drops it, so a version the Player has not seen is never installed.
+/// SHA-256 was checked again through the handle held while it starts; the installer checks once more before it replaces
+/// any file, see installer/MatchPulse.iss). Silent is read on every tick: switched on, an update already offered
+/// installs; switched off, a pending silent install is dropped.
+/// Every manifest found gets an offer number (<c>State()["offer"]</c>); it only changes when version, installer name or
+/// SHA-256 change. Every install wish (the dialog, the settings, Silent) is bound to the whole manifest of the offer it
+/// was made for: a check that finds another manifest (or none) drops it, so an installer the Player has not seen is
+/// never installed, and a click for an older offer is ignored.
 /// Without Silent, an installed copy asks once per version with <see cref="PromptRequested"/> (the changelog dialog), at
 /// the first tick while the game is not running and the release notes no longer load (limited by the notes timeout).
-/// The dialog answers with <see cref="InstallAsync"/> (only that version), <see cref="Later"/> (that version does not ask
+/// The dialog answers with <see cref="InstallAsync"/> (only its offer), <see cref="Later"/> (that version does not ask
 /// again in this session; kept per version, so A → B → A does not ask for A again) or <see cref="Deferred"/> (not shown
-/// or withdrawn: it may ask again). <see cref="CanShow"/> decides whether a queued request may still open a dialog,
-/// <see cref="Offers"/> whether a dialog already visible still fits. A portable copy only reports the update.
-/// <see cref="Tick"/> is called about once a minute.
+/// or withdrawn: it may ask again). A tick that finds the game running withdraws a request not yet answered (raising
+/// <see cref="Changed"/>, so the tray closes the dialog); it asks again after the game. <see cref="CanShow"/> decides
+/// whether a queued request may still open a dialog, <see cref="Offers"/> whether a dialog already visible still fits.
+/// A portable copy only reports the update. <see cref="Tick"/> is called about once a minute.
 /// </summary>
 public sealed class UpdateService(Updater updater, Func<Config> config, Func<bool> gameRunning, Func<bool> installed,
     Action<string> install, string downloadFolder, ILogger log, TimeSpan? notesTimeout = null)
@@ -30,16 +36,18 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
     readonly TimeSpan _notesTimeout = notesTimeout ?? TimeSpan.FromSeconds(15); // the updater's HttpClient allows 10 min for downloads
     readonly Lock _lock = new();
     UpdateManifest? _latest;
+    long _offer; // the number of the offer _latest (see the class summary)
     Changelog _notes = Changelog.None;
     long _check; // counts the checks that found a result; only the newest one's release notes are taken
     string _status = "idle"; // idle, checking, upToDate, available, waitingForGame, downloading, installing, error
     string? _error;
     DateTimeOffset? _checkedAt;
     bool _busy;
-    Version? _wanted; // the version to install once the game is closed (null: none); dropped when another one is offered
+    UpdateManifest? _wanted; // the manifest to install once the game is closed (null: none); dropped when another one is offered
     bool _silentInstall; // _wanted comes from Silent (not from the Player), so switching Silent off drops it
     long _notesLoading; // the check whose release notes still load (0: none); no prompt meanwhile
-    Version? _asking; // the version of the dialog requested and not yet answered (null: none)
+    UpdatePrompt? _asking; // the dialog requested and not yet answered (null: none)
+    long _prompts; // counts the requests, for UpdatePrompt.Id
     readonly HashSet<Version> _declined = []; // the versions put off with Later in this session
 
     /// <summary>The state changed; read it with <see cref="State"/>.</summary>
@@ -55,6 +63,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             {
                 ["current"] = updater.Current.ToString(),
                 ["latest"] = _latest?.Version.ToString(),
+                ["offer"] = _latest is null ? null : _offer, // sent back with "installUpdate"
                 ["status"] = _status,
                 ["error"] = _error,
                 ["checkedAt"] = _checkedAt,
@@ -87,20 +96,21 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             {
                 check = ++_check;
                 if (_latest?.Version != latest?.Version) _notes = Changelog.None;
+                if (latest != _latest) _offer++; // another version, installer or SHA-256: a new offer (records compare by value)
                 _latest = latest;
                 _checkedAt = DateTimeOffset.Now;
                 _status = latest is null ? "upToDate" : "available";
                 _error = null;
                 _busy = false;
                 if (latest is not null && updater.HasReleaseNotes) _notesLoading = check;
-                if (_wanted is not null && _wanted != latest?.Version)
+                if (_wanted is not null && _wanted != latest)
                 {
-                    // Confirmed for another version (or withdrawn): never install the new one without its own consent.
-                    log.LogInformation("Install of update {Wanted} dropped: {Latest} is offered now", _wanted, latest?.Version.ToString() ?? "none");
+                    // Confirmed for another manifest (or withdrawn): never install the new one without its own consent.
+                    log.LogInformation("Install of update {Wanted} dropped: {Latest} is offered now", Describe(_wanted), latest is null ? "none" : Describe(latest));
                     _wanted = null;
                     _silentInstall = false;
                 }
-                if (_asking != latest?.Version) _asking = null; // that dialog is withdrawn; its late answer changes nothing
+                if (_asking is not null && _asking.Offer != _offer) _asking = null; // that dialog is withdrawn; its late answer changes nothing
                 // A silent install is wanted by InstallIfWantedAsync below (FollowSilent).
             }
             if (latest is not null) log.LogInformation("Update {Version} available (running {Current})", latest.Version, updater.Current);
@@ -127,63 +137,66 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         }
     }
 
-    /// <summary>The Player asked to install the available update (settings: the version offered now; the changelog dialog:
-    /// only the <paramref name="version"/> it showed, so a dialog left open while a newer version was found never installs
-    /// that newer version unseen). Still waits for the game to close; a check that offers another version meanwhile drops
-    /// the wish.</summary>
-    public async Task InstallAsync(Version? version = null, CancellationToken cancellationToken = default)
+    /// <summary>The Player asked to install the update of <paramref name="offer"/> (the offer number the settings read
+    /// from <c>State()["offer"]</c>, or <see cref="UpdatePrompt.Offer"/> of the changelog dialog). Ignored unless that is
+    /// still the offer now: a click on a dialog or page left open while another manifest was found (a newer version, or
+    /// the same version with another installer or SHA-256) never installs what the Player has not seen. Still waits for
+    /// the game to close; a check that offers another manifest meanwhile drops the wish.</summary>
+    public async Task InstallAsync(long offer, CancellationToken cancellationToken = default)
     {
         lock (_lock)
         {
-            if (_latest is null || !installed()) return;
-            if (version is not null && _latest.Version != version) return;
-            _wanted = _latest.Version;
+            if (_latest is null || !installed() || offer != _offer) return;
+            _wanted = _latest;
             _silentInstall = false;
-            if (_asking == _wanted) _asking = null; // answered
+            if (_asking?.Offer == offer) _asking = null; // answered
         }
         await InstallIfWantedAsync(cancellationToken);
     }
 
-    /// <summary>The Player put off the update to <paramref name="version"/>: that version does not ask again in this
+    /// <summary>The Player put off the update of <paramref name="prompt"/>: that version does not ask again in this
     /// session, also after another version was offered in between (A, B, A again). Other versions still ask.</summary>
-    public void Later(Version version)
+    public void Later(UpdatePrompt prompt)
     {
         lock (_lock)
         {
-            _declined.Add(version);
-            if (_asking == version) _asking = null;
+            _declined.Add(prompt.Latest);
+            if (_asking?.Id == prompt.Id) _asking = null;
         }
     }
 
-    /// <summary>The dialog for <paramref name="version"/> was not shown (the game had started, the request was stale) or
-    /// was withdrawn: it may ask again at the next suitable tick. Never touches a Later and has no effect once a dialog
-    /// for another version was requested.</summary>
-    public void Deferred(Version version)
+    /// <summary>The dialog of <paramref name="prompt"/> was not shown (the game had started, the request was stale) or
+    /// was withdrawn: it may ask again at the next suitable tick. Never touches a Later and has no effect once another
+    /// request was made.</summary>
+    public void Deferred(UpdatePrompt prompt)
     {
         lock (_lock)
-            if (_asking == version) _asking = null;
+            if (_asking?.Id == prompt.Id) _asking = null;
     }
 
-    /// <summary>True when a queued dialog request for <paramref name="version"/> may still open a dialog now: it is the
-    /// request not yet answered, the version is offered and "available" (not checking, failed or being installed), it was
-    /// not put off, Silent is off, the copy is installed and the game is not running. Checked by the UI thread before it
-    /// replaces or opens anything.</summary>
-    public bool CanShow(Version version)
+    /// <summary>True when the queued <paramref name="prompt"/> may still open a dialog now: it is the request not yet
+    /// answered, its offer is still the offer and "available" (not checking, failed or being installed), no release notes
+    /// load and the notes it carries are still the current ones (else the next tick asks again with the new notes), it
+    /// was not put off, Silent is off, the copy is installed and the game is not running. Checked by the UI thread before
+    /// it replaces or opens anything.</summary>
+    public bool CanShow(UpdatePrompt prompt)
     {
         lock (_lock)
-            return _asking == version && _latest?.Version == version && _status == "available" && !_busy && _wanted is null
-                && !_declined.Contains(version) && !config().AutoInstallUpdates && installed() && !gameRunning();
+            return _asking?.Id == prompt.Id && _latest is not null && prompt.Offer == _offer && _status == "available" && !_busy
+                && _wanted is null && _notesLoading == 0 && ReferenceEquals(_notes, prompt.Notes) && !_declined.Contains(prompt.Latest)
+                && !config().AutoInstallUpdates && installed() && !gameRunning();
     }
 
-    /// <summary>True while a dialog already visible for <paramref name="version"/> still fits: the version is still the
-    /// offered one, its status is "available" or "checking" (a running check decides with its result, which withdraws the
-    /// dialog when it offers another version or none; closing it for every daily check would only flicker), the Player has
-    /// not started its install elsewhere, Silent is off and the copy is installed. A failed check withdraws it.</summary>
-    public bool Offers(Version version)
+    /// <summary>True while a dialog already visible for <paramref name="offer"/> still fits: it is still the offer, its
+    /// status is "available" or "checking" (a running check decides with its result, which withdraws the dialog when it
+    /// offers another manifest or none; closing it for every daily check would only flicker), the Player has not started
+    /// its install elsewhere, Silent is off, the copy is installed and the game is not running (a dialog must not stay
+    /// open over the game). A failed check withdraws it.</summary>
+    public bool Offers(long offer)
     {
         lock (_lock)
-            return _latest?.Version == version && _status is "available" or "checking" && _wanted is null
-                && !config().AutoInstallUpdates && installed();
+            return _latest is not null && offer == _offer && _status is "available" or "checking" && _wanted is null
+                && !config().AutoInstallUpdates && installed() && !gameRunning();
     }
 
     /// <summary>About once a minute: the daily check, a wanted install once the game has closed, and the question
@@ -199,17 +212,28 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
 
     void PromptIfDue()
     {
-        UpdatePrompt prompt;
+        UpdatePrompt? prompt = null;
+        var withdrawn = false;
         lock (_lock)
         {
-            if (_latest is null || _status != "available" || _busy || _wanted is not null || _notesLoading != 0) return;
-            if (_asking == _latest.Version || _declined.Contains(_latest.Version)) return;
-            if (config().AutoInstallUpdates || !installed() || gameRunning()) return;
-            _asking = _latest.Version;
-            prompt = new UpdatePrompt(updater.Current, _latest.Version, _notes, updater.ReleasePage(_latest.Version));
+            if (_asking is not null && gameRunning())
+            {
+                // The game started while the dialog was open (or before it opened): withdraw it, ask again after the game.
+                _asking = null;
+                withdrawn = true;
+            }
+            else if (_latest is not null && _status == "available" && !_busy && _wanted is null && _notesLoading == 0
+                && _asking is null && !_declined.Contains(_latest.Version)
+                && !config().AutoInstallUpdates && installed() && !gameRunning())
+            {
+                _asking = prompt = new UpdatePrompt(++_prompts, _offer, updater.Current, _latest.Version, _notes, updater.ReleasePage(_latest.Version));
+            }
         }
-        PromptRequested?.Invoke(prompt);
+        if (withdrawn) Changed?.Invoke(); // the tray closes the dialog (Offers is false while the game runs)
+        if (prompt is not null) PromptRequested?.Invoke(prompt);
     }
+
+    static string Describe(UpdateManifest manifest) => $"{manifest.Version} ({manifest.Installer}, SHA-256 {manifest.Sha256})";
 
     /// <summary>Follows the current Silent setting (under the lock): switched on, an offered update becomes wanted;
     /// switched off, a silent install not yet started is dropped. True when the status changed.</summary>
@@ -224,7 +248,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         }
         else if (silent && _wanted is null && !_busy && _latest is not null && _status == "available")
         {
-            _wanted = _latest.Version;
+            _wanted = _latest;
             _silentInstall = true;
         }
         return false;
@@ -237,14 +261,14 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         lock (_lock)
         {
             changed = FollowSilent();
-            if (_wanted is not null && _latest?.Version != _wanted)
+            if (_wanted is not null && _latest != _wanted)
             {
-                _wanted = null; // the offer changed (CheckAsync drops it too); never install another version
+                _wanted = null; // the offer changed (CheckAsync drops it too); never install another manifest
                 _silentInstall = false;
                 changed |= _status == "waitingForGame";
                 if (_status == "waitingForGame") _status = "available";
             }
-            if (_wanted is null || _busy || _latest is null) { }
+            if (_wanted is null || _busy) { }
             else if (gameRunning())
             {
                 changed |= _status != "waitingForGame";
@@ -252,7 +276,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             }
             else
             {
-                latest = _latest;
+                latest = _wanted; // the confirmed manifest; the download is checked against its SHA-256
                 _busy = true;
                 _status = "downloading";
                 changed = true;
@@ -273,7 +297,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
                     FollowSilent(); // Silent switched off during the download
                     // The game may have started during the download or the check: wait for its end again (the file is
                     // fetched again then).
-                    start = _wanted == latest.Version && !gameRunning();
+                    start = _wanted == latest && _latest == latest && !gameRunning();
                     if (start) _status = "installing";
                     else
                     {

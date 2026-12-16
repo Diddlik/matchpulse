@@ -31,6 +31,12 @@ public sealed class UpdateTests : IDisposable
 
     static string Sha(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
+    // The offer the settings page shows and sends back with "installUpdate".
+    static long Offer(UpdateService updates) => (long)updates.State()["offer"]!;
+
+    // The settings' Install button for what the page shows now.
+    static Task InstallShown(UpdateService updates) => updates.InstallAsync(Offer(updates));
+
     [Fact]
     public async Task Newer_release_is_found_from_latest_json()
     {
@@ -116,7 +122,7 @@ public sealed class UpdateTests : IDisposable
         Assert.Equal(("available", "0.2.0"), ((string?)updates.State()["status"], (string?)updates.State()["latest"]));
         Assert.Empty(_installs);
 
-        await updates.InstallAsync();
+        await InstallShown(updates);
         Assert.Single(_installs);
     }
 
@@ -128,7 +134,7 @@ public sealed class UpdateTests : IDisposable
         var updates = Service();
 
         await updates.CheckAsync();
-        await updates.InstallAsync();
+        await InstallShown(updates);
 
         Assert.Empty(_installs);
         Assert.False((bool)updates.State()["installable"]!);
@@ -202,7 +208,7 @@ public sealed class UpdateTests : IDisposable
         Assert.Equal(("available", "0.2.0"), ((string?)updates.State()["status"], (string?)updates.State()["latest"]));
         Assert.Empty(updates.State()["changelog"]!.AsArray());
 
-        await updates.InstallAsync();
+        await InstallShown(updates);
         Assert.Single(_installs);
     }
 
@@ -300,7 +306,7 @@ public sealed class UpdateTests : IDisposable
         Assert.Equal("available", (string?)updates.State()["status"]);
         Assert.Single(updates.State()["changelog"]!.AsArray());
         Assert.False((bool)updates.State()["changelogComplete"]!);
-        await updates.InstallAsync();
+        await InstallShown(updates);
         Assert.Single(_installs);
     }
 
@@ -425,7 +431,7 @@ public sealed class UpdateTests : IDisposable
         Assert.Equal("available", (string?)updates.State()["status"]);
         Assert.Empty(updates.State()["changelog"]!.AsArray());
 
-        await updates.InstallAsync();
+        await InstallShown(updates);
         Assert.Single(_installs);
     }
 
@@ -441,7 +447,7 @@ public sealed class UpdateTests : IDisposable
 
         Assert.Equal("available", (string?)updates.State()["status"]);
         Assert.Empty(updates.State()["changelog"]!.AsArray());
-        await updates.InstallAsync();
+        await InstallShown(updates);
         Assert.Single(_installs);
     }
 
@@ -455,7 +461,7 @@ public sealed class UpdateTests : IDisposable
 
         var check = updates.CheckAsync();
         await Until(() => (string?)updates.State()["status"] == "available");
-        await updates.InstallAsync(); // not held back by the notes
+        await InstallShown(updates); // not held back by the notes
         Assert.Single(_installs);
         Assert.False(check.IsCompleted);
 
@@ -579,18 +585,19 @@ public sealed class UpdateTests : IDisposable
         List<UpdatePrompt> prompts = [];
         var updates = Prompting(prompts);
 
-        await updates.CheckAsync();
-        updates.Later(new Version(0, 2, 0));
+        await updates.Tick();
+        updates.Later(Assert.Single(prompts));
         await updates.Tick();
         await updates.Tick();
-        Assert.Empty(prompts);
+        Assert.Single(prompts);
 
         _site.Latest("0.3.0", Sha(Installer));
         await updates.CheckAsync();
         await updates.Tick();
         await updates.Tick();
 
-        Assert.Equal(new Version(0, 3, 0), Assert.Single(prompts).Latest);
+        Assert.Equal(2, prompts.Count);
+        Assert.Equal(new Version(0, 3, 0), prompts[^1].Latest);
         Assert.Empty(_installs);
     }
 
@@ -636,8 +643,7 @@ public sealed class UpdateTests : IDisposable
         var updates = Prompting(prompts);
 
         await updates.Tick();
-        Assert.Single(prompts);
-        await updates.InstallAsync();
+        await updates.InstallAsync(Assert.Single(prompts).Offer); // Install in the dialog
         await updates.Tick();
 
         var installer = Assert.Single(_installs);
@@ -653,7 +659,7 @@ public sealed class UpdateTests : IDisposable
         var updates = Prompting(prompts);
 
         await updates.Tick();
-        await updates.InstallAsync();
+        await InstallShown(updates);
         await updates.Tick();
 
         Assert.Single(prompts);
@@ -669,7 +675,7 @@ public sealed class UpdateTests : IDisposable
         await updates.CheckAsync();
         var gate = _site.DownloadGate = new();
 
-        var install = updates.InstallAsync(new Version(0, 2, 0));
+        var install = InstallShown(updates);
         await Until(() => (string?)updates.State()["status"] == "downloading");
         _gameRunning = true;
         gate.SetResult();
@@ -692,21 +698,22 @@ public sealed class UpdateTests : IDisposable
         List<UpdatePrompt> prompts = [];
         var updates = Prompting(prompts);
         await updates.Tick(); // dialog for 0.2.0
+        var old = Assert.Single(prompts);
         _site.Latest("0.3.0", Sha(Installer));
         await updates.CheckAsync(); // "Check now" while that dialog is open
 
-        Assert.False(updates.Offers(new Version(0, 2, 0))); // the tray withdraws the 0.2.0 dialog
-        await updates.InstallAsync(new Version(0, 2, 0)); // a click that came first
+        Assert.False(updates.Offers(old.Offer)); // the tray withdraws the 0.2.0 dialog
+        await updates.InstallAsync(old.Offer); // a click that came first
         Assert.Empty(_installs);
 
         await updates.Tick();
         Assert.Equal(new Version(0, 3, 0), prompts[^1].Latest);
-        updates.Later(new Version(0, 2, 0)); // a late answer of the old dialog
-        updates.Deferred(new Version(0, 2, 0)); // or its withdrawal
+        updates.Later(old); // a late answer of the old dialog
+        updates.Deferred(old); // or its withdrawal
         await updates.Tick();
         Assert.Equal(2, prompts.Count); // 0.3.0 stays offered once
 
-        await updates.InstallAsync(new Version(0, 3, 0));
+        await updates.InstallAsync(prompts[^1].Offer);
         Assert.Equal($"{Base}/download/v0.3.0/MatchPulse-Setup-0.3.0.exe", _site.Requested[^1]);
         Assert.Single(_installs);
     }
@@ -721,7 +728,8 @@ public sealed class UpdateTests : IDisposable
         Assert.Single(prompts);
 
         _gameRunning = true; // the tray finds the game before it shows the dialog
-        updates.Deferred(new Version(0, 2, 0));
+        Assert.False(updates.CanShow(prompts[0]));
+        updates.Deferred(prompts[0]);
         await updates.Tick();
         Assert.Single(prompts);
 
@@ -776,10 +784,10 @@ public sealed class UpdateTests : IDisposable
         List<UpdatePrompt> prompts = [];
         var updates = Prompting(prompts);
         await updates.Tick();
-        Assert.Single(prompts);
+        var prompt = Assert.Single(prompts);
 
         _config = _config with { AutoInstallUpdates = true };
-        Assert.False(updates.Offers(new Version(0, 2, 0))); // the open dialog is withdrawn
+        Assert.False(updates.Offers(prompt.Offer)); // the open dialog is withdrawn
         await updates.Tick();
 
         Assert.Single(_installs);
@@ -832,12 +840,13 @@ public sealed class UpdateTests : IDisposable
         List<UpdatePrompt> prompts = [];
         var updates = Prompting(prompts);
         await updates.Tick();
-        Assert.True(updates.Offers(new Version(0, 2, 0)));
+        var prompt = Assert.Single(prompts);
+        Assert.True(updates.Offers(prompt.Offer));
 
         _gameRunning = true;
-        await updates.InstallAsync(); // the settings' button while the dialog is open
-        Assert.False(updates.Offers(new Version(0, 2, 0)));
-        await updates.InstallAsync(new Version(0, 2, 0)); // the dialog's Install as well
+        await InstallShown(updates); // the settings' button while the dialog is open
+        Assert.False(updates.Offers(prompt.Offer));
+        await updates.InstallAsync(prompt.Offer); // the dialog's Install as well
         _gameRunning = false;
         await updates.Tick();
 
@@ -853,7 +862,7 @@ public sealed class UpdateTests : IDisposable
         await updates.Tick(); // dialog for 0.2.0
 
         _gameRunning = true; // the game starts before the download
-        await updates.InstallAsync(new Version(0, 2, 0)); // Install in that dialog
+        await updates.InstallAsync(Assert.Single(prompts).Offer); // Install in that dialog
         Assert.Equal("waitingForGame", (string?)updates.State()["status"]);
 
         _site.Latest("0.3.0", Sha(Installer));
@@ -876,7 +885,7 @@ public sealed class UpdateTests : IDisposable
         _gameRunning = true;
         var updates = Service();
         await updates.CheckAsync();
-        await updates.InstallAsync(); // the settings' button for 0.2.0
+        await InstallShown(updates); // the settings' button for 0.2.0
 
         _site.Latest("0.3.0", Sha(Installer));
         await updates.CheckAsync();
@@ -906,7 +915,7 @@ public sealed class UpdateTests : IDisposable
         var updates = Service(gameRunning: () => _gameRunning || startGame && InstallerHeld());
         await updates.CheckAsync();
 
-        await updates.InstallAsync(new Version(0, 2, 0));
+        await InstallShown(updates);
 
         Assert.Empty(_installs);
         Assert.Equal("waitingForGame", (string?)updates.State()["status"]);
@@ -924,13 +933,13 @@ public sealed class UpdateTests : IDisposable
         List<UpdatePrompt> prompts = [];
         var updates = Prompting(prompts);
         await updates.Tick();
-        updates.Later(new Version(0, 2, 0)); // A put off
+        updates.Later(Assert.Single(prompts)); // A put off
 
         _site.Latest("0.3.0", Sha(Installer));
         await updates.CheckAsync();
         await updates.Tick(); // B asks
         Assert.Equal(new Version(0, 3, 0), prompts[^1].Latest);
-        updates.Deferred(new Version(0, 3, 0)); // the dialog for B is withdrawn: does not undo the Later for A
+        updates.Deferred(prompts[^1]); // the dialog for B is withdrawn: does not undo the Later for A
 
         _site.Latest("0.2.0", Sha(Installer)); // the channel offers A again (B pulled)
         await updates.CheckAsync();
@@ -953,42 +962,150 @@ public sealed class UpdateTests : IDisposable
         List<UpdatePrompt> prompts = [];
         var updates = Prompting(prompts);
         await updates.Tick();
-        Assert.True(updates.CanShow(new Version(0, 2, 0)));
+        var first = Assert.Single(prompts);
+        Assert.True(updates.CanShow(first));
 
         // A request that reaches the UI thread after another version was found may not replace anything.
         _site.Latest("0.3.0", Sha(Installer));
         await updates.CheckAsync();
-        Assert.False(updates.CanShow(new Version(0, 2, 0)));
-        Assert.False(updates.CanShow(new Version(0, 3, 0))); // not requested yet
+        Assert.False(updates.CanShow(first));
         await updates.Tick();
-        Assert.True(updates.CanShow(new Version(0, 3, 0)));
-        updates.Deferred(new Version(0, 2, 0)); // the stale request is dropped: the request for 0.3.0 stays
-        Assert.True(updates.CanShow(new Version(0, 3, 0)));
+        var second = prompts[^1];
+        Assert.Equal(new Version(0, 3, 0), second.Latest);
+        Assert.True(updates.CanShow(second));
+        updates.Deferred(first); // the stale request is dropped: the request for 0.3.0 stays
+        Assert.True(updates.CanShow(second));
 
         // While a check runs, a visible dialog stays, but no new one opens.
         var gate = _site.LatestGate = new();
         var check = updates.CheckAsync();
         await Until(() => (string?)updates.State()["status"] == "checking");
-        Assert.True(updates.Offers(new Version(0, 3, 0)));
-        Assert.False(updates.CanShow(new Version(0, 3, 0)));
+        Assert.True(updates.Offers(second.Offer));
+        Assert.False(updates.CanShow(second));
         gate.SetResult();
         await check.WaitAsync(TimeSpan.FromSeconds(10));
         _site.LatestGate = null;
-        Assert.True(updates.CanShow(new Version(0, 3, 0))); // same version: the request still stands
+        Assert.True(updates.CanShow(second)); // same manifest: the request still stands
 
         // A failed check withdraws a visible dialog and lets no new one open.
         _site.NoLatest();
         await updates.CheckAsync();
         Assert.Equal("error", (string?)updates.State()["status"]);
-        Assert.False(updates.Offers(new Version(0, 3, 0)));
-        Assert.False(updates.CanShow(new Version(0, 3, 0)));
+        Assert.False(updates.Offers(second.Offer));
+        Assert.False(updates.CanShow(second));
 
         // The game started before the UI thread got the request.
         _site.Latest("0.3.0", Sha(Installer));
         await updates.CheckAsync();
         _gameRunning = true;
-        Assert.False(updates.CanShow(new Version(0, 3, 0)));
+        Assert.False(updates.CanShow(second));
         Assert.Empty(_installs);
+    }
+
+    [Fact]
+    public async Task Changed_manifest_for_the_same_version_is_a_new_offer_and_drops_an_older_consent()
+    {
+        var other = Sha(Encoding.UTF8.GetBytes("another build"));
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick();
+        var shown = Assert.Single(prompts);
+        Assert.Equal(shown.Offer, Offer(updates));
+
+        await updates.CheckAsync(); // the same manifest again: the same offer, the dialog stays
+        Assert.Equal(shown.Offer, Offer(updates));
+        Assert.True(updates.Offers(shown.Offer));
+
+        // Same version, another SHA-256: the visible dialog and a click on it (or on the page) no longer count.
+        _site.Latest("0.2.0", other);
+        await updates.CheckAsync();
+        Assert.NotEqual(shown.Offer, Offer(updates));
+        Assert.False(updates.Offers(shown.Offer));
+        Assert.False(updates.CanShow(shown));
+        await updates.InstallAsync(shown.Offer);
+        Assert.DoesNotContain(_site.Requested, u => u.Contains("/download/v"));
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        await updates.Tick(); // asks again for the new offer (0.2.0 was not put off)
+        Assert.Equal(2, prompts.Count);
+        Assert.Equal(Offer(updates), prompts[^1].Offer);
+
+        // Consent given while the game runs, then the same version with another installer name: dropped.
+        _gameRunning = true;
+        await updates.InstallAsync(prompts[^1].Offer);
+        Assert.Equal("waitingForGame", (string?)updates.State()["status"]);
+        _site.Latest("0.2.0", Sha(Installer), "MatchPulse-Setup-0.2.0-r2.exe");
+        await updates.CheckAsync();
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        _gameRunning = false;
+        await updates.Tick();
+        Assert.Empty(_installs);
+        Assert.DoesNotContain(_site.Requested, u => u.Contains("/download/v"));
+        Assert.Equal(3, prompts.Count);
+
+        // Only the consent for the offer of now installs, and the installer of that manifest.
+        await updates.InstallAsync(prompts[^1].Offer);
+        Assert.Equal($"{Base}/download/v0.2.0/MatchPulse-Setup-0.2.0-r2.exe", _site.Requested[^1]);
+        Assert.Equal(Installer, File.ReadAllBytes(Assert.Single(_installs)));
+    }
+
+    [Fact]
+    public async Task Game_started_while_the_dialog_is_open_withdraws_it_and_asks_again_after_the_game()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<string> events = [];
+        var updates = Service();
+        updates.PromptRequested += p => events.Add($"prompt {p.Id}");
+        updates.Changed += () => events.Add("changed");
+        await updates.Tick();
+        var open = Assert.Single(events, e => e.StartsWith("prompt"));
+        var shown = (long)updates.State()["offer"]!;
+        Assert.True(updates.Offers(shown));
+
+        _gameRunning = true; // the game starts while the dialog is open
+        Assert.False(updates.Offers(shown)); // the tray closes it at the Game Watcher's report
+        events.Clear();
+        await updates.Tick(); // also the next tick withdraws the request, if the tray has not yet
+        Assert.Equal(new[] { "changed" }, events);
+        await updates.Tick();
+        Assert.Equal(new[] { "changed" }, events); // once
+
+        _gameRunning = false;
+        await updates.Tick();
+        var again = Assert.Single(events, e => e.StartsWith("prompt"));
+        Assert.NotEqual(open, again); // a new request, for the same offer
+        Assert.Equal(shown, Offer(updates));
+        Assert.True(updates.Offers(shown));
+        Assert.Empty(_installs);
+    }
+
+    [Fact]
+    public async Task Late_dialog_request_with_older_release_notes_is_not_shown_and_asks_again_with_the_new_ones()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = """[ { "tag_name": "v0.3.0", "body": "old text" } ]""";
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+        await updates.Tick();
+        var queued = Assert.Single(prompts); // not yet on the UI thread
+        Assert.Equal("old text", Assert.Single(queued.Notes.Notes).Body);
+
+        // "Check now" for the same version: the notes load again, the queued request waits.
+        _site.Notes = """[ { "tag_name": "v0.3.0", "body": "edited text" } ]""";
+        var gate = _site.NotesGate = new();
+        var check = updates.CheckAsync();
+        await Until(() => { lock (_site.Requested) return _site.Requested.Count(u => u == FirstPage) == 2; });
+        Assert.False(updates.CanShow(queued)); // the notes still load
+        Assert.True(updates.Offers(queued.Offer)); // a dialog already visible would stay
+        gate.SetResult();
+        await check.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(updates.CanShow(queued)); // newer notes than the request carries
+
+        updates.Deferred(queued); // what the tray does with it
+        await updates.Tick();
+        Assert.Equal(2, prompts.Count);
+        Assert.Equal("edited text", Assert.Single(prompts[^1].Notes.Notes).Body);
+        Assert.True(updates.CanShow(prompts[^1]));
     }
 
     static async Task Until(Func<bool> condition)
@@ -1026,8 +1143,8 @@ public sealed class UpdateTests : IDisposable
         /// <summary>latest.json answers 404 (the check fails).</summary>
         public void NoLatest() => _latest = null;
 
-        public void Latest(string version, string sha) =>
-            _latest = $$"""{ "version": "{{version}}", "installer": "MatchPulse-Setup-{{version}}.exe", "sha256": "{{sha.ToUpperInvariant()}}" }""";
+        public void Latest(string version, string sha, string? installer = null) =>
+            _latest = $$"""{ "version": "{{version}}", "installer": "{{installer ?? $"MatchPulse-Setup-{version}.exe"}}", "sha256": "{{sha.ToUpperInvariant()}}" }""";
 
         /// <summary>API pages that answer like a used-up rate limit (403).</summary>
         public HashSet<string> LimitedPages { get; } = [];

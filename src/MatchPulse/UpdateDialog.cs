@@ -13,22 +13,23 @@ enum UpdateChoice { Later, Install, Withdrawn }
 /// The changelog dialog for an offered update (see <see cref="UpdateService.PromptRequested"/>): the versions, the release
 /// notes as plain text (they are untrusted markdown and never rendered as HTML), a link to the release page, and
 /// Install / Later. It is shown modeless (<see cref="Form.Show()"/>), where button DialogResults do not close a form, so
-/// both buttons set <see cref="Choice"/> and call <see cref="Form.Close"/> themselves. Form.ProcessDialogKey (modal or
-/// not) turns Enter into a click on the focused button, else on Install (AcceptButton), and Escape into a click on Later
-/// (CancelButton), so keys go through the same Click handlers; the window's close box leaves the choice at
-/// Later. Only the Install button gives <see cref="UpdateChoice.Install"/>. <see cref="Withdraw"/> closes it without an
-/// answer. Never topmost: it only appears while the game is not running.
+/// both buttons set <see cref="Choice"/> and call <see cref="Form.Close"/> themselves. There is no AcceptButton and the
+/// dialog opens with the focus on the release notes (read-only), so an Enter already on its way (a window that opened
+/// unexpectedly) does nothing: Install needs a click or Tab to it first. Escape clicks Later (CancelButton) and the
+/// window's close box leaves the choice at Later. Only the Install button gives <see cref="UpdateChoice.Install"/>.
+/// <see cref="Withdraw"/> closes it without an answer. Never topmost: it only appears while the game is not running,
+/// and the tray withdraws it when the game starts.
 /// </summary>
 sealed class UpdateDialog : Form
 {
-    /// <summary>The offered version this dialog asks about.</summary>
-    public Version Version { get; }
+    /// <summary>The request this dialog shows; its answer goes back with it.</summary>
+    public UpdatePrompt Prompt { get; }
 
     /// <summary>The answer, read when the dialog has closed.</summary>
     public UpdateChoice Choice { get; private set; } = UpdateChoice.Later;
 
     /// <summary>Closes the dialog without an answer: the offer no longer fits (a newer version, Silent switched on, the
-    /// install started from the settings).</summary>
+    /// install started from the settings, the game started).</summary>
     public void Withdraw()
     {
         Choice = UpdateChoice.Withdrawn;
@@ -37,7 +38,7 @@ sealed class UpdateDialog : Form
 
     public UpdateDialog(UpdatePrompt prompt, string language, Icon icon)
     {
-        Version = prompt.Latest;
+        Prompt = prompt;
         string T(string key) => Ui.T(language, key);
         Text = T("UpdateTitle");
         Icon = icon;
@@ -95,8 +96,7 @@ sealed class UpdateDialog : Form
         var later = new Button { Text = T("UpdateLater"), AutoSize = true, MinimumSize = new Size(100, 0) };
         install.Click += (_, _) => { Choice = UpdateChoice.Install; Close(); };
         later.Click += (_, _) => { Choice = UpdateChoice.Later; Close(); };
-        AcceptButton = install;
-        CancelButton = later;
+        CancelButton = later; // no AcceptButton: Enter never installs unless Install itself has the focus
 
         var buttons = new FlowLayoutPanel
         {
@@ -119,7 +119,19 @@ sealed class UpdateDialog : Form
         Controls.Add(hint);
         Controls.Add(bottom);
         Controls.Add(versions);
-        Shown += (_, _) => install.Focus();
+        // Tab order: notes, Later, Install, link; the notes get the focus without selecting their text.
+        notes.TabIndex = 0;
+        bottom.TabIndex = 1;
+        buttons.TabIndex = 0;
+        later.TabIndex = 0;
+        install.TabIndex = 1;
+        link.TabIndex = 2;
+        ActiveControl = notes;
+        Shown += (_, _) =>
+        {
+            notes.Focus();
+            notes.Select(0, 0);
+        };
     }
 
     /// <summary>The release notes as plain text, newest first; the markdown is shown as written.</summary>
