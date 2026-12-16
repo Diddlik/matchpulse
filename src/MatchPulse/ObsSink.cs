@@ -126,6 +126,8 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                 if (superseded?.MatchId is { } oldMatch)
                 {
                     _recording.CloseMatch(oldMatch);
+                    // The next start supplies the boundary time and the old start supplies the match metadata.
+                    // The detector supplied no final result or kill count for this match.
                     var ended = new GameEvent("match_ended", oldMatch, e.Sequence, e.OccurredAt,
                         new Dictionary<string, string>(superseded.Data)
                         {
@@ -415,6 +417,8 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     void FinishReplays(GameEvent ended, ObsOutcomeRule outcome)
     {
         var matchId = ended.MatchId!;
+        // This path uses the existing media operations: build a highlight and recycle replays.
+        // Moving replay or highlight files is outside these operations.
         var build = settings.BuildsHighlight(outcome);
         var deleteReplays = outcome.Replays.Action == "delete"
             || build && settings.DeleteReplaysAfterExport && outcome.Replays.InheritExportCleanup;
