@@ -665,6 +665,36 @@ public sealed class UpdateTests : IDisposable
         Assert.Single(prompts);
         Assert.Empty(_installs);
         Assert.Equal("error", (string?)updates.State()["status"]);
+
+        await updates.CheckAsync(); // the same version found again: no second dialog
+        await updates.Tick();
+        Assert.Single(prompts);
+        Assert.Empty(_installs);
+    }
+
+    [Fact]
+    public async Task Failed_install_from_the_prompt_does_not_bring_the_prompt_back_but_settings_can_retry()
+    {
+        _site.Latest("0.2.0", Sha(Installer));
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        await updates.Tick();
+        _site.DownloadFails = true;
+        await updates.InstallAsync(Assert.Single(prompts).Offer); // Install in the dialog; the download breaks off
+        Assert.Equal("error", (string?)updates.State()["status"]);
+        Assert.Empty(_installs);
+
+        await updates.CheckAsync(); // "Check now" finds the same version again
+        Assert.Equal("available", (string?)updates.State()["status"]);
+        await updates.Tick();
+        await updates.Tick();
+        Assert.Single(prompts); // the Player already answered this version
+
+        _site.DownloadFails = false;
+        await InstallShown(updates); // the settings' Install button still tries again
+        Assert.Equal(Installer, File.ReadAllBytes(Assert.Single(_installs)));
+        Assert.Single(prompts);
     }
 
     [Fact]
@@ -1127,6 +1157,9 @@ public sealed class UpdateTests : IDisposable
         public TaskCompletionSource? DownloadGate { get; set; }
         public List<string> Requested { get; } = [];
 
+        /// <summary>The installer download breaks off (like a lost connection).</summary>
+        public bool DownloadFails { get; set; }
+
         /// <summary>The first page of the release notes; null: 404.</summary>
         public string? Notes
         {
@@ -1172,6 +1205,7 @@ public sealed class UpdateTests : IDisposable
             }
             if (!url.Contains("/download/v")) return new(HttpStatusCode.NotFound);
             if (DownloadGate is { } downloadGate) await downloadGate.Task.WaitAsync(cancellationToken);
+            if (DownloadFails) throw new HttpRequestException("connection lost");
             return new(HttpStatusCode.OK) { Content = new ByteArrayContent(Installer) };
         }
     }
