@@ -691,7 +691,10 @@
   const huSelect = (chg, r, value, list, label) => `<select class="select" aria-label="${esc(t(label))}" data-change="${chg}" data-id="${esc(r.id)}">${
     (value && !list.some((x) => x.id === value) ? [{ id: value, name: value }] : !value ? [{ id: '', name: '–' }] : []).concat(list)
       .map((x) => `<option value="${esc(x.id)}" ${x.id === value ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`;
-  const savePlug = (p) => { S.plugins = S.plugins.map((x) => (x.id === p.id ? p : x)); B.send('savePlugin', p); };
+  const savePlug = (p) => {
+    S.plugins = S.plugins.map((x) => (x.id === p.id ? p : x));
+    B.send('savePlugin', p.id === 'obs' ? { ...p, editLegacyObs: true } : p);
+  };
   // The ffmpeg notice: asked for when the plugins page opens with the highlight video on.
   const checkFfmpeg = () => { const o = S.plugins.find((x) => x.id === 'obs'); if (S.page === 'plugins' && o && o.config.highlightReel) B.send('checkFfmpeg'); };
   const editPlug = (fn, id) => { const p = clone(id ? S.plugins.find((x) => x.id === id) : curPlug()); fn(p); savePlug(p); };

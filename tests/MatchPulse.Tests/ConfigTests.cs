@@ -209,7 +209,7 @@ public class ConfigTests
         var saved = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(_path))!["obs"]!.AsObject();
         var obs = Config.Load(_path).Obs;
 
-        Assert.Empty(ObsMigration.LegacyKeys.Where(saved.ContainsKey));
+        Assert.DoesNotContain(ObsMigration.LegacyKeys, saved.ContainsKey);
         Assert.All(["recording", "replays", "highlight", "outcomes", "replayTriggers", "deleteReplaysAfterExport"], key => Assert.True(saved.ContainsKey(key), key));
         Assert.DoesNotContain(saved["rules"]!.AsArray(), r => (string?)r!["action"] == "save_replay");
 
@@ -221,8 +221,7 @@ public class ConfigTests
         Assert.Equal(new ObsOutcome("obs", Shortcut: "Ctrl+Alt+F9"), obs.Victory);
         Assert.Equal(new ObsOutcome("matchpulse", "move", "3+ Kills"), obs.Kills);
         Assert.Equal(new ObsOutcome("matchpulse", "delete", DeleteRecording: true, DeleteReplays: false, DeleteHighlight: true), obs.Otherwise);
-        // The duplicate r3 ran after r2: r1, which stands for it, does too.
-        Assert.Equal(["r2", "r1", "r4"], obs.Rules.Select(r => r.Id));
+        Assert.Equal(["r1", "r2", "r4"], obs.Rules.Select(r => r.Id));
         Assert.Equal((true, "redsec", true, true), (obs.RecordMatches, obs.RecordGames, obs.HighlightReel, obs.DeleteReplays));
         // "delete replays" stays the cleanup after the highlight video: no Outcome deletes replays itself.
         Assert.All(obs.Outcomes, o => Assert.Equal("keep", o.Replays.Action));
@@ -258,6 +257,22 @@ public class ConfigTests
     }
 
     [Fact]
+    public void Reused_legacy_rule_ids_do_not_change_execution_order()
+    {
+        WriteConfig("""
+            { "webhooks": [], "obs": { "rules": [
+              { "id": "r1", "event": "kill", "action": "start_replay_buffer" },
+              { "id": "r1", "event": "kill", "action": "save_replay" }] } }
+            """);
+
+        Config.Load(_path).Save(_path);
+        var rules = Config.Load(_path).Obs.Rules;
+
+        Assert.Equal(["start_replay_buffer", "save_replay"], rules.Select(r => r.Action));
+        Assert.NotEqual(rules[0].Id, rules[1].Id);
+    }
+
+    [Fact]
     public void Old_OBS_Outcome_without_shortcut_still_lets_OBS_end_the_recording()
     {
         WriteConfig("""{ "webhooks": [], "obs": { "kills": { "handler": "obs", "fileAction": "move", "folder": "X", "shortcut": "" } } }""");
@@ -286,6 +301,14 @@ public class ConfigTests
     }
 
     [Fact]
+    public void Explicit_deletion_takes_precedence_over_a_move_in_the_legacy_view()
+    {
+        var outcome = new ObsOutcomeRule("otherwise", 4, new("move", "Other"), new("delete"));
+
+        Assert.Equal(new ObsOutcome(FileAction: "delete", DeleteRecording: false, DeleteReplays: true), outcome.ToLegacy());
+    }
+
+    [Fact]
     public void Old_Outcomes_become_rules_per_medium_and_defeat_and_no_end_keep_everything()
     {
         WriteConfig("""
@@ -304,14 +327,22 @@ public class ConfigTests
     }
 
     [Fact]
-    public void Replays_deleted_after_the_old_highlight_video_are_deleted_by_each_Outcome_that_builds_one()
+    public void Old_export_cleanup_leaves_keep_outcomes_and_explicit_replay_deletes_intact()
     {
-        WriteConfig("""{ "webhooks": [], "obs": { "highlightReel": true, "deleteReplays": true, "kills": { "fileAction": "delete", "deleteHighlight": true } } }""");
+        WriteConfig("""
+            { "webhooks": [], "obs": { "highlightReel": true, "deleteReplays": true,
+              "victory": { "handler": "obs" },
+              "kills": { "fileAction": "delete", "deleteRecording": false, "deleteReplays": true } } }
+            """);
 
+        Config.Load(_path).Save(_path);
         var obs = Config.Load(_path).Obs;
 
-        Assert.All(obs.Outcomes.Where(o => o.Condition != "kills"), o => Assert.Equal("delete", o.Replays.Action));
-        Assert.Equal("keep", obs.OutcomeRule("kills")!.Replays.Action);
+        Assert.True(obs.DeleteReplaysAfterExport);
+        Assert.All(obs.Outcomes.Where(o => o.Condition != "kills"), o =>
+            Assert.All(o.Media, medium => Assert.Equal("keep", medium.Action.Action)));
+        Assert.Equal(new ObsOutcome("obs"), obs.Victory);
+        Assert.True(obs.Kills.DeleteReplays);
     }
 
     const string ValidOutcomes = """[{ "condition": "victory", "priority": 1 }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""";
@@ -330,6 +361,7 @@ public class ConfigTests
     [Theory]
     [InlineData("""[{ "condition": "victory", "priority": 1 }, { "condition": "otherwise", "priority": 1 }, { "condition": "no_end", "priority": 3 }]""", "same priority")]
     [InlineData("""[{ "condition": "otherwise", "priority": 1 }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""", "more than one OBS outcome 'otherwise'")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 1 }, { "condition": "no_end", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""", "more than one OBS outcome 'no_end'")]
     [InlineData("""[{ "condition": "otherwise", "priority": 1 }]""", "'no_end' is missing")]
     [InlineData("""[{ "condition": "no_end", "priority": 1 }]""", "'otherwise' is missing")]
     [InlineData("""[{ "condition": "draw", "priority": 4 }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""", "'draw' is unknown")]
@@ -359,19 +391,21 @@ public class ConfigTests
         Assert.Throws<InvalidDataException>(() => Config.Load(_path));
     }
 
-    [Fact]
-    public void Outcome_that_keeps_the_replays_deleted_after_the_highlight_video_is_rejected_naming_outcome_and_medium()
+    [Theory]
+    [InlineData("keep")]
+    [InlineData("move")]
+    public void Outcome_that_retains_replays_deleted_after_export_is_rejected_naming_outcome_and_medium(string action)
     {
         WriteConfig($$"""
             { "webhooks": [], "obs": { "highlight": { "enabled": true }, "deleteReplaysAfterExport": true, "outcomes": [
               { "condition": "victory", "priority": 1, "replays": { "action": "delete" } },
-              { "condition": "otherwise", "priority": 2, "replays": { "action": "move", "folder": "Kept" } },
+              { "condition": "otherwise", "priority": 2, "replays": { "action": "{{action}}", "folder": "Kept" } },
               { "condition": "no_end", "priority": 3, "highlight": { "action": "delete" } } ] } }
             """);
 
         var message = Assert.Throws<InvalidDataException>(() => Config.Load(_path)).Message;
 
-        Assert.Contains("OBS outcome 'otherwise': replays are set to move", message);
+        Assert.Contains($"OBS outcome 'otherwise': replays are set to {action}", message);
         Assert.Contains("delete replays after the highlight video", message);
     }
 }

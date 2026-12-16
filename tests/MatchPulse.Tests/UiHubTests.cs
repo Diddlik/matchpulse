@@ -367,7 +367,8 @@ public sealed class UiHubTests : IDisposable
     [Fact]
     public void Old_settings_window_switching_off_delete_replays_of_a_migrated_config_ends_that_cleanup()
     {
-        var path = Path.Combine(Path.GetTempPath(), $"matchpulse-{Guid.NewGuid():N}.json");
+        Directory.CreateDirectory(_data);
+        var path = Path.Combine(_data, "legacy.json");
         File.WriteAllText(path, """
             { "webhooks": [], "obs": { "highlightReel": true, "deleteReplays": true,
               "kills": { "fileAction": "delete", "deleteRecording": false, "deleteReplays": true } } }
@@ -384,6 +385,42 @@ public sealed class UiHubTests : IDisposable
         Assert.False(_config.Obs.Otherwise.DeletesMedia);
         // A replay delete the Outcome asked for itself goes on.
         Assert.Equal(new ObsOutcome("matchpulse", "delete", DeleteRecording: false, DeleteReplays: true), _config.Obs.Kills);
+    }
+
+    [Fact]
+    public void Successive_web_edits_preserve_earlier_edits_and_new_schema_settings()
+    {
+        _config = _config with { Obs = new ObsSettings { Replays = new(true, "redsec") } };
+        var plugin = ObsSnapshotPayload();
+        plugin["editLegacyObs"] = true;
+        var config = plugin["config"]!;
+        config["recordMatches"] = true;
+        SaveObs(plugin.DeepClone().AsObject());
+
+        // app.js keeps the legacy edits locally and sends the original new fields again.
+        Assert.False((bool?)config["recording"]!["enabled"]);
+        config["highlightReel"] = true;
+        config["deleteReplays"] = true;
+        SaveObs(plugin);
+
+        Assert.True(_config.Obs.RecordMatches);
+        Assert.True(_config.Obs.Highlight.Enabled);
+        Assert.True(_config.Obs.DeleteReplaysAfterExport);
+        Assert.Equal(new ObsMedia(true, "redsec"), _config.Obs.Replays);
+    }
+
+    [Fact]
+    public void Web_edit_can_add_an_optional_outcome_when_its_default_priority_is_already_used()
+    {
+        _config = _config with { Obs = new ObsSettings { Outcomes = [new("otherwise", 1), new("no_end", 2)] } };
+        var plugin = ObsSnapshotPayload();
+        plugin["editLegacyObs"] = true;
+        plugin["config"]!["victory"]!["fileAction"] = "delete";
+
+        SaveObs(plugin);
+
+        Assert.Equal(3, _config.Obs.OutcomeRule("victory")!.Priority);
+        Assert.Equal(new ObsOutcome(FileAction: "delete"), _config.Obs.Victory);
     }
 
     [Fact]

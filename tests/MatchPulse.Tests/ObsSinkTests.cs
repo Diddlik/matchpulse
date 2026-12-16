@@ -256,6 +256,20 @@ public sealed class ObsSinkTests : IDisposable
         Assert.Equal("Highlight", (string?)_obs.Requests[1].Data!["sceneName"]);
     }
 
+    [Fact]
+    public async Task Migrated_rule_starts_the_replay_buffer_before_saving()
+    {
+        var plugin = JsonNode.Parse($$"""
+            {"id":"obs","enabled":true,"config":{"host":"127.0.0.1","port":{{_obs.Port}},"password":"secret"},
+             "rules":[{"id":"start","event":"kill","action":"start_replay_buffer"},{"id":"save","event":"kill","action":"save_replay"}]}
+            """)!.AsObject();
+        await using var sink = new ObsSink(UiHub.ObsFrom(plugin));
+
+        await sink.SendAsync(Event("kill"), default);
+
+        Assert.Equal(["StartReplayBuffer", "SaveReplayBuffer"], _obs.Requests.Select(r => r.Type));
+    }
+
     [Theory]
     [InlineData("victory", "redsec", 1)]
     [InlineData("victory", "multiplayer", 0)]
@@ -725,7 +739,11 @@ public sealed class ObsSinkTests : IDisposable
     public async Task Outcome_handled_by_OBS_presses_its_shortcut_and_leaves_the_recording_running(bool recordMatches)
     {
         var pressed = new List<string>();
-        var settings = Settings() with { RecordMatches = recordMatches, Victory = new("obs", Shortcut: "Ctrl+Alt+F9"), Otherwise = new("obs", Shortcut: "Ctrl+Alt+F10") };
+        var settings = Settings() with
+        {
+            Recording = new(recordMatches),
+            Outcomes = [new("victory", 1, Shortcut: "Ctrl+Alt+F9"), new("otherwise", 4, Shortcut: "Ctrl+Alt+F10"), new("no_end", 5)],
+        };
         var sink = new ObsSink(settings, press: pressed.Add);
 
         await sink.SendAsync(Started("m1", "redsec"), default);
