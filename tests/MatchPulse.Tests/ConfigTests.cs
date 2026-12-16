@@ -371,6 +371,7 @@ public class ConfigTests
     [InlineData("""[{ "condition": "draw", "priority": 4 }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""", "'draw' is unknown")]
     [InlineData("""[{ "condition": "otherwise", "priority": 2, "replays": { "action": "copy" } }, { "condition": "no_end", "priority": 3 }]""", "replays action 'copy' is unknown")]
     [InlineData("""[{ "condition": "otherwise", "priority": 2, "recording": { "action": "move", "folder": " " } }, { "condition": "no_end", "priority": 3 }]""", "moving the recording")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 2, "recording": { "action": "move", "folder": "Bad?Folder" } }, { "condition": "no_end", "priority": 3 }]""", "moving the recording")]
     [InlineData("""[{ "condition": "otherwise", "priority": 2, "highlight": { "action": "move", "folder": "C:x" } }, { "condition": "no_end", "priority": 3 }]""", "moving the highlight")]
     [InlineData("""[{ "condition": "otherwise", "priority": 2, "shortcut": "Ctrl+Banana" }, { "condition": "no_end", "priority": 3 }]""", "shortcut")]
     [InlineData("""[{ "condition": "otherwise", "priority": 2, "shortcut": "Ctrl+Alt+F9", "recording": { "action": "delete" } }, { "condition": "no_end", "priority": 3 }]""", "OBS ends the recording")]
@@ -382,7 +383,6 @@ public class ConfigTests
     }
 
     [Theory]
-    [InlineData("""{ "killThreshold": 100 }""")]
     [InlineData("""{ "recording": { "enabled": true, "games": "battlefield" } }""")]
     [InlineData("""{ "replayTriggers": [{ "id": "t1", "event": "jump" }] }""")]
     [InlineData("""{ "replayTriggers": [{ "id": "t1", "event": "kill", "delaySeconds": 61 }] }""")]
@@ -393,6 +393,16 @@ public class ConfigTests
         WriteConfig($$"""{ "webhooks": [], "obs": {{obs.ToJsonString()}} }""");
 
         Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+    }
+
+    [Fact]
+    public void Kill_threshold_is_validated_when_the_kills_outcome_exists()
+    {
+        WriteConfig($$"""{ "webhooks": [], "obs": { "killThreshold": 100, "outcomes": {{ValidOutcomes}} } }""");
+        var config = Config.Load(_path);
+        var withKills = config with { Obs = config.Obs with { Outcomes = config.Obs.WithOutcome(new("kills", 4)) } };
+
+        Assert.Contains("1 to 99 Kills", Assert.Throws<InvalidDataException>(() => withKills.Save(_path)).Message);
     }
 
     [Theory]

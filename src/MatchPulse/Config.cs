@@ -152,7 +152,8 @@ public sealed record Config(
         foreach (var (name, media) in new[] { ("recording", obs.Recording), ("replays", obs.Replays), ("highlight", obs.Highlight) })
             if (!ObsSettings.Games.Contains(media.Games))
                 throw new InvalidDataException($"{path}: the OBS {name} games must be redsec, multiplayer or both.");
-        if (obs.KillThreshold is < 1 or > 99) throw new InvalidDataException($"{path}: the OBS Kills Outcome needs 1 to 99 Kills.");
+        if (obs.OutcomeRule("kills") is not null && obs.KillThreshold is (< 1 or > 99))
+            throw new InvalidDataException($"{path}: the OBS Kills Outcome needs 1 to 99 Kills.");
         if (obs.VictorySeconds is < 0 or > 120) throw new InvalidDataException($"{path}: the OBS recording can go on for 0 to 120 seconds after a Victory.");
 
         if (obs.Outcomes.Any(o => o is null)) throw new InvalidDataException($"{path}: an OBS outcome is empty.");
@@ -194,7 +195,9 @@ public sealed record Config(
     {
         if (string.IsNullOrWhiteSpace(folder) || folder.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return false;
         var root = Path.GetPathRoot(folder) ?? "";
-        return root == "" || Path.IsPathFullyQualified(folder);
+        return (root == "" || Path.IsPathFullyQualified(folder))
+            && folder[root.Length..].Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .All(part => part.IndexOfAny(Path.GetInvalidFileNameChars()) < 0);
     }
 }
 
@@ -367,7 +370,7 @@ public sealed record ObsSettings
     public ObsOutcome LegacyOutcome(string condition) => OutcomeRule(condition)?.ToLegacy() ?? new();
 
     internal IReadOnlyList<ObsOutcomeRule> WithLegacy(string condition, ObsOutcome? outcome, bool resolveDefaultFolder = false,
-        bool preserveUneditedMedia = false, ObsOutcome? shownOutcome = null)
+        bool preserveUneditedMedia = false, ObsOutcome? shownOutcome = null, bool recordingFolderPatched = false)
     {
         var existing = OutcomeRule(condition);
         var priority = existing?.Priority ?? ObsOutcomeRule.DefaultPriority(condition);
@@ -387,15 +390,16 @@ public sealed record ObsSettings
             var shown = ObsOutcomeRule.FromLegacy(condition, priority, shownLegacy);
             // The old UI shows a folder for the recording only (kept in its copy whatever the file action), none for replays and the
             // highlight video. A medium whose action alone changed keeps its saved folder, so switching back to move finds it again.
-            var recordingFolderEdited = (outcome?.Folder ?? "") != (shownLegacy.Folder ?? "");
+            var recordingFolderEdited = recordingFolderPatched || (outcome?.Folder ?? "") != (shownLegacy.Folder ?? "");
             static ObsMediaAction Edited(ObsMediaAction edited, ObsMediaAction shownMedia, ObsMediaAction saved, ObsMediaAction result, bool folderEdited) =>
                 edited == shownMedia ? saved : folderEdited ? result : result with { Folder = saved.Folder };
             // Switching to OBS makes all media keep (with their folders). An inherited replay keep still allows export cleanup.
             var switchingToObs = !existing.HandledByObs && rule.HandledByObs;
             rule = rule with
             {
-                Recording = switchingToObs ? rule.Recording with { Folder = existing.Recording.Folder }
-                    : Edited(rule.Recording, shown.Recording, existing.Recording, rule.Recording, recordingFolderEdited),
+                Recording = new(
+                    switchingToObs || rule.Recording.Action != shown.Recording.Action ? rule.Recording.Action : existing.Recording.Action,
+                    recordingFolderEdited ? outcome?.Folder ?? "" : existing.Recording.Folder),
                 Replays = switchingToObs
                     ? rule.Replays with { Folder = existing.Replays.Folder, InheritExportCleanup = rule.Replays.InheritExportCleanup || existing.Replays.InheritExportCleanup }
                     : Edited(legacyReplays, shown.Replays, existing.Replays, rule.Replays, false),
@@ -404,7 +408,7 @@ public sealed record ObsSettings
             };
         }
         // JSON migration freezes the old folder name. Legacy with-expressions can still set KillThreshold after Kills.
-        if (resolveDefaultFolder && rule.Recording.Action == "move" && string.IsNullOrWhiteSpace(rule.Recording.Folder))
+        if (resolveDefaultFolder && !recordingFolderPatched && rule.Recording.Action == "move" && string.IsNullOrWhiteSpace(rule.Recording.Folder))
             rule = rule with
             {
                 Recording = new("move", condition switch { "victory" => "Victory", "kills" => $"{KillThreshold}+ Kills", _ => "Other" }),
@@ -544,7 +548,7 @@ public static class ObsMigration
     /// <paramref name="current"/>. A client sending the new schema alone can supply its action rules and replay triggers independently.</summary>
     /// <param name="shownOutcomes">For a legacy Outcome edited in a window whose copy may be older than <paramref name="current"/>:
     /// the Outcome as that window showed it before the edit, so only the media changed in it are replaced.</param>
-    public static ObsSettings Read(JsonObject obs, ObsSettings? current = null, JsonObject? shownOutcomes = null)
+    public static ObsSettings Read(JsonObject obs, ObsSettings? current = null, JsonObject? shownOutcomes = null, bool editLegacyRules = false)
     {
         var legacy = LegacyKeys.Where(obs.ContainsKey).ToList();
         var clean = obs.DeepClone().AsObject();
@@ -567,20 +571,29 @@ public static class ObsMigration
             settings = settings with { HighlightReel = reel };
         foreach (var condition in new[] { "victory", "kills", "otherwise" }.Where(obs.ContainsKey))
         {
-            var outcome = LegacyOutcome(condition, obs[condition]);
+            var node = obs[condition];
+            // Legacy outcomes share a single fileAction. A partial edit of the recording folder
+            // still applies when that view reports "delete" for a different medium.
+            var recordingFolderPatched = node is JsonObject patch && patch.ContainsKey("folder") && !patch.ContainsKey("fileAction");
+            var outcome = LegacyOutcome(condition, node, current?.LegacyOutcome(condition));
             var shown = shownOutcomes?[condition] is { } shownNode ? LegacyOutcome(condition, shownNode) : current?.LegacyOutcome(condition);
-            if (!hasOutcomes || current is not null && outcome != shown
+            if (!hasOutcomes || current is not null && (outcome != shown || recordingFolderPatched)
                 && settings.OutcomeRule(condition) == current.OutcomeRule(condition))
                 settings = settings with { Outcomes = settings.WithLegacy(condition, outcome, resolveDefaultFolder: true,
-                    preserveUneditedMedia: hasOutcomes, shownOutcome: shown) };
+                    preserveUneditedMedia: hasOutcomes, shownOutcome: shown, recordingFolderPatched: current is not null && recordingFolderPatched) };
         }
         if (obs.ContainsKey("deleteReplays") && Get<bool>(obs, "deleteReplays") is var deleteReplays
             && UseLegacy(obs.ContainsKey("deleteReplaysAfterExport"), settings.DeleteReplays, deleteReplays, current?.DeleteReplays ?? false))
-            settings = settings with { DeleteReplays = deleteReplays };
+            // A legacy file inherits the old global cleanup behavior. A live patch of either key
+            // changes only the switch, leaving explicitly configured replay actions in force.
+            settings = current is null
+                ? settings with { DeleteReplays = deleteReplays }
+                : settings with { DeleteReplaysAfterExport = deleteReplays };
 
         // "rules" as read: the action rules, and in the legacy schema the save_replay rules among them.
         var rules = settings.ActionRules;
-        var editedLegacyRules = legacy.Count > 0 && current is not null && !rules.SequenceEqual(current.Rules)
+        var legacyRuleList = editLegacyRules || rules.Any(r => r?.Action == "save_replay") || legacy.Count > 0 && !obs.ContainsKey("replayTriggers");
+        var editedLegacyRules = legacyRuleList && current is not null && !rules.SequenceEqual(current.Rules)
             && settings.ReplayTriggers.SequenceEqual(current.ReplayTriggers) && settings.RuleOrder.SequenceEqual(current.RuleOrder);
         if (!hasOutcomes || !obs.ContainsKey("replayTriggers") || editedLegacyRules)
         {
@@ -603,8 +616,14 @@ public static class ObsMigration
 
     static T? Get<T>(JsonObject obs, string key) => obs[key] is { } node ? node.Deserialize<T>(Json) : default;
 
-    static ObsOutcome LegacyOutcome(string condition, JsonNode? node)
+    static ObsOutcome LegacyOutcome(string condition, JsonNode? node, ObsOutcome? saved = null)
     {
+        if (saved is not null && node is JsonObject patch)
+        {
+            var merged = JsonSerializer.SerializeToNode(saved, Json)!.AsObject();
+            foreach (var (key, value) in patch) merged[key] = value?.DeepClone();
+            node = merged;
+        }
         var outcome = node?.Deserialize<ObsOutcome>(Json) ?? new();
         if (!ObsOutcome.Handlers.Contains(outcome.Handler) || !ObsOutcome.FileActions.Contains(outcome.FileAction) || outcome.Folder is null || outcome.Shortcut is null)
             throw new InvalidDataException($"the OBS Outcome '{condition}' has an unknown handler or file action, no folder or no shortcut.");

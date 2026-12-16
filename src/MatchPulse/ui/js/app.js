@@ -383,7 +383,7 @@
                 <h3>${esc(t('obs_reel'))}</h3>
                 <div class="row-flex" style="gap:16px">
                   <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
-                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.deleteReplays ? 'checked' : ''} ${p.config.highlightReel ? '' : 'disabled'} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
+                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${(p.config.deleteReplaysAfterExport ?? p.config.deleteReplays) ? 'checked' : ''} ${p.config.highlightReel ? '' : 'disabled'} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
                   <label class="row-flex small muted" style="gap:6px">${esc(t('obs_reel_secs'))}<input class="input num" type="number" min="3" max="60" step="1" style="width:70px" value="${p.config.clipSeconds}" data-change="obsClip">s</label>
                   <label class="field" style="flex:1 1 220px"><span>${esc(t('obs_reel_folder'))}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(p.config.reelFolder || '')}" data-change="obsReelFolder"></label>
                 </div>
@@ -694,6 +694,7 @@
   const wlDev = (p) => p.devices.find((d) => d.id === S.devSel[p.id]) || p.devices[0];
   // WLED and Hue keep the rules per device: the selected device's.
   const rulesOf = (p) => (p.devices ? (wlDev(p) || { rules: [] }).rules : p.rules);
+  const pluginForEditor = (p) => p.id === 'obs' && p.legacyRules ? { ...p, rules: p.legacyRules } : p;
   // A Hue room or scene list from the bridge's last test; a saved choice the list does not know stays selectable.
   const huSelect = (chg, r, value, list, label) => `<select class="select" aria-label="${esc(t(label))}" data-change="${chg}" data-id="${esc(r.id)}">${
     (value && !list.some((x) => x.id === value) ? [{ id: value, name: value }] : !value ? [{ id: '', name: '–' }] : []).concat(list)
@@ -916,7 +917,7 @@
   // ---------- Nachrichten vom Host ----------
   const MSG = {
     snapshot: (p) => {
-      Object.assign(S, { appState: p.appState, match: p.match, capture: p.capture || null, hostProblems: p.hostProblems || [], events: p.events || [], sinks: p.sinks || [], plugins: p.plugins || [],
+      Object.assign(S, { appState: p.appState, match: p.match, capture: p.capture || null, hostProblems: p.hostProblems || [], events: p.events || [], sinks: p.sinks || [], plugins: (p.plugins || []).map(pluginForEditor),
         settings: p.settings, draft: clone(p.settings), hexDraft: p.settings.killMarkerColor, diagnostics: p.diagnostics || [], highlights: p.highlights || [], log: p.log || [], update: p.update || null, loaded: true });
       const lastKill = S.events.slice().reverse().find((e) => e.type === 'kill'); if (lastKill) S.selEvent = evKey(lastKill);
       checkFfmpeg();
@@ -928,7 +929,7 @@
     killHighlight: (h) => { S.highlights = S.highlights.concat([h]); S.liveIdx = -1; },
     sinks: (list) => { S.sinks = list; },
     // The plugin's settings as saved (OBS, after each save): status and error stay as reported by pluginStatus.
-    plugin: (np) => { S.plugins = S.plugins.map((p) => (p.id === np.id ? Object.assign({}, p, { enabled: np.enabled, config: np.config, rules: np.rules }) : p)); },
+    plugin: (np) => { S.plugins = S.plugins.map((p) => (p.id === np.id ? Object.assign({}, p, { enabled: np.enabled, config: np.config, rules: pluginForEditor(np).rules }) : p)); },
     pluginStatus: ({ id, status, lastError, devices }) => { S.plugins = S.plugins.map((p) => (p.id === id ? Object.assign({}, p, { status, lastError: lastError || null },
       devices && p.devices ? { devices: p.devices.map((d) => Object.assign({}, d, devices[d.id] || {})) } : {}) : p)); if (status !== 'error' && id !== 'sound') toast(t(id === 'obs' ? 'obs_ok' : id === 'homeassistant' ? 'ha_ok' : id === 'wled' ? 'wl_ok' : id === 'hue' ? 'hu_ok' : 'mq_ok')); },
     settings: (s) => { const wasDirty = dirty(); S.settings = s; if (!wasDirty) { S.draft = clone(s); S.hexDraft = s.killMarkerColor; } },

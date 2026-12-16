@@ -118,7 +118,8 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
                                   "recording": { "action": "keep | move | delete", "folder": "" }, "replays": { … }, "highlight": { … }, "shortcut": "" } ],
                   "replayTriggers": [ { "id": "t1", "event": "kill", "delaySeconds": 0, "fileName": "" } ], "deleteReplaysAfterExport": false,
                   "recordMatches": true, "victory": { "handler": "matchpulse", "fileAction": "keep", … }, … },   // Legacy-Schlüssel, aus dem neuen Schema
-      "rules": [ { "id": "r1", "event": "kill", "action": "save_replay", "param": "" } ] },   // Legacy: replayTriggers als save_replay-Regeln
+      "rules": [],
+      "legacyRules": [ { "id": "t1", "event": "kill", "action": "save_replay", "param": "" } ] },   // Kombinierte Liste für den bestehenden Regeleditor
     // savePlugin "obs" akzeptiert beide Schemata. Die bestehende Weboberfläche sendet editLegacyObs: true und
     // legacyBase: { config, rules } (das Plugin vor der Änderung). Übernommen wird nur, was sich gegenüber legacyBase geändert hat.
     // Der Payload ist ein Patch: Fehlende Schlüssel behalten den gespeicherten Wert (z. B. { id: "obs", config: { host: "obs-pc" } }).

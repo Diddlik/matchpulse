@@ -929,12 +929,9 @@ public sealed class UiHub : IEventSink
                     // Legacy controls still edit these values in the settings window.
                     ["highlightReel"] = obs.HighlightReel, ["deleteReplays"] = obs.DeleteReplays, ["recordMatches"] = obs.RecordMatches, ["recordGames"] = obs.RecordGames,
                     ["victory"] = Outcome(obs.Victory), ["kills"] = Outcome(obs.Kills), ["otherwise"] = Outcome(obs.Otherwise) },
-                // Legacy: the action rules and the replay triggers as save_replay rules.
-                ["rules"] = new JsonArray([.. obs.Rules.Select(r => (JsonNode)new JsonObject
-                {
-                    ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["param"] = r.Param,
-                    ["text"] = r.Text, ["delaySeconds"] = r.DelaySeconds, ["durationSeconds"] = r.DurationSeconds,
-                })]),
+                ["rules"] = JsonSerializer.SerializeToNode(obs.ActionRules, ObsJson),
+                // The existing rules editor displays triggers in the same list as actions.
+                ["legacyRules"] = JsonSerializer.SerializeToNode(obs.Rules, ObsJson),
             };
     }
 
@@ -942,61 +939,56 @@ public sealed class UiHub : IEventSink
 
     static readonly string[] ObsKeys = ["recording", "replays", "highlight", "outcomes", "replayTriggers", "deleteReplaysAfterExport", "ruleOrder"];
 
+    public static ObsSettings ObsFrom(JsonObject p) => ObsFrom(p, new ObsSettings());
+
     /// <summary>Reads either schema or a dual-schema snapshot edited against <paramref name="current"/>.
     /// With <paramref name="current"/>, the payload is a patch: a key it does not have keeps its value in <paramref name="current"/>, on every level.
     /// <c>recording</c>/<c>replays</c>/<c>highlight</c> are merged key by key; <c>outcomes</c> are merged by <c>condition</c> (an outcome the
     /// payload does not name stays), and in each outcome every medium's <c>action</c> and <c>folder</c> separately (a new action keeps the folder).
     /// A new-schema key the payload leaves out while it sends its legacy counterpart (e.g. <c>recordMatches</c> for <c>recording</c>) is read
     /// from the legacy key, as before.</summary>
-    public static ObsSettings ObsFrom(JsonObject p, ObsSettings? current = null)
+    public static ObsSettings ObsFrom(JsonObject p, ObsSettings current)
     {
         var c = p["config"] as JsonObject ?? [];
-        var saved = current is null ? null : JsonSerializer.SerializeToNode(current, ObsJson)!.AsObject();
+        var saved = JsonSerializer.SerializeToNode(current, ObsJson)!.AsObject();
         bool Has(string key) => c.ContainsKey(key);
         var obs = new JsonObject
         {
-            ["enabled"] = p.ContainsKey("enabled") ? (bool?)p["enabled"] ?? false : current?.Enabled ?? false,
-            ["host"] = Has("host") ? ((string?)c["host"] ?? "").Trim() : current?.Host ?? "",
-            ["port"] = Has("port") ? (int?)c["port"] ?? 0 : current?.Port ?? 0,
-            ["password"] = Has("password") ? (string?)c["password"] ?? "" : current?.Password ?? "",
-            ["clipSeconds"] = Has("clipSeconds") ? (double?)c["clipSeconds"] ?? 10 : current?.ClipSeconds ?? 10,
-            ["reelFolder"] = Has("reelFolder") ? ((string?)c["reelFolder"] ?? "").Trim() : current?.ReelFolder ?? "",
-            ["killThreshold"] = Has("killThreshold") ? (int?)c["killThreshold"] ?? 5 : current?.KillThreshold ?? 5,
-            ["victorySeconds"] = Has("victorySeconds") ? (int?)c["victorySeconds"] ?? 15 : current?.VictorySeconds ?? 15,
+            ["enabled"] = p.ContainsKey("enabled") ? (bool?)p["enabled"] ?? false : current.Enabled,
+            ["host"] = Has("host") ? ((string?)c["host"] ?? "").Trim() : current.Host,
+            ["port"] = Has("port") ? (int?)c["port"] ?? 0 : current.Port,
+            ["password"] = Has("password") ? (string?)c["password"] ?? "" : current.Password,
+            ["clipSeconds"] = Has("clipSeconds") ? (double?)c["clipSeconds"] ?? 10 : current.ClipSeconds,
+            ["reelFolder"] = Has("reelFolder") ? ((string?)c["reelFolder"] ?? "").Trim() : current.ReelFolder,
+            ["killThreshold"] = Has("killThreshold") ? (int?)c["killThreshold"] ?? 5 : current.KillThreshold,
+            ["victorySeconds"] = Has("victorySeconds") ? (int?)c["victorySeconds"] ?? 15 : current.VictorySeconds,
             // Without "rules", the saved rules stay: in the legacy form (with the replay triggers as save_replay rules), next to
             // replayTriggers and ruleOrder below, so they read as unchanged.
             ["rules"] = p["rules"] is JsonArray rules
                 ? JsonSerializer.SerializeToNode(rules.Select(r => new ObsRule(
                     (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
                     ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0)).ToList(), ObsJson)
-                : JsonSerializer.SerializeToNode(current?.Rules ?? [], ObsJson),
+                : JsonSerializer.SerializeToNode(current.Rules, ObsJson),
         };
         foreach (var key in ObsKeys.Concat(ObsMigration.LegacyKeys))
             if (c[key] is { } value)
-                obs[key] = (key, saved?[key], value) switch
+                obs[key] = (key, saved[key], value) switch
                 {
                     ("recording" or "replays" or "highlight", JsonObject savedMedia, JsonObject media) => MergeObject(savedMedia, media),
                     ("outcomes", JsonArray savedOutcomes, JsonArray outcomes) => MergeOutcomes(savedOutcomes, outcomes),
-                    // A legacy Outcome is a patch too: {"otherwise":{"folder":"Neu"}} changes the folder and keeps the saved file action.
-                    ("victory" or "kills" or "otherwise", _, JsonObject outcome) when current is not null
-                        => MergeObject(Outcome(current.LegacyOutcome(key)), outcome),
                     _ => value.DeepClone(),
                 };
-        if (saved is not null)
+        // A rules list from the legacy editor includes the replay triggers.
+        var editLegacy = (bool?)p["editLegacyObs"] == true;
+        var legacyRules = p["rules"] is JsonArray sent && (editLegacy || ObsMigration.HasReplayRules(sent)
+            || !Has("replayTriggers") && ObsMigration.LegacyKeys.Any(Has));
+        foreach (var key in ObsKeys.Where(k => !obs.ContainsKey(k)))
         {
-            // The rules as sent are complete legacy rules (save_replay among them) when they come with legacy keys or save_replay rules.
-            var legacyRules = p["rules"] is JsonArray sent && (ObsMigration.LegacyKeys.Any(Has) || ObsMigration.HasReplayRules(sent));
-            foreach (var key in ObsKeys.Where(k => !obs.ContainsKey(k)))
-            {
-                // recording/highlight/deleteReplaysAfterExport start from the saved value too: a legacy key (recordMatches, recordGames,
-                // highlightReel, deleteReplays) then changes only its own part of it, so e.g. recordMatches keeps the saved games.
-                // outcomes: a legacy victory/kills/otherwise is applied to the saved outcomes.
-                var readFromLegacy = key is "replayTriggers" or "ruleOrder" && legacyRules;
-                if (!readFromLegacy && saved[key] is { } value) obs[key] = value.DeepClone();
-            }
+            var readFromLegacy = key is "replayTriggers" or "ruleOrder" && legacyRules;
+            if (!readFromLegacy && saved[key] is { } value) obs[key] = value.DeepClone();
         }
         JsonObject? shownOutcomes = null;
-        if ((bool?)p["editLegacyObs"] == true && current is not null && saved is not null)
+        if (editLegacy)
         {
             // The web controls retain their original snapshot while applying successive legacy edits.
             foreach (var key in ObsKeys)
@@ -1027,7 +1019,7 @@ public sealed class UiHub : IEventSink
                     obs["rules"] = JsonSerializer.SerializeToNode(current.Rules, ObsJson);
             }
         }
-        return ObsMigration.Read(obs, current, shownOutcomes);
+        return ObsMigration.Read(obs, current, shownOutcomes, editLegacy);
     }
 
     /// <summary><paramref name="saved"/> with every key of <paramref name="patch"/> in place of its own.</summary>
@@ -1047,6 +1039,7 @@ public sealed class UiHub : IEventSink
         if (patch.Select(Condition).OfType<string>().GroupBy(c => c).FirstOrDefault(g => g.Count() > 1) is { } twice)
             throw new InvalidDataException($"there is more than one OBS outcome '{twice.Key}'.");
         var merged = new JsonArray([.. saved.Select(o => o?.DeepClone())]);
+        var withoutPriority = new List<(JsonObject Outcome, string Condition)>();
         foreach (var outcome in patch)
         {
             if (outcome is not JsonObject sent || Condition(sent) is not { } condition
@@ -1055,7 +1048,7 @@ public sealed class UiHub : IEventSink
                 var added = outcome?.DeepClone();
                 // A medium patch for an outcome not saved yet (e.g. victory) has no priority: it gets a free one.
                 if (added is JsonObject addedOutcome && Condition(addedOutcome) is { } addedCondition && !addedOutcome.ContainsKey("priority"))
-                    addedOutcome["priority"] = FreePriority(merged, addedCondition);
+                    withoutPriority.Add((addedOutcome, addedCondition));
                 merged.Add(added);
                 continue;
             }
@@ -1070,6 +1063,9 @@ public sealed class UiHub : IEventSink
                 else target[key] = value?.DeepClone();
             }
         }
+        // Reserve explicitly supplied priorities across the entire patch before assigning any defaults.
+        foreach (var (outcome, condition) in withoutPriority)
+            outcome["priority"] = FreePriority(merged, condition);
         return merged;
     }
 
@@ -1079,15 +1075,21 @@ public sealed class UiHub : IEventSink
     {
         var used = outcomes.OfType<JsonObject>()
             .Select(o => o["priority"] is JsonValue v && v.TryGetValue<int>(out var n) ? n : (int?)null).OfType<int>().ToHashSet();
-        var limit = condition is "otherwise" or "no_end" ? int.MaxValue
-            : outcomes.OfType<JsonObject>().Where(o => (string?)o["condition"] is "otherwise" or "no_end")
-                .Select(o => o["priority"] is JsonValue v && v.TryGetValue<int>(out var n) ? n : int.MaxValue).DefaultIfEmpty(int.MaxValue).Min();
+        var limit = condition is "otherwise" or "no_end" ? (long)int.MaxValue + 1
+            : outcomes.OfType<JsonObject>().Where(o => ConditionIsFallback(o))
+                .Select(o => o["priority"] is JsonValue v && v.TryGetValue<int>(out var n) ? n : (long)int.MaxValue + 1)
+                .DefaultIfEmpty((long)int.MaxValue + 1).Min();
         var preferred = ObsOutcomeRule.DefaultPriority(condition);
         if (preferred > 0 && preferred < limit && !used.Contains(preferred)) return preferred;
-        if (limit != int.MaxValue)
-            for (var n = limit - 1; n >= 1; n--)
-                if (!used.Contains(n)) return n;
-        return used.Count == 0 ? 1 : used.Max() + 1;
+        if (limit <= int.MaxValue)
+            for (var n = limit - 1; n >= int.MinValue; n--)
+                if (!used.Contains((int)n)) return (int)n;
+        var afterLast = used.Count == 0 ? 1 : (long)used.Max() + 1;
+        if (afterLast <= int.MaxValue) return (int)afterLast;
+        return Enumerable.Range(1, used.Count + 1).First(n => !used.Contains(n));
+
+        static bool ConditionIsFallback(JsonObject o) =>
+            o["condition"] is JsonValue v && v.TryGetValue<string>(out var c) && c is "otherwise" or "no_end";
     }
 
     static JsonObject Outcome(ObsOutcome o) => new()

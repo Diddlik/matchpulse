@@ -233,13 +233,18 @@ public sealed class UiHubTests : IDisposable
     [Fact]
     public void Delete_replays_option_goes_to_the_UI_and_is_saved_from_it()
     {
+        var defaults = _config.Obs;
+        _config = _config with { Obs = defaults with
+        {
+            Outcomes = [.. defaults.Outcomes.Select(o => o with { Replays = new("delete") })],
+        } };
         var obs = () => _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "obs")!;
-        Assert.False((bool?)obs()["config"]!["deleteReplays"]);
+        Assert.False((bool?)obs()["config"]!["deleteReplaysAfterExport"]);
 
-        _hub.Receive("""{"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"","highlightReel":true,"deleteReplays":true},"rules":[]}}""");
+        _hub.Receive("""{"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"","highlightReel":true,"deleteReplaysAfterExport":true},"rules":[]}}""");
 
         Assert.True(_config.Obs.DeleteReplays);
-        Assert.True((bool?)obs()["config"]!["deleteReplays"]);
+        Assert.True((bool?)obs()["config"]!["deleteReplaysAfterExport"]);
     }
 
     [Fact]
@@ -300,7 +305,8 @@ public sealed class UiHubTests : IDisposable
         Assert.Equal(("multiplayer", "{kills}"), ((string?)config["recording"]!["games"], (string?)config["replayTriggers"]![0]!["fileName"]));
         // The legacy keys for the settings window of before, from the new ones.
         Assert.Equal((true, "move", "Wins"), ((bool?)config["recordMatches"], (string?)config["victory"]!["fileAction"], (string?)config["victory"]!["folder"]));
-        Assert.Equal(["save_replay", "start_recording"], ObsPlugin()["rules"]!.AsArray().Select(r => (string?)r!["action"]));
+        Assert.Equal("start_recording", (string?)Assert.Single(ObsPlugin()["rules"]!.AsArray())!["action"]);
+        Assert.Equal(["save_replay", "start_recording"], ObsPlugin()["legacyRules"]!.AsArray().Select(r => (string?)r!["action"]));
     }
 
     [Fact]
@@ -367,9 +373,10 @@ public sealed class UiHubTests : IDisposable
     static JsonObject WebEdit(JsonObject shown, Action<JsonNode> edit)
     {
         var plugin = shown.DeepClone().AsObject();
+        if (plugin["legacyRules"] is { } legacyRules) plugin["rules"] = legacyRules.DeepClone();
         edit(plugin["config"]!);
         plugin["editLegacyObs"] = true;
-        plugin["legacyBase"] = new JsonObject { ["config"] = shown["config"]!.DeepClone(), ["rules"] = shown["rules"]!.DeepClone() };
+        plugin["legacyBase"] = new JsonObject { ["config"] = shown["config"]!.DeepClone(), ["rules"] = plugin["rules"]!.DeepClone() };
         return plugin;
     }
 
@@ -592,7 +599,21 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
-    public void Web_export_cleanup_with_the_highlight_on_and_replays_kept_is_rejected()
+    public void Automatic_priority_respects_explicit_priorities_in_the_same_patch()
+    {
+        _config = _config with { Obs = new ObsSettings { Outcomes = [new("otherwise", 1), new("no_end", int.MaxValue)] } };
+
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse(
+            """{"outcomes":[{"condition":"victory","recording":{"action":"delete"}},{"condition":"kills","priority":0}]}""") });
+
+        Assert.Equal(-1, _config.Obs.OutcomeRule("victory")!.Priority);
+        Assert.Equal(0, _config.Obs.OutcomeRule("kills")!.Priority);
+    }
+
+    [Theory]
+    [InlineData("deleteReplaysAfterExport")]
+    [InlineData("deleteReplays")]
+    public void Web_export_cleanup_with_the_highlight_on_and_replays_kept_is_rejected(string key)
     {
         var obs = new ObsSettings();
         _config = _config with { Obs = obs with
@@ -601,11 +622,15 @@ public sealed class UiHubTests : IDisposable
             Outcomes = [.. obs.Outcomes.Select(o => o.Condition == "kills" ? o with { Replays = new("keep", "Replay-Archiv") } : o with { Replays = new("delete") })],
         } };
         var before = _config.Obs;
+        var path = Path.Combine(_data, "config.json");
+        _config.Save(path);
+        var savedJson = File.ReadAllText(path);
 
-        // What app.js sends for the checkbox "delete replays after the highlight video".
-        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"deleteReplaysAfterExport":true}""") });
+        // The current checkbox sends deleteReplaysAfterExport. The older alias must also honor explicit keep.
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { [key] = true } });
 
         Assert.Equal(before, _config.Obs);
+        Assert.Equal(savedJson, File.ReadAllText(path));
         Assert.False(_config.Obs.DeleteReplaysAfterExport);
         Assert.False(_config.Obs.DeleteReplays); // what ObsSink reads: no replays are deleted after the export
         Assert.Contains(_posted, p => p.Type == "log"
@@ -615,7 +640,7 @@ public sealed class UiHubTests : IDisposable
 
         // Without an explicit keep, the same payload is saved.
         _config = _config with { Obs = before with { Outcomes = [.. before.Outcomes.Select(o => o with { Replays = new("delete") })] } };
-        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"deleteReplaysAfterExport":true}""") });
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { [key] = true } });
         Assert.True(_config.Obs.DeleteReplaysAfterExport);
     }
 
@@ -683,6 +708,7 @@ public sealed class UiHubTests : IDisposable
         var config = plugin["config"]!;
         config["outcomes"]!.AsArray().First(o => (string?)o!["condition"] == "otherwise")!["recording"] = new JsonObject { ["action"] = "move", ["folder"] = "Other" };
         config["replayTriggers"]!.AsArray().Add(new JsonObject { ["id"] = "t2", ["event"] = "death", ["delaySeconds"] = 1, ["fileName"] = "" });
+        plugin["rules"]!.AsArray().Add(new JsonObject { ["id"] = "r3", ["event"] = "death", ["action"] = "stop_replay_buffer" });
         config["recording"]!["enabled"] = true;
         config["deleteReplaysAfterExport"] = true;
         Assert.Equal("keep", (string?)config["otherwise"]!["fileAction"]); // the legacy copy, sent back as it was
@@ -694,8 +720,8 @@ public sealed class UiHubTests : IDisposable
         Assert.Equal(new ObsOutcome("matchpulse", "move", "Other"), saved.Otherwise);
         Assert.Equal(["r2", "t2"], saved.ReplayTriggers.Select(t => t.Id));
         Assert.Equal((true, true), (saved.RecordMatches, saved.DeleteReplays));
-        // The buffer is still started before the replay of the same Game Event is saved; the new trigger runs after them.
-        Assert.Equal(["r1", "r2", "t2"], saved.Rules.Select(r => r.Id));
+        // The original start/save order survives, and both new rules are appended.
+        Assert.Equal(["r1", "r2", "t2", "r3"], saved.Rules.Select(r => r.Id));
     }
 
     [Fact]
@@ -777,7 +803,12 @@ public sealed class UiHubTests : IDisposable
     [Fact]
     public void Successive_web_edits_preserve_earlier_edits_and_new_schema_settings()
     {
-        _config = _config with { Obs = new ObsSettings { Replays = new(true, "redsec") } };
+        var defaults = _config.Obs;
+        _config = _config with { Obs = defaults with
+        {
+            Replays = new(true, "redsec"),
+            Outcomes = [.. defaults.Outcomes.Select(o => o with { Replays = new("delete") })],
+        } };
         var plugin = ObsSnapshotPayload();
         plugin["editLegacyObs"] = true;
         var config = plugin["config"]!;
