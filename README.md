@@ -168,8 +168,8 @@ Turn on **Plugins → Stream overlay** and add `http://localhost:4466/` in OBS a
 - **On/off with a hotkey** — **Ctrl+Alt+M** (changeable in Settings) pauses MatchPulse and turns it back on from anywhere, also in the game; a short notice shows above all windows. The same switch is in Settings and the tray menu. Paused means no capture and no events.
 - **Live monitor** — with it turned on, MatchPulse saves a picture of the screen at every kill and shows it at once, also in a window of its own that never takes the focus from the game.
 - **Diagnostic mode** — when a kill seems missing, MatchPulse saves a picture of every unclear moment (a skull without an X, an X without a skull) with the kill feed, so the cause can be found.
-- **Updates** — MatchPulse checks the releases at start and once a day, verifies the download's SHA-256 and installs it silently, never while the game runs. Both can be turned off.
-- **Privacy** — MatchPulse sends nothing anywhere except to the targets you add, and reads only `github.com/Diddlik/matchpulse/releases` for updates. Settings and pictures stay in `%APPDATA%\MatchPulse`.
+- **Updates** — MatchPulse checks the releases at start and once a day. By default a window shows what changed between the installed and the new version (the release notes) and asks: Install or Later. With **Install updates automatically** turned on, MatchPulse verifies the download's SHA-256 and installs it silently instead, never while the game runs. A portable copy only reports the update. Both options are in Settings → Updates and apply without a restart.
+- **Privacy** — MatchPulse sends nothing anywhere except to the targets you add, and reads only `github.com/Diddlik/matchpulse/releases` and `api.github.com/repos/Diddlik/matchpulse/releases` (release notes) for updates. Settings and pictures stay in `%APPDATA%\MatchPulse`.
 
 ## Limits
 
