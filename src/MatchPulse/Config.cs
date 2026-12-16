@@ -375,6 +375,10 @@ public sealed record ObsSettings
         if (existing is null && Outcomes.Any(o => o?.Priority == priority))
             priority = Enumerable.Range(1, Outcomes.Count + 1).First(n => Outcomes.All(o => o?.Priority != n));
         var rule = ObsOutcomeRule.FromLegacy(condition, priority, outcome ?? new());
+        var legacyReplays = rule.Replays;
+        // The outcome checkbox controls deletion by the outcome. An unchecked box still allows export cleanup.
+        if (legacyReplays.Action == "keep" && DeleteReplaysAfterExport)
+            rule = rule with { Replays = legacyReplays with { InheritExportCleanup = true } };
         if (preserveUneditedMedia && existing is not null)
         {
             // The old UI can only show one file action. Apply changes to that view without replacing media it cannot represent.
@@ -384,8 +388,9 @@ public sealed record ObsSettings
             rule = rule with
             {
                 Recording = !switchingToObs && rule.Recording == shown.Recording ? existing.Recording : rule.Recording,
-                Replays = switchingToObs ? rule.Replays with { InheritExportCleanup = existing.Replays.InheritExportCleanup }
-                    : rule.Replays == shown.Replays ? existing.Replays : rule.Replays,
+                Replays = switchingToObs
+                    ? rule.Replays with { InheritExportCleanup = rule.Replays.InheritExportCleanup || existing.Replays.InheritExportCleanup }
+                    : legacyReplays == shown.Replays ? existing.Replays : rule.Replays,
                 Highlight = !switchingToObs && rule.Highlight == shown.Highlight ? existing.Highlight : rule.Highlight,
             };
         }

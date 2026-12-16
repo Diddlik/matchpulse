@@ -431,6 +431,35 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Old_settings_window_can_uncheck_the_outcome_replay_delete_without_turning_off_export_cleanup()
+    {
+        Directory.CreateDirectory(_data);
+        var path = Path.Combine(_data, "config.json");
+        File.WriteAllText(path, """
+            { "webhooks": [], "obs": { "highlightReel": true, "deleteReplays": true,
+              "otherwise": { "fileAction": "delete", "deleteRecording": false, "deleteReplays": true } } }
+            """);
+        _config = Config.Load(path);
+        var plugin = ObsSnapshotPayload();
+        plugin["editLegacyObs"] = true;
+        var otherwise = plugin["config"]!["otherwise"]!;
+        Assert.True((bool?)otherwise["deleteReplays"]);
+        // app.js sends the changed checkbox and leaves the legacy file action and new fields as they were.
+        otherwise["deleteReplays"] = false;
+
+        SaveObs(plugin);
+
+        var saved = Config.Load(path).Obs;
+        Assert.True(saved.Highlight.Enabled);
+        Assert.True(saved.DeleteReplaysAfterExport);
+        Assert.False(saved.Otherwise.DeletesMedia);
+        Assert.Equal(new ObsMediaAction("keep", InheritExportCleanup: true), saved.OutcomeRule("otherwise")!.Replays);
+        var snapshot = ObsSnapshotPayload();
+        Assert.True((bool?)snapshot["config"]!["deleteReplays"]);
+        Assert.False((bool?)snapshot["config"]!["otherwise"]!["deleteReplays"]);
+    }
+
+    [Fact]
     public void Explicitly_keeping_replays_with_migrated_export_cleanup_is_rejected()
     {
         Directory.CreateDirectory(_data);
