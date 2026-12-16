@@ -551,6 +551,75 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Legacy_partial_payload_with_only_the_otherwise_folder_keeps_the_move()
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with
+        {
+            Host = "obs-pc",
+            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"), new("delete", "Replay-Archiv"), new("keep", "Highlights"))),
+        } };
+
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"otherwise":{"folder":"Neu"}}""") });
+
+        Assert.DoesNotContain(_posted, p => p.Type == "log" && ((string?)p.Payload![0]!["message"])?.StartsWith("Settings not saved") == true);
+        var otherwise = _config.Obs.OutcomeRule("otherwise")!;
+        Assert.Equal(new ObsMediaAction("move", "Neu"), otherwise.Recording);
+        Assert.Equal(new ObsMediaAction("delete", "Replay-Archiv"), otherwise.Replays);
+        Assert.Equal(new ObsMediaAction("keep", "Highlights"), otherwise.Highlight);
+        Assert.Equal("obs-pc", _config.Obs.Host);
+    }
+
+    [Fact]
+    public void Web_media_patches_add_victory_then_kills_with_free_priorities()
+    {
+        _config = _config with { Obs = new ObsSettings { Outcomes = [new("otherwise", 4), new("no_end", 5)] } };
+
+        // What app.js saveObsMedia sends for an outcome row that has no saved outcome yet: no priority.
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"outcomes":[{"condition":"victory","recording":{"action":"move","folder":"Victory"}}]}""") });
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"outcomes":[{"condition":"kills","replays":{"action":"delete"}}]}""") });
+
+        Assert.DoesNotContain(_posted, p => p.Type == "log" && ((string?)p.Payload![0]!["message"])?.StartsWith("Settings not saved") == true);
+        var saved = _config.Obs;
+        var victory = saved.OutcomeRule("victory")!;
+        var kills = saved.OutcomeRule("kills")!;
+        Assert.Equal(new ObsMediaAction("move", "Victory"), victory.Recording);
+        Assert.Equal(new ObsMediaAction("delete"), kills.Replays);
+        // Free and before otherwise/no_end, so they are checked first.
+        Assert.Equal(saved.Outcomes.Count, saved.Outcomes.Select(o => o.Priority).Distinct().Count());
+        Assert.All(new[] { victory, kills }, o => Assert.InRange(o.Priority, 1, 3));
+        Assert.Equal((4, 5), (saved.OutcomeRule("otherwise")!.Priority, saved.OutcomeRule("no_end")!.Priority));
+    }
+
+    [Fact]
+    public void Web_export_cleanup_with_the_highlight_on_and_replays_kept_is_rejected()
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with
+        {
+            Host = "obs-pc", Highlight = new(true), Replays = new(true),
+            Outcomes = [.. obs.Outcomes.Select(o => o.Condition == "kills" ? o with { Replays = new("keep", "Replay-Archiv") } : o with { Replays = new("delete") })],
+        } };
+        var before = _config.Obs;
+
+        // What app.js sends for the checkbox "delete replays after the highlight video".
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"deleteReplaysAfterExport":true}""") });
+
+        Assert.Equal(before, _config.Obs);
+        Assert.False(_config.Obs.DeleteReplaysAfterExport);
+        Assert.False(_config.Obs.DeleteReplays); // what ObsSink reads: no replays are deleted after the export
+        Assert.Contains(_posted, p => p.Type == "log"
+            && ((string?)p.Payload![0]!["message"])?.Contains("OBS outcome 'kills': replays are set to keep") == true);
+        // The window gets the settings in force back, so its checkbox is reset.
+        Assert.False((bool?)_posted.Last(p => p.Type == "plugin").Payload!["config"]!["deleteReplaysAfterExport"]);
+
+        // Without an explicit keep, the same payload is saved.
+        _config = _config with { Obs = before with { Outcomes = [.. before.Outcomes.Select(o => o with { Replays = new("delete") })] } };
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"deleteReplaysAfterExport":true}""") });
+        Assert.True(_config.Obs.DeleteReplaysAfterExport);
+    }
+
+    [Fact]
     public void Successive_web_edits_from_a_stale_copy_change_only_the_media_each_edit_touches()
     {
         var obs = new ObsSettings();

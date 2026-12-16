@@ -125,6 +125,10 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
     // outcomes werden über condition zusammengeführt; action und folder je Medium einzeln (eine neue action behält den Ordner).
     // Nennt ein Payload eine condition doppelt, wird er abgelehnt ("there is more than one OBS outcome '…'").
     // Legacy-Schlüssel (recordMatches, recordGames, highlightReel, deleteReplays) ändern nur ihren Teil (recordMatches behält recording.games).
+    // Ein Legacy-Outcome ist ebenfalls ein Patch: { config: { otherwise: { folder: "Neu" } } } ändert nur den Ordner, fileAction bleibt.
+    // Ein neues Outcome ohne priority (z. B. victory aus der Outcome-Zeile) bekommt eine freie Priorität vor otherwise/no_end.
+    // Die Checkbox "Replays nach dem Highlight-Video löschen" sendet { id: "obs", config: { deleteReplaysAfterExport: true } };
+    // bei aktivem Highlight und einem Outcome mit Replay keep/move wird das abgelehnt ("OBS outcome '…': replays are set to …").
     // Die Aktions-Auswahl je Medium in der Outcome-Zeile sendet nur dieses Medium:
     // { id: "obs", config: { outcomes: [ { condition: "otherwise", recording: { action: "move" } } ] } }.
     // Nach dem Speichern sendet der Host "plugin" (das OBS-Plugin wie gespeichert), und die Oberfläche ersetzt damit ihre Kopie.

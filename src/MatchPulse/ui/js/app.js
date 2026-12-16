@@ -719,6 +719,15 @@
     S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
     B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, [medium]: change }] } });
   };
+  // Export cleanup: sends only deleteReplaysAfterExport (a patch). The service rejects it while an Outcome explicitly keeps or moves
+  // replays with the highlight video on, and then sends the plugin as in force, which resets the checkbox.
+  const saveObsExportCleanup = (on) => {
+    const p = clone(S.plugins.find((x) => x.id === 'obs'));
+    p.config.deleteReplaysAfterExport = on;
+    p.config.deleteReplays = on;
+    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
+    B.send('savePlugin', { id: 'obs', config: { deleteReplaysAfterExport: on } });
+  };
   const editPlug = (fn, id) => { const base = id ? S.plugins.find((x) => x.id === id) : curPlug(); const p = clone(base); fn(p); savePlug(p, base); };
   const saveSinks = () => B.send('saveSinks', S.sinks);
   const validate = (kind, v) => {
@@ -816,7 +825,7 @@
     obsPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'obs'),
     obsPw: (v) => editPlug((p) => { p.config.password = v; }, 'obs'),
     obsReel: (v, el) => editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'),
-    obsDeleteReplays: (v, el) => editPlug((p) => { p.config.deleteReplays = el.checked; }, 'obs'),
+    obsDeleteReplays: (v, el) => saveObsExportCleanup(el.checked),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
     obsKills: (v) => editPlug((p) => { p.config.killThreshold = isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v)))); }, 'obs'),

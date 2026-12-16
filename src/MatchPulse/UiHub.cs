@@ -977,6 +977,9 @@ public sealed class UiHub : IEventSink
                 {
                     ("recording" or "replays" or "highlight", JsonObject savedMedia, JsonObject media) => MergeObject(savedMedia, media),
                     ("outcomes", JsonArray savedOutcomes, JsonArray outcomes) => MergeOutcomes(savedOutcomes, outcomes),
+                    // A legacy Outcome is a patch too: {"otherwise":{"folder":"Neu"}} changes the folder and keeps the saved file action.
+                    ("victory" or "kills" or "otherwise", _, JsonObject outcome) when current is not null
+                        => MergeObject(Outcome(current.LegacyOutcome(key)), outcome),
                     _ => value.DeepClone(),
                 };
         if (saved is not null)
@@ -1049,7 +1052,11 @@ public sealed class UiHub : IEventSink
             if (outcome is not JsonObject sent || Condition(sent) is not { } condition
                 || merged.FirstOrDefault(o => Condition(o) == condition) is not JsonObject target)
             {
-                merged.Add(outcome?.DeepClone());
+                var added = outcome?.DeepClone();
+                // A medium patch for an outcome not saved yet (e.g. victory) has no priority: it gets a free one.
+                if (added is JsonObject addedOutcome && Condition(addedOutcome) is { } addedCondition && !addedOutcome.ContainsKey("priority"))
+                    addedOutcome["priority"] = FreePriority(merged, addedCondition);
+                merged.Add(added);
                 continue;
             }
             foreach (var (key, value) in sent)
@@ -1064,6 +1071,23 @@ public sealed class UiHub : IEventSink
             }
         }
         return merged;
+    }
+
+    /// <summary>A priority no outcome of <paramref name="outcomes"/> has, for a new outcome of <paramref name="condition"/>: its default
+    /// priority if free, else the highest free one below <c>otherwise</c> and <c>no_end</c> (so it is checked before them), else one after all.</summary>
+    static int FreePriority(JsonArray outcomes, string condition)
+    {
+        var used = outcomes.OfType<JsonObject>()
+            .Select(o => o["priority"] is JsonValue v && v.TryGetValue<int>(out var n) ? n : (int?)null).OfType<int>().ToHashSet();
+        var limit = condition is "otherwise" or "no_end" ? int.MaxValue
+            : outcomes.OfType<JsonObject>().Where(o => (string?)o["condition"] is "otherwise" or "no_end")
+                .Select(o => o["priority"] is JsonValue v && v.TryGetValue<int>(out var n) ? n : int.MaxValue).DefaultIfEmpty(int.MaxValue).Min();
+        var preferred = ObsOutcomeRule.DefaultPriority(condition);
+        if (preferred > 0 && preferred < limit && !used.Contains(preferred)) return preferred;
+        if (limit != int.MaxValue)
+            for (var n = limit - 1; n >= 1; n--)
+                if (!used.Contains(n)) return n;
+        return used.Count == 0 ? 1 : used.Max() + 1;
     }
 
     static JsonObject Outcome(ObsOutcome o) => new()
