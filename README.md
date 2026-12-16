@@ -168,8 +168,8 @@ Turn on **Plugins → Stream overlay** and add `http://localhost:4466/` in OBS a
 - **On/off with a hotkey** — **Ctrl+Alt+M** (changeable in Settings) pauses MatchPulse and turns it back on from anywhere, also in the game; a short notice shows above all windows. The same switch is in Settings and the tray menu. Paused means no capture and no events.
 - **Live monitor** — with it turned on, MatchPulse saves a picture of the screen at every kill and shows it at once, also in a window of its own that never takes the focus from the game.
 - **Diagnostic mode** — when a kill seems missing, MatchPulse saves a picture of every unclear moment (a skull without an X, an X without a skull) with the kill feed, so the cause can be found.
-- **Updates** — MatchPulse checks the releases at start and once a day, verifies the download's SHA-256 and installs it silently, never while the game runs. Both can be turned off.
-- **Privacy** — MatchPulse sends nothing anywhere except to the targets you add, and reads only `github.com/Diddlik/matchpulse/releases` for updates. Settings and pictures stay in `%APPDATA%\MatchPulse`.
+- **Updates** — With **Check for updates automatically** enabled, MatchPulse checks at startup and every 24 hours. By default, an installed copy shows the release notes from the installed version to the new version and offers **Install** or **Later**. Turn on **Install updates in the background** to install automatically after SHA-256 verification. Installation waits until the game closes. Windows asks for administrator approval when updating an installation for all users, including when background installation is enabled. A portable copy only reports the update. Both switches are in Settings → Updates and take effect without restarting MatchPulse.
+- **Privacy** — MatchPulse sends data only to the targets you add. The default update sources are `github.com/Diddlik/matchpulse/releases` for release files and `api.github.com/repos/Diddlik/matchpulse/releases` for release notes. The `MATCHPULSE_UPDATE_URL` environment variable can override the release site. Settings and pictures stay in `%APPDATA%\MatchPulse`.
 
 ## Limits
 
