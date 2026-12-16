@@ -193,9 +193,11 @@ sealed class TrayApp : ApplicationContext
         // First validate the queued request by its identity (it was raised on the timer thread and may be late: the game
         // started, another manifest or newer release notes were found, Silent was switched on, a check failed). A stale
         // request never closes a dialog still valid.
-        if (!updates.CanShow(prompt))
+        // Show also settles the version: once this dialog is visible, that version never opens another one in this
+        // session (not after the game, not after a failed install or another manifest of the same version).
+        if (!updates.Show(prompt))
         {
-            updates.Deferred(prompt); // asks again when it fits; a newer request is not touched
+            updates.Deferred(prompt); // never shown: asks again when it fits; a newer request is not touched
             return;
         }
         if (_updateDialog is { IsDisposed: false } open) open.Withdraw(); // an older request: replaced
@@ -207,14 +209,14 @@ sealed class TrayApp : ApplicationContext
             {
                 case UpdateChoice.Install: _ = updates.InstallAsync(dialog.Prompt.Offer); break;
                 case UpdateChoice.Later: updates.Later(dialog.Prompt); break;
-                default: updates.Deferred(dialog.Prompt); break; // withdrawn: may ask again when it fits again
+                default: updates.Deferred(dialog.Prompt); break; // withdrawn (e.g. the game started): its version stays settled
             }
         };
         dialog.Show();
     }
 
     // Closes the dialog without an answer when its offer no longer fits: another manifest, Silent switched on, the install
-    // already wanted, the game started (it asks again after the game).
+    // already wanted, the game started (that version does not ask again after the game).
     void WithdrawStaleUpdateDialog()
     {
         if (_updates is { } updates && _updateDialog is { IsDisposed: false } open && !updates.Offers(open.Prompt.Offer)) open.Withdraw();

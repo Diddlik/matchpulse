@@ -698,6 +698,41 @@ public sealed class UpdateTests : IDisposable
     }
 
     [Fact]
+    public async Task Failed_install_from_the_prompt_does_not_ask_again_for_a_corrected_manifest_of_the_same_version()
+    {
+        // The question is settled per version; the install consent stays bound to the offer it was given for.
+        _site.Latest("0.2.0", Sha(Encoding.UTF8.GetBytes("something else"))); // a wrong SHA-256
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        await updates.Tick();
+        var prompt = Assert.Single(prompts);
+        Assert.True(updates.Show(prompt));
+        await updates.InstallAsync(prompt.Offer); // Install in the dialog: the checksum fails
+        Assert.Equal("error", (string?)updates.State()["status"]);
+        Assert.Empty(_installs);
+
+        _site.Latest("0.2.0", Sha(Installer)); // corrected SHA-256
+        await updates.CheckAsync(); // "Check now"
+        Assert.NotEqual(prompt.Offer, Offer(updates)); // a new offer ...
+        await updates.Tick();
+        await updates.Tick();
+        Assert.Single(prompts); // ... but no second dialog for 0.2.0
+        await updates.InstallAsync(prompt.Offer); // a late click for the old offer installs nothing
+        Assert.Empty(_installs);
+
+        _site.Latest("0.2.0", Sha(Installer), "MatchPulse-Setup-0.2.0-r2.exe"); // another installer name
+        await updates.CheckAsync();
+        await updates.Tick();
+        Assert.Single(prompts);
+
+        await InstallShown(updates); // the settings' Install button installs the offer of now
+        Assert.Equal($"{Base}/download/v0.2.0/MatchPulse-Setup-0.2.0-r2.exe", _site.Requested[^1]);
+        Assert.Equal(Installer, File.ReadAllBytes(Assert.Single(_installs)));
+        Assert.Single(prompts);
+    }
+
+    [Fact]
     public async Task Game_started_during_the_download_holds_the_installer_until_it_closes_again()
     {
         _site.Latest("0.2.0", Sha(Installer));
@@ -759,6 +794,7 @@ public sealed class UpdateTests : IDisposable
 
         _gameRunning = true; // the tray finds the game before it shows the dialog
         Assert.False(updates.CanShow(prompts[0]));
+        Assert.False(updates.Show(prompts[0])); // never shown: does not settle 0.2.0
         updates.Deferred(prompts[0]);
         await updates.Tick();
         Assert.Single(prompts);
@@ -766,6 +802,7 @@ public sealed class UpdateTests : IDisposable
         _gameRunning = false;
         await updates.Tick();
         Assert.Equal(2, prompts.Count);
+        Assert.True(updates.Show(prompts[^1]));
         Assert.Empty(_installs);
     }
 
@@ -1042,6 +1079,7 @@ public sealed class UpdateTests : IDisposable
         await updates.Tick();
         var shown = Assert.Single(prompts);
         Assert.Equal(shown.Offer, Offer(updates));
+        Assert.True(updates.Show(shown)); // the tray opens the dialog
 
         await updates.CheckAsync(); // the same manifest again: the same offer, the dialog stays
         Assert.Equal(shown.Offer, Offer(updates));
@@ -1053,17 +1091,18 @@ public sealed class UpdateTests : IDisposable
         Assert.NotEqual(shown.Offer, Offer(updates));
         Assert.False(updates.Offers(shown.Offer));
         Assert.False(updates.CanShow(shown));
+        updates.Deferred(shown); // the tray closes it
         await updates.InstallAsync(shown.Offer);
         Assert.DoesNotContain(_site.Requested, u => u.Contains("/download/v"));
         Assert.Equal("available", (string?)updates.State()["status"]);
-        await updates.Tick(); // asks again for the new offer (0.2.0 was not put off)
-        Assert.Equal(2, prompts.Count);
-        Assert.Equal(Offer(updates), prompts[^1].Offer);
+        await updates.Tick(); // one dialog per version: 0.2.0 was shown already
+        Assert.Single(prompts);
 
-        // Consent given while the game runs, then the same version with another installer name: dropped.
+        // Consent given (in the settings) while the game runs, then the same version with another installer name: dropped.
         _gameRunning = true;
-        await updates.InstallAsync(prompts[^1].Offer);
+        await InstallShown(updates);
         Assert.Equal("waitingForGame", (string?)updates.State()["status"]);
+        var consented = Offer(updates);
         _site.Latest("0.2.0", Sha(Installer), "MatchPulse-Setup-0.2.0-r2.exe");
         await updates.CheckAsync();
         Assert.Equal("available", (string?)updates.State()["status"]);
@@ -1071,24 +1110,28 @@ public sealed class UpdateTests : IDisposable
         await updates.Tick();
         Assert.Empty(_installs);
         Assert.DoesNotContain(_site.Requested, u => u.Contains("/download/v"));
-        Assert.Equal(3, prompts.Count);
+        Assert.Single(prompts);
+        await updates.InstallAsync(consented); // a click for the replaced offer
+        Assert.DoesNotContain(_site.Requested, u => u.Contains("/download/v"));
 
         // Only the consent for the offer of now installs, and the installer of that manifest.
-        await updates.InstallAsync(prompts[^1].Offer);
+        await InstallShown(updates);
         Assert.Equal($"{Base}/download/v0.2.0/MatchPulse-Setup-0.2.0-r2.exe", _site.Requested[^1]);
         Assert.Equal(Installer, File.ReadAllBytes(Assert.Single(_installs)));
     }
 
     [Fact]
-    public async Task Game_started_while_the_dialog_is_open_withdraws_it_and_asks_again_after_the_game()
+    public async Task Game_started_while_the_dialog_is_open_withdraws_it_and_does_not_ask_again_for_that_version()
     {
         _site.Latest("0.2.0", Sha(Installer));
         List<string> events = [];
+        List<UpdatePrompt> prompts = [];
         var updates = Service();
-        updates.PromptRequested += p => events.Add($"prompt {p.Id}");
+        updates.PromptRequested += p => { events.Add("prompt"); prompts.Add(p); };
         updates.Changed += () => events.Add("changed");
         await updates.Tick();
-        var open = Assert.Single(events, e => e.StartsWith("prompt"));
+        Assert.Single(events, e => e == "prompt");
+        Assert.True(updates.Show(Assert.Single(prompts))); // the tray opens the dialog
         var shown = (long)updates.State()["offer"]!;
         Assert.True(updates.Offers(shown));
 
@@ -1100,13 +1143,23 @@ public sealed class UpdateTests : IDisposable
         await updates.Tick();
         Assert.Equal(new[] { "changed" }, events); // once
 
+        updates.Deferred(prompts[0]); // the tray's dialog closes without an answer
         _gameRunning = false;
         await updates.Tick();
-        var again = Assert.Single(events, e => e.StartsWith("prompt"));
-        Assert.NotEqual(open, again); // a new request, for the same offer
+        await updates.Tick();
+        Assert.DoesNotContain("prompt", events); // one dialog per version: 0.2.0 was shown already
+        Assert.Single(prompts);
         Assert.Equal(shown, Offer(updates));
-        Assert.True(updates.Offers(shown));
+        Assert.Equal("available", (string?)updates.State()["status"]);
         Assert.Empty(_installs);
+
+        // A newer version asks again; the settings' Install button still installs what is offered.
+        _site.Latest("0.3.0", Sha(Installer));
+        await updates.CheckAsync();
+        await updates.Tick();
+        Assert.Equal(new Version(0, 3, 0), prompts[^1].Latest);
+        await InstallShown(updates);
+        Assert.Equal(Installer, File.ReadAllBytes(Assert.Single(_installs)));
     }
 
     [Fact]

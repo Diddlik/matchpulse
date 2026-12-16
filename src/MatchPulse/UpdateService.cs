@@ -20,15 +20,17 @@ public sealed record UpdatePrompt(long Id, long Offer, Version Current, Version 
 /// SHA-256 change. Every install wish (the dialog, the settings, Silent) is bound to the whole manifest of the offer it
 /// was made for: a check that finds another manifest (or none) drops it, so an installer the Player has not seen is
 /// never installed, and a click for an older offer is ignored.
-/// Without Silent, an installed copy asks once per version with <see cref="PromptRequested"/> (the changelog dialog), at
-/// the first tick while the game is not running and the release notes no longer load (limited by the notes timeout).
-/// The dialog answers with <see cref="InstallAsync"/> (only its offer; that manifest does not ask again in this session,
-/// also when the install failed and a check finds it again; the settings' Install button still works),
-/// <see cref="Later"/> (that version does not ask again in this session; kept per version, so A → B → A does not ask for
-/// A again) or <see cref="Deferred"/> (not shown
-/// or withdrawn: it may ask again). A tick that finds the game running withdraws a request not yet answered (raising
-/// <see cref="Changed"/>, so the tray closes the dialog); it asks again after the game. <see cref="CanShow"/> decides
-/// whether a queued request may still open a dialog, <see cref="Offers"/> whether a dialog already visible still fits.
+/// Without Silent, an installed copy shows at most one dialog per version and session with <see cref="PromptRequested"/>
+/// (the changelog dialog), at the first tick while the game is not running and the release notes no longer load
+/// (limited by the notes timeout). The tray opens it only through <see cref="Show"/>, which marks its version as asked:
+/// from then on that version never asks again in this session, whatever happens to the dialog (withdrawn because the
+/// game started, another installer or SHA-256 of the same version found, Install failed, Later). Kept per version, so
+/// A → B → A does not ask for A again. The dialog answers with <see cref="InstallAsync"/> (installs only its offer; the
+/// settings' Install button still works for another try), <see cref="Later"/> or <see cref="Deferred"/> (closed
+/// without an answer). A request never shown (<see cref="Show"/> refused it, e.g. the game had started) does not count:
+/// it asks again at the next suitable tick. A tick that finds the game running withdraws a request not yet answered
+/// (raising <see cref="Changed"/>, so the tray closes a visible dialog). <see cref="CanShow"/> tells whether a queued
+/// request may still open a dialog, <see cref="Offers"/> whether a dialog already visible still fits.
 /// A portable copy only reports the update. <see cref="Tick"/> is called about once a minute.
 /// </summary>
 public sealed class UpdateService(Updater updater, Func<Config> config, Func<bool> gameRunning, Func<bool> installed,
@@ -50,12 +52,11 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
     long _notesLoading; // the check whose release notes still load (0: none); no prompt meanwhile
     UpdatePrompt? _asking; // the dialog requested and not yet answered (null: none)
     long _prompts; // counts the requests, for UpdatePrompt.Id
-    readonly HashSet<Version> _declined = []; // the versions put off with Later in this session
-    // The manifests whose install the Player asked for in this session (in the dialog or the settings). They never ask
-    // again, also when that install failed (a broken download, a wrong checksum) and a later check finds the same
-    // manifest; the settings' Install button stays available for another try. Another manifest of the same version (new
-    // installer or SHA-256) drops that consent (see the class summary) and so asks again.
-    readonly HashSet<UpdateManifest> _installAsked = [];
+    // The versions that never ask again in this session: a dialog was shown for them (Show), they were put off (Later) or
+    // the Player asked to install them (dialog or settings; also when that install failed and a later check finds the
+    // same version again, even with a corrected SHA-256 or another installer name). Kept per version, not per manifest:
+    // the install consent itself stays bound to the offer (_wanted), only the question is settled.
+    readonly HashSet<Version> _settled = [];
 
     /// <summary>The state changed; read it with <see cref="State"/>.</summary>
     public event Action? Changed;
@@ -156,7 +157,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
             if (_latest is null || !installed() || offer != _offer) return;
             _wanted = _latest;
             _silentInstall = false;
-            _installAsked.Add(_latest); // a failed install must not bring the dialog back for this manifest
+            _settled.Add(_latest.Version); // a failed install must not bring the dialog back for this version
             if (_asking?.Offer == offer) _asking = null; // answered
         }
         await InstallIfWantedAsync(cancellationToken);
@@ -168,14 +169,15 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
     {
         lock (_lock)
         {
-            _declined.Add(prompt.Latest);
+            _settled.Add(prompt.Latest);
             if (_asking?.Id == prompt.Id) _asking = null;
         }
     }
 
-    /// <summary>The dialog of <paramref name="prompt"/> was not shown (the game had started, the request was stale) or
-    /// was withdrawn: it may ask again at the next suitable tick. Never touches a Later and has no effect once another
-    /// request was made.</summary>
+    /// <summary>The request <paramref name="prompt"/> was not shown (the game had started, the request was stale) or its
+    /// dialog was closed without an answer (withdrawn). A request never shown may ask again at the next suitable tick; a
+    /// version whose dialog was shown stays settled (see <see cref="Show"/>). Has no effect once another request was
+    /// made.</summary>
     public void Deferred(UpdatePrompt prompt)
     {
         lock (_lock)
@@ -184,16 +186,32 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
 
     /// <summary>True when the queued <paramref name="prompt"/> may still open a dialog now: it is the request not yet
     /// answered, its offer is still the offer and "available" (not checking, failed or being installed), no release notes
-    /// load and the notes it carries are still the current ones (else the next tick asks again with the new notes), it
-    /// was not put off, Silent is off, the copy is installed and the game is not running. Checked by the UI thread before
-    /// it replaces or opens anything.</summary>
+    /// load and the notes it carries are still the current ones (else the next tick asks again with the new notes), its
+    /// version was not shown, put off or asked to install yet, Silent is off, the copy is installed and the game is not
+    /// running.</summary>
     public bool CanShow(UpdatePrompt prompt)
     {
-        lock (_lock)
-            return _asking?.Id == prompt.Id && _latest is not null && prompt.Offer == _offer && _status == "available" && !_busy
-                && _wanted is null && _notesLoading == 0 && ReferenceEquals(_notes, prompt.Notes) && !Answered()
-                && !config().AutoInstallUpdates && installed() && !gameRunning();
+        lock (_lock) return CanShowLocked(prompt);
     }
+
+    /// <summary>Called by the UI thread right before it opens the dialog of <paramref name="prompt"/>: true (and its
+    /// version is settled for this session, so it never asks again, also after the dialog was withdrawn because the game
+    /// started) when <see cref="CanShow"/> holds; false when the request must not open a dialog (then it does not count
+    /// as shown and the tray calls <see cref="Deferred"/>).</summary>
+    public bool Show(UpdatePrompt prompt)
+    {
+        lock (_lock)
+        {
+            if (!CanShowLocked(prompt)) return false;
+            _settled.Add(prompt.Latest);
+            return true;
+        }
+    }
+
+    bool CanShowLocked(UpdatePrompt prompt) =>
+        _asking?.Id == prompt.Id && _latest is not null && prompt.Offer == _offer && _status == "available" && !_busy
+        && _wanted is null && _notesLoading == 0 && ReferenceEquals(_notes, prompt.Notes) && !Answered()
+        && !config().AutoInstallUpdates && installed() && !gameRunning();
 
     /// <summary>True while a dialog already visible for <paramref name="offer"/> still fits: it is still the offer, its
     /// status is "available" or "checking" (a running check decides with its result, which withdraws the dialog when it
@@ -226,7 +244,8 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         {
             if (_asking is not null && gameRunning())
             {
-                // The game started while the dialog was open (or before it opened): withdraw it, ask again after the game.
+                // The game started while the dialog was open (or before it opened): withdraw it. A dialog already shown
+                // settled its version (Show); a request never shown asks again after the game.
                 _asking = null;
                 withdrawn = true;
             }
@@ -241,9 +260,9 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         if (prompt is not null) PromptRequested?.Invoke(prompt);
     }
 
-    /// <summary>The Player already answered the offer of now (under the lock): put its version off with Later, or asked to
-    /// install this very manifest (even if that install failed).</summary>
-    bool Answered() => _latest is not null && (_declined.Contains(_latest.Version) || _installAsked.Contains(_latest));
+    /// <summary>The version offered now was already asked about in this session (under the lock): its dialog was shown,
+    /// it was put off with Later, or its install was asked for (even if that install failed).</summary>
+    bool Answered() => _latest is not null && _settled.Contains(_latest.Version);
 
     static string Describe(UpdateManifest manifest) => $"{manifest.Version} ({manifest.Installer}, SHA-256 {manifest.Sha256})";
 
