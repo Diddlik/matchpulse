@@ -488,6 +488,69 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Legacy_partial_payload_switching_on_the_recording_keeps_its_games()
+    {
+        _config = _config with { Obs = new ObsSettings() with { Host = "obs-pc", Recording = new(false, "redsec"), Highlight = new(true, "multiplayer") } };
+
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"recordMatches":true}""") });
+
+        Assert.Equal(new ObsMedia(true, "redsec"), _config.Obs.Recording);
+        Assert.Equal(new ObsMedia(true, "multiplayer"), _config.Obs.Highlight);
+        Assert.Equal("obs-pc", _config.Obs.Host);
+
+        // The other legacy switches change only their own part too.
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"highlightReel":false}""") });
+
+        Assert.Equal(new ObsMedia(false, "multiplayer"), _config.Obs.Highlight);
+        Assert.Equal(new ObsMedia(true, "redsec"), _config.Obs.Recording);
+    }
+
+    [Fact]
+    public void Web_switching_the_recording_to_move_keeps_the_replays_deleted_and_both_folders()
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with
+        {
+            Outcomes = obs.WithOutcome(new("otherwise", 4, new("keep", "Aufnahmen"), new("delete", "Replay-Archiv"), new("keep", "Highlights"))),
+        } };
+
+        // What the web outcome row sends for its Full Recording select (app.js saveObsMedia): that medium's action only.
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"outcomes":[{"condition":"otherwise","recording":{"action":"move"}}]}""") });
+
+        var otherwise = _config.Obs.OutcomeRule("otherwise")!;
+        Assert.Equal(new ObsMediaAction("move", "Aufnahmen"), otherwise.Recording);
+        Assert.Equal(new ObsMediaAction("delete", "Replay-Archiv"), otherwise.Replays);
+        Assert.Equal(new ObsMediaAction("keep", "Highlights"), otherwise.Highlight);
+        // The window gets each medium's own action back, not one shared value.
+        var shown = _posted.Last(p => p.Type == "plugin").Payload!["config"]!["outcomes"]!.AsArray().Single(o => (string?)o!["condition"] == "otherwise")!;
+        Assert.Equal(("move", "Aufnahmen"), ((string?)shown["recording"]!["action"], (string?)shown["recording"]!["folder"]));
+        Assert.Equal(("delete", "Replay-Archiv"), ((string?)shown["replays"]!["action"], (string?)shown["replays"]!["folder"]));
+
+        // Then the replays' folder alone: the recording stays a move.
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"outcomes":[{"condition":"otherwise","replays":{"folder":"Archiv"}}]}""") });
+
+        otherwise = _config.Obs.OutcomeRule("otherwise")!;
+        Assert.Equal(new ObsMediaAction("move", "Aufnahmen"), otherwise.Recording);
+        Assert.Equal(new ObsMediaAction("delete", "Archiv"), otherwise.Replays);
+    }
+
+    [Theory]
+    [InlineData("otherwise")]
+    [InlineData("no_end")]
+    public void Payload_naming_an_outcome_twice_is_rejected_and_keeps_the_saved_settings(string condition)
+    {
+        _config = _config with { Obs = new ObsSettings() with { Host = "obs-pc" } };
+        var before = _config.Obs;
+
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse(
+            $$"""{"host":"other","outcomes":[{"condition":"{{condition}}","priority":4},{"condition":"{{condition}}","priority":6}]}""") });
+
+        Assert.Same(before, _config.Obs);
+        Assert.Contains(_posted, p => p.Type == "log"
+            && ((string?)p.Payload![0]!["message"])?.Contains($"Settings not saved: there is more than one OBS outcome '{condition}'") == true);
+    }
+
+    [Fact]
     public void Successive_web_edits_from_a_stale_copy_change_only_the_media_each_edit_touches()
     {
         var obs = new ObsSettings();

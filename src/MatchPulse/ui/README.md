@@ -123,6 +123,10 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
     // legacyBase: { config, rules } (das Plugin vor der Änderung). Übernommen wird nur, was sich gegenüber legacyBase geändert hat.
     // Der Payload ist ein Patch: Fehlende Schlüssel behalten den gespeicherten Wert (z. B. { id: "obs", config: { host: "obs-pc" } }).
     // outcomes werden über condition zusammengeführt; action und folder je Medium einzeln (eine neue action behält den Ordner).
+    // Nennt ein Payload eine condition doppelt, wird er abgelehnt ("there is more than one OBS outcome '…'").
+    // Legacy-Schlüssel (recordMatches, recordGames, highlightReel, deleteReplays) ändern nur ihren Teil (recordMatches behält recording.games).
+    // Die Aktions-Auswahl je Medium in der Outcome-Zeile sendet nur dieses Medium:
+    // { id: "obs", config: { outcomes: [ { condition: "otherwise", recording: { action: "move" } } ] } }.
     // Nach dem Speichern sendet der Host "plugin" (das OBS-Plugin wie gespeichert), und die Oberfläche ersetzt damit ihre Kopie.
     { "id": "audio", "enabled": false, "status": "ready",
       "config": { "apps": [ { "name": "Spotify.exe", "volume": 20 } ], "restoreOnExit": true },

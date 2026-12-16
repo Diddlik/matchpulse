@@ -985,14 +985,10 @@ public sealed class UiHub : IEventSink
             var legacyRules = p["rules"] is JsonArray sent && (ObsMigration.LegacyKeys.Any(Has) || ObsMigration.HasReplayRules(sent));
             foreach (var key in ObsKeys.Where(k => !obs.ContainsKey(k)))
             {
-                var readFromLegacy = key switch
-                {
-                    "recording" => Has("recordMatches") || Has("recordGames"),
-                    "highlight" => Has("highlightReel"),
-                    "deleteReplaysAfterExport" => Has("deleteReplays"),
-                    "replayTriggers" or "ruleOrder" => legacyRules,
-                    _ => false, // outcomes: a legacy victory/kills/otherwise is applied to the saved outcomes
-                };
+                // recording/highlight/deleteReplaysAfterExport start from the saved value too: a legacy key (recordMatches, recordGames,
+                // highlightReel, deleteReplays) then changes only its own part of it, so e.g. recordMatches keeps the saved games.
+                // outcomes: a legacy victory/kills/otherwise is applied to the saved outcomes.
+                var readFromLegacy = key is "replayTriggers" or "ruleOrder" && legacyRules;
                 if (!readFromLegacy && saved[key] is { } value) obs[key] = value.DeepClone();
             }
         }
@@ -1044,6 +1040,9 @@ public sealed class UiHub : IEventSink
     static JsonArray MergeOutcomes(JsonArray saved, JsonArray patch)
     {
         static string? Condition(JsonNode? o) => o is JsonObject obj && obj["condition"] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        // Merging by condition would let a second entry replace the first before Validate could see both: reject it here.
+        if (patch.Select(Condition).OfType<string>().GroupBy(c => c).FirstOrDefault(g => g.Count() > 1) is { } twice)
+            throw new InvalidDataException($"there is more than one OBS outcome '{twice.Key}'.");
         var merged = new JsonArray([.. saved.Select(o => o?.DeepClone())]);
         foreach (var outcome in patch)
         {

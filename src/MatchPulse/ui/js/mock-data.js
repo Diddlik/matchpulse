@@ -32,7 +32,14 @@
           recordMatches: true, recordGames: 'both', killThreshold: 5, victorySeconds: 15,
           victory: { handler: 'matchpulse', fileAction: 'move', folder: '', shortcut: '' },
           kills: { handler: 'obs', fileAction: 'keep', folder: '', shortcut: '' },
-          otherwise: { handler: 'matchpulse', fileAction: 'delete', folder: '', shortcut: '', deleteRecording: true, deleteReplays: false, deleteHighlight: false } },
+          otherwise: { handler: 'matchpulse', fileAction: 'delete', folder: '', shortcut: '', deleteRecording: true, deleteReplays: false, deleteHighlight: false },
+          // New schema: every medium of an Outcome has its own action and folder.
+          outcomes: [
+            { condition: 'victory', priority: 1, recording: { action: 'move', folder: 'Victory' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' },
+            { condition: 'kills', priority: 2, recording: { action: 'keep', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '', obsEndsRecording: true },
+            { condition: 'defeat', priority: 3, recording: { action: 'keep', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' },
+            { condition: 'otherwise', priority: 4, recording: { action: 'delete', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' },
+            { condition: 'no_end', priority: 5, recording: { action: 'keep', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' }] },
         rules: [
           { id: 'r1', event: 'match_started', action: 'start_recording', param: '' },
           { id: 'r2', event: 'kill', action: 'save_replay', param: '' },
