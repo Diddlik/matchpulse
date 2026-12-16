@@ -849,15 +849,31 @@ public sealed class ObsSinkTests : IDisposable
     sealed class FakeObs : IDisposable
     {
         const string Salt = "c2FsdA==", Challenge = "Y2hhbGxlbmdl";
-        readonly HttpListener _listener = new();
+        readonly HttpListener _listener;
         readonly string _password;
 
         public FakeObs(string password)
         {
             _password = password;
-            Port = FreePort();
-            _listener.Prefixes.Add($"http://localhost:{Port}/");
-            _listener.Start();
+            // The probed port can be taken or reserved (http.sys "Access is denied") before the listener
+            // binds it, e.g. when several test runs share the machine, so retry on a fresh port.
+            for (var attempt = 1; ; attempt++)
+            {
+                var listener = new HttpListener();
+                var port = FreePort();
+                listener.Prefixes.Add($"http://localhost:{port}/");
+                try
+                {
+                    listener.Start();
+                    _listener = listener;
+                    Port = port;
+                    break;
+                }
+                catch (HttpListenerException) when (attempt < 10)
+                {
+                    listener.Close();
+                }
+            }
             _ = Task.Run(AcceptAsync);
         }
 
