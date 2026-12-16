@@ -182,8 +182,9 @@ public sealed record Config(
         foreach (var required in new[] { "otherwise", "no_end" })
             if (obs.OutcomeRule(required) is null) throw new InvalidDataException($"{path}: the OBS outcome '{required}' is missing.");
 
+        // FinishReplays still builds a highlight on abort (no_end), regardless of the outcome's highlight action.
         if (obs is { DeleteReplaysAfterExport: true, Highlight.Enabled: true }
-            && obs.Outcomes.FirstOrDefault(o => o.Highlight.Action != "delete"
+            && obs.Outcomes.FirstOrDefault(o => (o.Condition == "no_end" || o.Highlight.Action != "delete")
                 && (o.Replays.Action == "move" || o.Replays.Action == "keep" && !o.Replays.InheritExportCleanup)) is { } conflict)
             throw new InvalidDataException($"{path}: OBS outcome '{conflict.Condition}': replays are set to {conflict.Replays.Action}, but 'delete replays after the highlight video' deletes them.");
         if (obs.RuleOrder.Any(id => id is null)) throw new InvalidDataException($"{path}: the OBS rule order has an empty id.");

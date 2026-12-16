@@ -645,6 +645,34 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Web_export_cleanup_is_rejected_if_an_aborted_match_can_export_and_must_keep_replays()
+    {
+        // FinishReplays exports on abort with global highlights enabled, even when no_end says to delete the highlight.
+        _config = _config with { Obs = new ObsSettings
+        {
+            Highlight = new(true), Replays = new(true),
+            Outcomes =
+            [
+                new("otherwise", 4, Replays: new("keep"), Highlight: new("delete")),
+                new("no_end", 5, Replays: new("keep"), Highlight: new("delete")),
+            ],
+        } };
+        var before = _config.Obs;
+        var path = Path.Combine(_data, "config.json");
+        _config.Save(path);
+        var savedJson = File.ReadAllText(path);
+
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { ["deleteReplaysAfterExport"] = true } });
+
+        Assert.Equal(before, _config.Obs);
+        Assert.Equal(savedJson, File.ReadAllText(path));
+        Assert.False(_config.Obs.DeleteReplays);
+        Assert.Contains(_posted, p => p.Type == "log"
+            && ((string?)p.Payload![0]!["message"])?.Contains("OBS outcome 'no_end': replays are set to keep") == true);
+        Assert.False((bool?)_posted.Last(p => p.Type == "plugin").Payload!["config"]!["deleteReplaysAfterExport"]);
+    }
+
+    [Fact]
     public void Successive_web_edits_from_a_stale_copy_change_only_the_media_each_edit_touches()
     {
         var obs = new ObsSettings();
