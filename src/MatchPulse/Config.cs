@@ -383,16 +383,24 @@ public sealed record ObsSettings
         {
             // The old UI can only show one file action. Apply changes to that view (as the window showed it, which can be older than
             // the saved rule) without replacing media it cannot represent or the edit did not touch.
-            var shown = ObsOutcomeRule.FromLegacy(condition, priority, shownOutcome ?? existing.ToLegacy());
-            // Switching to OBS makes all media keep. An inherited replay keep still allows export cleanup.
+            var shownLegacy = shownOutcome ?? existing.ToLegacy();
+            var shown = ObsOutcomeRule.FromLegacy(condition, priority, shownLegacy);
+            // The old UI shows a folder for the recording only (kept in its copy whatever the file action), none for replays and the
+            // highlight video. A medium whose action alone changed keeps its saved folder, so switching back to move finds it again.
+            var recordingFolderEdited = (outcome?.Folder ?? "") != (shownLegacy.Folder ?? "");
+            static ObsMediaAction Edited(ObsMediaAction edited, ObsMediaAction shownMedia, ObsMediaAction saved, ObsMediaAction result, bool folderEdited) =>
+                edited == shownMedia ? saved : folderEdited ? result : result with { Folder = saved.Folder };
+            // Switching to OBS makes all media keep (with their folders). An inherited replay keep still allows export cleanup.
             var switchingToObs = !existing.HandledByObs && rule.HandledByObs;
             rule = rule with
             {
-                Recording = !switchingToObs && rule.Recording == shown.Recording ? existing.Recording : rule.Recording,
+                Recording = switchingToObs ? rule.Recording with { Folder = existing.Recording.Folder }
+                    : Edited(rule.Recording, shown.Recording, existing.Recording, rule.Recording, recordingFolderEdited),
                 Replays = switchingToObs
-                    ? rule.Replays with { InheritExportCleanup = rule.Replays.InheritExportCleanup || existing.Replays.InheritExportCleanup }
-                    : legacyReplays == shown.Replays ? existing.Replays : rule.Replays,
-                Highlight = !switchingToObs && rule.Highlight == shown.Highlight ? existing.Highlight : rule.Highlight,
+                    ? rule.Replays with { Folder = existing.Replays.Folder, InheritExportCleanup = rule.Replays.InheritExportCleanup || existing.Replays.InheritExportCleanup }
+                    : Edited(legacyReplays, shown.Replays, existing.Replays, rule.Replays, false),
+                Highlight = switchingToObs ? rule.Highlight with { Folder = existing.Highlight.Folder }
+                    : Edited(rule.Highlight, shown.Highlight, existing.Highlight, rule.Highlight, false),
             };
         }
         // JSON migration freezes the old folder name. Legacy with-expressions can still set KillThreshold after Kills.
@@ -589,8 +597,9 @@ public static class ObsMigration
         return settings;
     }
 
-    static bool HasReplayRules(JsonObject obs) => obs["rules"] is JsonArray rules
-        && rules.Any(r => r is JsonObject o && o["action"] is JsonValue a && a.TryGetValue<string>(out var action) && action == "save_replay");
+    static bool HasReplayRules(JsonObject obs) => obs["rules"] is JsonArray rules && HasReplayRules(rules);
+
+    internal static bool HasReplayRules(JsonArray rules) => rules.Any(r => r is JsonObject o && o["action"] is JsonValue a && a.TryGetValue<string>(out var action) && action == "save_replay");
 
     static T? Get<T>(JsonObject obs, string key) => obs[key] is { } node ? node.Deserialize<T>(Json) : default;
 

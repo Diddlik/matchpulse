@@ -121,6 +121,8 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
       "rules": [ { "id": "r1", "event": "kill", "action": "save_replay", "param": "" } ] },   // Legacy: replayTriggers als save_replay-Regeln
     // savePlugin "obs" akzeptiert beide Schemata. Die bestehende Weboberfläche sendet editLegacyObs: true und
     // legacyBase: { config, rules } (das Plugin vor der Änderung). Übernommen wird nur, was sich gegenüber legacyBase geändert hat.
+    // Der Payload ist ein Patch: Fehlende Schlüssel behalten den gespeicherten Wert (z. B. { id: "obs", config: { host: "obs-pc" } }).
+    // outcomes werden über condition zusammengeführt; action und folder je Medium einzeln (eine neue action behält den Ordner).
     // Nach dem Speichern sendet der Host "plugin" (das OBS-Plugin wie gespeichert), und die Oberfläche ersetzt damit ihre Kopie.
     { "id": "audio", "enabled": false, "status": "ready",
       "config": { "apps": [ { "name": "Spotify.exe", "volume": 20 } ], "restoreOnExit": true },

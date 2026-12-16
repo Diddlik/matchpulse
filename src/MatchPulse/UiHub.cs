@@ -942,31 +942,64 @@ public sealed class UiHub : IEventSink
 
     static readonly string[] ObsKeys = ["recording", "replays", "highlight", "outcomes", "replayTriggers", "deleteReplaysAfterExport", "ruleOrder"];
 
-    /// <summary>Reads either schema or a dual-schema snapshot edited against <paramref name="current"/>.</summary>
+    /// <summary>Reads either schema or a dual-schema snapshot edited against <paramref name="current"/>.
+    /// With <paramref name="current"/>, the payload is a patch: a key it does not have keeps its value in <paramref name="current"/>, on every level.
+    /// <c>recording</c>/<c>replays</c>/<c>highlight</c> are merged key by key; <c>outcomes</c> are merged by <c>condition</c> (an outcome the
+    /// payload does not name stays), and in each outcome every medium's <c>action</c> and <c>folder</c> separately (a new action keeps the folder).
+    /// A new-schema key the payload leaves out while it sends its legacy counterpart (e.g. <c>recordMatches</c> for <c>recording</c>) is read
+    /// from the legacy key, as before.</summary>
     public static ObsSettings ObsFrom(JsonObject p, ObsSettings? current = null)
     {
-        var c = p["config"]!;
+        var c = p["config"] as JsonObject ?? [];
+        var saved = current is null ? null : JsonSerializer.SerializeToNode(current, ObsJson)!.AsObject();
+        bool Has(string key) => c.ContainsKey(key);
         var obs = new JsonObject
         {
-            ["enabled"] = (bool?)p["enabled"] ?? false,
-            ["host"] = ((string?)c["host"] ?? "").Trim(),
-            ["port"] = (int?)c["port"] ?? 0,
-            ["password"] = (string?)c["password"] ?? "",
-            ["clipSeconds"] = (double?)c["clipSeconds"] ?? 10,
-            ["reelFolder"] = ((string?)c["reelFolder"] ?? "").Trim(),
-            ["killThreshold"] = (int?)c["killThreshold"] ?? 5,
-            ["victorySeconds"] = (int?)c["victorySeconds"] ?? 15,
-            ["rules"] = JsonSerializer.SerializeToNode(p["rules"]?.AsArray().Select(r => new ObsRule(
-                (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
-                ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0)).ToList() ?? [], ObsJson),
+            ["enabled"] = p.ContainsKey("enabled") ? (bool?)p["enabled"] ?? false : current?.Enabled ?? false,
+            ["host"] = Has("host") ? ((string?)c["host"] ?? "").Trim() : current?.Host ?? "",
+            ["port"] = Has("port") ? (int?)c["port"] ?? 0 : current?.Port ?? 0,
+            ["password"] = Has("password") ? (string?)c["password"] ?? "" : current?.Password ?? "",
+            ["clipSeconds"] = Has("clipSeconds") ? (double?)c["clipSeconds"] ?? 10 : current?.ClipSeconds ?? 10,
+            ["reelFolder"] = Has("reelFolder") ? ((string?)c["reelFolder"] ?? "").Trim() : current?.ReelFolder ?? "",
+            ["killThreshold"] = Has("killThreshold") ? (int?)c["killThreshold"] ?? 5 : current?.KillThreshold ?? 5,
+            ["victorySeconds"] = Has("victorySeconds") ? (int?)c["victorySeconds"] ?? 15 : current?.VictorySeconds ?? 15,
+            // Without "rules", the saved rules stay: in the legacy form (with the replay triggers as save_replay rules), next to
+            // replayTriggers and ruleOrder below, so they read as unchanged.
+            ["rules"] = p["rules"] is JsonArray rules
+                ? JsonSerializer.SerializeToNode(rules.Select(r => new ObsRule(
+                    (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
+                    ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0)).ToList(), ObsJson)
+                : JsonSerializer.SerializeToNode(current?.Rules ?? [], ObsJson),
         };
         foreach (var key in ObsKeys.Concat(ObsMigration.LegacyKeys))
-            if (c[key] is { } value) obs[key] = value.DeepClone();
+            if (c[key] is { } value)
+                obs[key] = (key, saved?[key], value) switch
+                {
+                    ("recording" or "replays" or "highlight", JsonObject savedMedia, JsonObject media) => MergeObject(savedMedia, media),
+                    ("outcomes", JsonArray savedOutcomes, JsonArray outcomes) => MergeOutcomes(savedOutcomes, outcomes),
+                    _ => value.DeepClone(),
+                };
+        if (saved is not null)
+        {
+            // The rules as sent are complete legacy rules (save_replay among them) when they come with legacy keys or save_replay rules.
+            var legacyRules = p["rules"] is JsonArray sent && (ObsMigration.LegacyKeys.Any(Has) || ObsMigration.HasReplayRules(sent));
+            foreach (var key in ObsKeys.Where(k => !obs.ContainsKey(k)))
+            {
+                var readFromLegacy = key switch
+                {
+                    "recording" => Has("recordMatches") || Has("recordGames"),
+                    "highlight" => Has("highlightReel"),
+                    "deleteReplaysAfterExport" => Has("deleteReplays"),
+                    "replayTriggers" or "ruleOrder" => legacyRules,
+                    _ => false, // outcomes: a legacy victory/kills/otherwise is applied to the saved outcomes
+                };
+                if (!readFromLegacy && saved[key] is { } value) obs[key] = value.DeepClone();
+            }
+        }
         JsonObject? shownOutcomes = null;
-        if ((bool?)p["editLegacyObs"] == true && current is not null)
+        if ((bool?)p["editLegacyObs"] == true && current is not null && saved is not null)
         {
             // The web controls retain their original snapshot while applying successive legacy edits.
-            var saved = JsonSerializer.SerializeToNode(current, ObsJson)!.AsObject();
             foreach (var key in ObsKeys)
                 if (saved[key] is { } value) obs[key] = value.DeepClone();
                 else obs.Remove(key);
@@ -996,6 +1029,42 @@ public sealed class UiHub : IEventSink
             }
         }
         return ObsMigration.Read(obs, current, shownOutcomes);
+    }
+
+    /// <summary><paramref name="saved"/> with every key of <paramref name="patch"/> in place of its own.</summary>
+    static JsonObject MergeObject(JsonObject saved, JsonObject patch)
+    {
+        var merged = saved.DeepClone().AsObject();
+        foreach (var (key, value) in patch) merged[key] = value?.DeepClone();
+        return merged;
+    }
+
+    /// <summary>The saved outcomes with the sent ones merged in by condition (new conditions are added): scalars key by key, each medium's
+    /// action and folder separately. A new action without its own <c>inheritExportCleanup</c> does not inherit the export cleanup.</summary>
+    static JsonArray MergeOutcomes(JsonArray saved, JsonArray patch)
+    {
+        static string? Condition(JsonNode? o) => o is JsonObject obj && obj["condition"] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+        var merged = new JsonArray([.. saved.Select(o => o?.DeepClone())]);
+        foreach (var outcome in patch)
+        {
+            if (outcome is not JsonObject sent || Condition(sent) is not { } condition
+                || merged.FirstOrDefault(o => Condition(o) == condition) is not JsonObject target)
+            {
+                merged.Add(outcome?.DeepClone());
+                continue;
+            }
+            foreach (var (key, value) in sent)
+            {
+                if (key is "recording" or "replays" or "highlight" && target[key] is JsonObject savedMedia && value is JsonObject media)
+                {
+                    var medium = MergeObject(savedMedia, media);
+                    if (media.ContainsKey("action") && !media.ContainsKey("inheritExportCleanup")) medium.Remove("inheritExportCleanup");
+                    target[key] = medium;
+                }
+                else target[key] = value?.DeepClone();
+            }
+        }
+        return merged;
     }
 
     static JsonObject Outcome(ObsOutcome o) => new()

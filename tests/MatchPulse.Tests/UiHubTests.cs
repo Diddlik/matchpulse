@@ -278,7 +278,7 @@ public sealed class UiHubTests : IDisposable
             "deleteReplaysAfterExport":false,
             "outcomes":[{"condition":"victory","priority":2,"recording":{"action":"move","folder":"Wins"}},
               {"condition":"defeat","priority":1,"recording":{"action":"delete"},"highlight":{"action":"delete"}},
-              {"condition":"otherwise","priority":3,"shortcut":"Ctrl+Alt+F9"},{"condition":"no_end","priority":4}],
+              {"condition":"otherwise","priority":3,"shortcut":"Ctrl+Alt+F9"},{"condition":"no_end","priority":4},{"condition":"kills","priority":5}],
             "replayTriggers":[{"id":"t1","event":"kill","delaySeconds":1,"fileName":"{kills}"}]},
             "rules":[{"id":"r1","event":"match_started","action":"start_recording"}]}}
             """);
@@ -290,8 +290,10 @@ public sealed class UiHubTests : IDisposable
         Assert.Equal("r1", Assert.Single(saved.ActionRules).Id);
 
         var config = ObsPlugin()["config"]!;
-        Assert.Equal(["victory", "defeat", "otherwise", "no_end"], config["outcomes"]!.AsArray().Select(o => (string?)o!["condition"]));
-        Assert.Equal(("delete", "Ctrl+Alt+F9"), ((string?)config["outcomes"]![1]!["recording"]!["action"], (string?)config["outcomes"]![2]!["shortcut"]));
+        // Outcomes are merged by condition into the saved ones (kills is not removed by leaving it out, so the payload moves it).
+        Assert.Equal(["victory", "kills", "defeat", "otherwise", "no_end"], config["outcomes"]!.AsArray().Select(o => (string?)o!["condition"]));
+        Assert.Equal(5, saved.OutcomeRule("kills")!.Priority);
+        Assert.Equal(("delete", "Ctrl+Alt+F9"), ((string?)config["outcomes"]![2]!["recording"]!["action"], (string?)config["outcomes"]![3]!["shortcut"]));
         // A shortcut alone means OBS ends the recording: ObsSink presses it.
         Assert.Equal(new ObsOutcome("obs", Shortcut: "Ctrl+Alt+F9"), saved.Otherwise);
         Assert.Equal("obs", (string?)config["otherwise"]!["handler"]);
@@ -386,7 +388,8 @@ public sealed class UiHubTests : IDisposable
         var obs = new ObsSettings();
         _config = _config with { Obs = obs with
         {
-            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"), new("delete"))),
+            // The replay folder is not shown by the old window: unchecking the delete must not lose it.
+            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"), new("delete", "Replay-Archiv"))),
         } };
         var shown = ObsSnapshotPayload();
 
@@ -394,6 +397,7 @@ public sealed class UiHubTests : IDisposable
         SaveObs(first.DeepClone().AsObject());
 
         Assert.Equal(new ObsMediaAction("move", "Aufnahmen"), _config.Obs.OutcomeRule("otherwise")!.Recording);
+        Assert.Equal(new ObsMediaAction("keep", "Replay-Archiv"), _config.Obs.OutcomeRule("otherwise")!.Replays);
         var echo = _posted.Last(p => p.Type == "plugin").Payload!.AsObject();
         Assert.Equal("move", (string?)echo["config"]!["otherwise"]!["fileAction"]);
         var nextShown = useEcho ? WithoutWebKeys(echo) : WithoutWebKeys(first);
@@ -403,8 +407,84 @@ public sealed class UiHubTests : IDisposable
         var saved = _config.Obs;
         Assert.Equal("obs-pc", saved.Host);
         Assert.Equal(new ObsMediaAction("move", "Aufnahmen"), saved.OutcomeRule("otherwise")!.Recording);
-        Assert.Equal(new ObsMediaAction("keep"), saved.OutcomeRule("otherwise")!.Replays);
+        Assert.Equal(new ObsMediaAction("keep", "Replay-Archiv"), saved.OutcomeRule("otherwise")!.Replays);
         Assert.Equal(new ObsMediaAction("keep"), saved.OutcomeRule("otherwise")!.Highlight);
+    }
+
+    [Fact]
+    public void Web_switching_the_recording_to_delete_and_back_to_move_keeps_its_folder()
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with { Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"))) } };
+        var shown = WithoutWebKeys(ObsSnapshotPayload());
+
+        foreach (var edit in new Action<JsonNode>[] { c => c["otherwise"]!["fileAction"] = "delete", c => c["otherwise"]!["fileAction"] = "move" })
+        {
+            var plugin = WebEdit(shown, edit);
+            SaveObs(plugin.DeepClone().AsObject());
+            shown = WithoutWebKeys(plugin);
+            Assert.Equal("Aufnahmen", _config.Obs.OutcomeRule("otherwise")!.Recording.Folder);
+        }
+
+        Assert.Equal(new ObsMediaAction("move", "Aufnahmen"), _config.Obs.OutcomeRule("otherwise")!.Recording);
+    }
+
+    [Fact]
+    public void Successive_partial_payloads_change_only_what_each_one_sends()
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with
+        {
+            Enabled = true, Host = "localhost", Port = 4455, Password = "secret", ClipSeconds = 12, ReelFolder = "Reels", KillThreshold = 7, VictorySeconds = 20,
+            Recording = new(true, "redsec"), Replays = new(true, "both"), Highlight = new(true, "multiplayer"),
+            Rules = [new("r1", "kill", "start_replay_buffer"), new("r2", "kill", "save_replay", "{kills}")],
+            Outcomes = obs.WithOutcome(new("victory", 1, new("move", "Siege"), new("keep", "Replay-Archiv"), new("keep", "Highlights"), "")),
+        } };
+        var before = _config.Obs;
+
+        // Each save sends one setting only, without reloading in between.
+        foreach (var config in new[]
+        {
+            """{"outcomes":[{"condition":"victory","replays":{"action":"move","folder":"Replays/{date}"}}]}""",
+            """{"outcomes":[{"condition":"victory","highlight":{"folder":"Best"}}]}""",
+            """{"outcomes":[{"condition":"victory","recording":{"action":"delete"}}]}""",
+            """{"highlight":{"games":"both"}}""",
+            """{"host":"obs-pc"}""",
+        })
+            SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse(config) });
+
+        var saved = _config.Obs;
+        Assert.DoesNotContain(_posted, p => p.Type == "log" && ((string?)p.Payload![0]!["message"])?.StartsWith("Settings not saved") == true);
+        Assert.Equal("obs-pc", saved.Host);
+        Assert.Equal((true, 4455, "secret", 12d, "Reels", 7, 20), (saved.Enabled, saved.Port, saved.Password, saved.ClipSeconds, saved.ReelFolder, saved.KillThreshold, saved.VictorySeconds));
+        Assert.Equal((new ObsMedia(true, "redsec"), new ObsMedia(true, "both"), new ObsMedia(true, "both")), (saved.Recording, saved.Replays, saved.Highlight));
+        Assert.Equal(before.ReplayTriggers, saved.ReplayTriggers);
+        Assert.Equal(before.ActionRules, saved.ActionRules);
+        Assert.Equal(before.Rules.Select(r => r.Id), saved.Rules.Select(r => r.Id));
+        var victory = saved.OutcomeRule("victory")!;
+        Assert.Equal(new ObsMediaAction("delete", "Siege"), victory.Recording);
+        Assert.Equal(new ObsMediaAction("move", "Replays/{date}"), victory.Replays);
+        Assert.Equal(new ObsMediaAction("keep", "Best"), victory.Highlight);
+        Assert.Equal(1, victory.Priority);
+        // The outcomes the payloads do not name stay as they were.
+        Assert.Equal(before.Outcomes.Where(o => o.Condition != "victory"), saved.Outcomes.Where(o => o.Condition != "victory"));
+    }
+
+    [Fact]
+    public void Partial_payload_with_a_conflict_is_rejected_and_keeps_the_saved_settings()
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with
+        {
+            Host = "obs-pc", Highlight = new(true), DeleteReplaysAfterExport = true,
+            Outcomes = [.. obs.Outcomes.Select(o => o with { Replays = new("delete", "Replay-Archiv") })],
+        } };
+        var before = _config.Obs;
+
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"outcomes":[{"condition":"kills","replays":{"action":"keep"}}]}""") });
+
+        Assert.Equal(before, _config.Obs);
+        Assert.Contains(_posted, p => p.Type == "log" && ((string?)p.Payload![0]!["message"])?.Contains("OBS outcome 'kills': replays are set to keep") == true);
     }
 
     [Fact]
@@ -436,7 +516,8 @@ public sealed class UiHubTests : IDisposable
         var otherwise = saved.OutcomeRule("otherwise")!;
         Assert.Equal(new ObsMediaAction("move", "Aufnahmen"), otherwise.Recording);
         Assert.Equal(new ObsMediaAction("keep"), otherwise.Replays);
-        Assert.Equal(new ObsMediaAction("delete"), otherwise.Highlight);
+        // Only the action changed: the move folder stays saved for when the highlight is moved again.
+        Assert.Equal(new ObsMediaAction("delete", "Highlights"), otherwise.Highlight);
     }
 
     [Fact]
