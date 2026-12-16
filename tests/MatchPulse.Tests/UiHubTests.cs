@@ -318,6 +318,49 @@ public sealed class UiHubTests : IDisposable
         Assert.Equal(new ObsOutcome(FileAction: "delete"), _config.Obs.Otherwise);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Editing_the_legacy_recording_folder_keeps_the_other_media_moves(bool editLegacyObs)
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with
+        {
+            RecordMatches = true,
+            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Recordings"), new("move", "Replays"), new("move", "Highlights"))),
+        } };
+        var plugin = ObsSnapshotPayload();
+        plugin["editLegacyObs"] = editLegacyObs;
+        plugin["config"]!["otherwise"]!["folder"] = "New recordings";
+
+        SaveObs(plugin);
+
+        var saved = _config.Obs.OutcomeRule("otherwise")!;
+        Assert.Equal(new ObsMediaAction("move", "New recordings"), saved.Recording);
+        Assert.Equal(new ObsMediaAction("move", "Replays"), saved.Replays);
+        Assert.Equal(new ObsMediaAction("move", "Highlights"), saved.Highlight);
+    }
+
+    [Fact]
+    public void Unchecking_a_legacy_delete_target_keeps_the_other_media_actions()
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with
+        {
+            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Recordings"), new("delete"), new("delete"))),
+        } };
+        var plugin = ObsSnapshotPayload();
+        plugin["editLegacyObs"] = true;
+        plugin["config"]!["otherwise"]!["deleteReplays"] = false;
+
+        SaveObs(plugin);
+
+        var saved = _config.Obs.OutcomeRule("otherwise")!;
+        Assert.Equal(new ObsMediaAction("move", "Recordings"), saved.Recording);
+        Assert.Equal(new ObsMediaAction("keep"), saved.Replays);
+        Assert.Equal(new ObsMediaAction("delete"), saved.Highlight);
+    }
+
     [Fact]
     public void New_schema_with_an_outcome_moving_replays_deleted_after_the_highlight_video_is_not_saved()
     {
@@ -385,6 +428,30 @@ public sealed class UiHubTests : IDisposable
         Assert.False(_config.Obs.Otherwise.DeletesMedia);
         // A replay delete the Outcome asked for itself goes on.
         Assert.Equal(new ObsOutcome("matchpulse", "delete", DeleteRecording: false, DeleteReplays: true), _config.Obs.Kills);
+    }
+
+    [Fact]
+    public void Explicitly_keeping_replays_with_migrated_export_cleanup_is_rejected()
+    {
+        Directory.CreateDirectory(_data);
+        var path = Path.Combine(_data, "config.json");
+        File.WriteAllText(path, """
+            { "webhooks": [], "obs": { "highlightReel": true, "deleteReplays": true,
+              "otherwise": { "fileAction": "delete", "deleteRecording": false, "deleteReplays": true } } }
+            """);
+        Config.Load(path).Save(path);
+        _config = Config.Load(path);
+        var plugin = ObsSnapshotPayload();
+        var otherwise = plugin["config"]!["outcomes"]!.AsArray().First(o => (string?)o!["condition"] == "otherwise")!;
+        otherwise["replays"]!["action"] = "keep";
+
+        SaveObs(plugin);
+
+        Assert.True(_config.Obs.DeleteReplaysAfterExport);
+        Assert.Equal("delete", _config.Obs.OutcomeRule("otherwise")!.Replays.Action);
+        Assert.Equal("delete", Config.Load(path).Obs.OutcomeRule("otherwise")!.Replays.Action);
+        Assert.Contains(_posted, p => p.Type == "log"
+            && ((string?)p.Payload![0]!["message"])?.Contains("OBS outcome 'otherwise': replays are set to keep") == true);
     }
 
     [Fact]

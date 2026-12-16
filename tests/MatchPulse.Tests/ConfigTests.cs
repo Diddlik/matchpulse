@@ -340,9 +340,13 @@ public class ConfigTests
 
         Assert.True(obs.DeleteReplaysAfterExport);
         Assert.All(obs.Outcomes.Where(o => o.Condition != "kills"), o =>
-            Assert.All(o.Media, medium => Assert.Equal("keep", medium.Action.Action)));
+        {
+            Assert.All(o.Media, medium => Assert.Equal("keep", medium.Action.Action));
+            Assert.True(o.Replays.InheritExportCleanup);
+        });
         Assert.Equal(new ObsOutcome("obs"), obs.Victory);
         Assert.True(obs.Kills.DeleteReplays);
+        Assert.False(obs.OutcomeRule("kills")!.Replays.InheritExportCleanup);
     }
 
     const string ValidOutcomes = """[{ "condition": "victory", "priority": 1 }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""";

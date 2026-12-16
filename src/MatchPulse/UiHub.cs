@@ -923,7 +923,6 @@ public sealed class UiHub : IEventSink
                     ["recording"] = JsonSerializer.SerializeToNode(obs.Recording, ObsJson), ["replays"] = JsonSerializer.SerializeToNode(obs.Replays, ObsJson),
                     ["highlight"] = JsonSerializer.SerializeToNode(obs.Highlight, ObsJson), ["outcomes"] = JsonSerializer.SerializeToNode(obs.Outcomes, ObsJson),
                     ["replayTriggers"] = JsonSerializer.SerializeToNode(obs.ReplayTriggers, ObsJson), ["deleteReplaysAfterExport"] = obs.DeleteReplaysAfterExport,
-                    ["legacyReplayCleanup"] = obs.LegacyReplayCleanup,
                     ["ruleOrder"] = JsonSerializer.SerializeToNode(obs.RuleOrder, ObsJson),
                     // Legacy controls still edit these values in the settings window.
                     ["highlightReel"] = obs.HighlightReel, ["deleteReplays"] = obs.DeleteReplays, ["recordMatches"] = obs.RecordMatches, ["recordGames"] = obs.RecordGames,
@@ -939,7 +938,7 @@ public sealed class UiHub : IEventSink
 
     static readonly JsonSerializerOptions ObsJson = new(JsonSerializerDefaults.Web);
 
-    static readonly string[] ObsKeys = ["recording", "replays", "highlight", "outcomes", "replayTriggers", "deleteReplaysAfterExport", "legacyReplayCleanup", "ruleOrder"];
+    static readonly string[] ObsKeys = ["recording", "replays", "highlight", "outcomes", "replayTriggers", "deleteReplaysAfterExport", "ruleOrder"];
 
     /// <summary>Reads either schema or a dual-schema snapshot edited against <paramref name="current"/>.</summary>
     public static ObsSettings ObsFrom(JsonObject p, ObsSettings? current = null)
