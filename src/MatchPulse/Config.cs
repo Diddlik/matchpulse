@@ -168,10 +168,11 @@ public sealed record Config(
                 if (action.Folder is null || action.Action == "move" && !IsMoveFolder(action.Folder))
                     throw new InvalidDataException($"{path}: OBS outcome '{condition}': moving the {medium} needs a folder that is a full path or relative.");
             }
-            if (!ObsOutcome.Handlers.Contains(outcome.Handler))
-                throw new InvalidDataException($"{path}: OBS outcome '{condition}': the handler '{outcome.Handler}' is unknown; handlers are {string.Join(", ", ObsOutcome.Handlers)}.");
             if (outcome.Shortcut is null || outcome.Shortcut != "" && Hotkey.Parse(outcome.Shortcut) is null)
                 throw new InvalidDataException($"{path}: OBS outcome '{condition}': the shortcut must be like Ctrl+Alt+F9 (or empty for none).");
+            // OBS ends such a recording itself: MatchPulse does nothing with its media.
+            if (outcome.HandledByObs && outcome.Media.FirstOrDefault(m => m.Action.Action != "keep") is { Name: { } handled } handledAction)
+                throw new InvalidDataException($"{path}: OBS outcome '{condition}': OBS ends the recording (shortcut), so the {handled} must be kept, not set to {handledAction.Action.Action}.");
         }
         if (obs.Outcomes.GroupBy(o => o.Priority).FirstOrDefault(g => g.Count() > 1) is { } samePriority)
             throw new InvalidDataException($"{path}: the OBS outcomes {string.Join(" and ", samePriority.Select(o => $"'{o.Condition}'"))} have the same priority {samePriority.Key}.");
@@ -180,10 +181,13 @@ public sealed record Config(
         foreach (var required in new[] { "otherwise", "no_end" })
             if (obs.OutcomeRule(required) is null) throw new InvalidDataException($"{path}: the OBS outcome '{required}' is missing.");
 
-        // The replays of a highlight video are deleted after it: an outcome that keeps or moves them while it builds the video contradicts that.
+        // The replays of a highlight video are deleted after it. "keep" leaves the replays as they are at the end of the Match,
+        // so that cleanup still runs (as the "delete replays" option of before did, whatever the Outcome said, also for Outcomes handled by OBS);
+        // "move" asks for them elsewhere, which contradicts deleting them. An Outcome that deletes its highlight builds none.
         if (obs is { DeleteReplaysAfterExport: true, Highlight.Enabled: true }
-            && obs.Outcomes.FirstOrDefault(o => o.Highlight.Action != "delete" && o.Replays.Action is "keep" or "move") is { } conflict)
+            && obs.Outcomes.FirstOrDefault(o => o.Highlight.Action != "delete" && o.Replays.Action == "move") is { } conflict)
             throw new InvalidDataException($"{path}: OBS outcome '{conflict.Condition}': replays are set to {conflict.Replays.Action}, but 'delete replays after the highlight video' deletes them.");
+        if (obs.RuleOrder.Any(id => id is null)) throw new InvalidDataException($"{path}: the OBS rule order has an empty id.");
     }
 
     /// <summary>A move's folder: not empty, and a full path or a relative one (not <c>C:x</c> or <c>\x</c>, which depend on the current folder),
@@ -294,24 +298,53 @@ public sealed record ObsSettings
     [JsonIgnore]
     public ObsOutcome Otherwise { get => LegacyOutcome("otherwise"); init => Outcomes = WithLegacy("otherwise", value); }
 
-    /// <summary>Legacy: the <see cref="ReplayTriggers"/> as <c>save_replay</c> rules (first, so a replay is saved as close to its
-    /// Game Event as it can), then <see cref="ActionRules"/>. Setting it splits the <c>save_replay</c> rules off into <see cref="ReplayTriggers"/>.</summary>
+    /// <summary>The ids of <see cref="ReplayTriggers"/> and <see cref="ActionRules"/> in the order they run for one Game Event
+    /// (a <c>start_replay_buffer</c> before the <c>save_replay</c> that needs it). Empty, or for an id not in it: the replay triggers first
+    /// (so a replay is saved as close to its Game Event as it can), then the action rules. Set by <see cref="Rules"/> when the rules of
+    /// before ran in another order.</summary>
+    public IReadOnlyList<string> RuleOrder { get; init => field = value ?? []; } = [];
+
+    /// <summary>Legacy: the <see cref="ReplayTriggers"/> as <c>save_replay</c> rules and the <see cref="ActionRules"/>, in <see cref="RuleOrder"/>.
+    /// Setting it splits the <c>save_replay</c> rules off into <see cref="ReplayTriggers"/> (without duplicates: same event, delay and file name)
+    /// and keeps their order in <see cref="RuleOrder"/>.</summary>
     [JsonIgnore]
     public IReadOnlyList<ObsRule> Rules
     {
-        get => [.. ReplayTriggers.Select(t => t.ToRule()), .. ActionRules];
+        get
+        {
+            List<ObsRule> rules = [.. ReplayTriggers.Select(t => t?.ToRule()!), .. ActionRules];
+            if (RuleOrder.Count == 0) return rules;
+            var position = new Dictionary<string, int>();
+            for (var i = 0; i < RuleOrder.Count; i++)
+                if (RuleOrder[i] is { } id) position.TryAdd(id, i);
+            return [.. rules.OrderBy(r => r?.Id is { } id && position.TryGetValue(id, out var i) ? i : int.MaxValue)]; // stable
+        }
         init
         {
-            value ??= [];
-            ActionRules = [.. value.Where(r => r?.Action != "save_replay")];
-            ReplayTriggers = [.. value.Where(r => r?.Action == "save_replay").Select(ReplayTrigger.FromRule)];
+            List<ObsRule> rules = [.. value ?? []];
+            List<ReplayTrigger> triggers = [];
+            List<string?> order = []; // per rule: its id, or that of the trigger it duplicates
+            foreach (var rule in rules)
+            {
+                if (rule?.Action != "save_replay") { order.Add(rule?.Id); continue; }
+                var trigger = ReplayTrigger.FromRule(rule);
+                var same = triggers.FirstOrDefault(t => (t.Event, t.DelaySeconds, t.FileName) == (trigger.Event, trigger.DelaySeconds, trigger.FileName));
+                if (same is null) triggers.Add(trigger);
+                order.Add((same ?? trigger).Id);
+            }
+            ActionRules = [.. rules.Where(r => r?.Action != "save_replay")];
+            ReplayTriggers = triggers;
+            // A duplicate runs where its last copy ran: a copy before the replay buffer was started saved nothing, the one after it did.
+            List<string> ids = [.. order.Select((id, i) => (id, i)).Where(x => x.id is not null).GroupBy(x => x.id!).OrderBy(g => g.Max(x => x.i)).Select(g => g.Key)];
+            RuleOrder = ids.SequenceEqual(triggers.Select(t => t.Id).Concat(ActionRules.Select(r => r?.Id)).OfType<string>()) ? [] : ids;
         }
     }
 
     /// <summary>The rule of <paramref name="condition"/> in <see cref="Outcomes"/>, if any.</summary>
     public ObsOutcomeRule? OutcomeRule(string condition) => Outcomes.FirstOrDefault(o => o?.Condition == condition);
 
-    ObsOutcome LegacyOutcome(string condition) => OutcomeRule(condition)?.ToLegacy() ?? new();
+    /// <summary>Legacy: the Outcome of <paramref name="condition"/> (<c>victory</c>, <c>kills</c>, <c>otherwise</c>) as before.</summary>
+    public ObsOutcome LegacyOutcome(string condition) => OutcomeRule(condition)?.ToLegacy() ?? new();
 
     IReadOnlyList<ObsOutcomeRule> WithLegacy(string condition, ObsOutcome? outcome) =>
         WithOutcome(ObsOutcomeRule.FromLegacy(condition, OutcomeRule(condition)?.Priority ?? ObsOutcomeRule.DefaultPriority(condition), outcome ?? new()));
@@ -351,11 +384,13 @@ public sealed record ObsMedia(bool Enabled = false, string Games = "both");
 public sealed record ObsMediaAction(string Action = "keep", string Folder = "");
 
 /// <summary>What happens at the end of a Match that fits <see cref="Condition"/> (<see cref="Conditions"/>); of the conditions that fit,
-/// the one with the lowest <see cref="Priority"/> runs. <see cref="Handler"/> <c>matchpulse</c>: MatchPulse stops the recording and applies
-/// the media actions; <c>obs</c>: OBS handles the recording itself, MatchPulse only presses <see cref="Shortcut"/> (like <c>Ctrl+Alt+F9</c>, "" for none)
-/// and keeps every medium. <c>no_end</c>: the Match had no end screen (the game was closed or MatchPulse stopped).</summary>
+/// the one with the lowest <see cref="Priority"/> runs. Without <see cref="Shortcut"/>, MatchPulse stops the recording and applies the media actions.
+/// With a <see cref="Shortcut"/> (like <c>Ctrl+Alt+F9</c>), OBS ends the recording itself: MatchPulse only presses the shortcut and keeps every medium.
+/// <see cref="ObsEndsRecording"/>: OBS ends the recording also without a shortcut (an Outcome of before with handler <c>obs</c> and no shortcut);
+/// only written when set. <c>no_end</c>: the Match had no end screen (the game was closed or MatchPulse stopped).</summary>
 public sealed record ObsOutcomeRule(string Condition, int Priority, ObsMediaAction? Recording = null, ObsMediaAction? Replays = null,
-    ObsMediaAction? Highlight = null, string Shortcut = "", string Handler = "matchpulse")
+    ObsMediaAction? Highlight = null, string Shortcut = "",
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ObsEndsRecording = false)
 {
     public static readonly string[] Conditions = ["victory", "kills", "defeat", "otherwise", "no_end"];
     public static readonly string[] MediaActions = ["keep", "move", "delete"];
@@ -370,13 +405,22 @@ public sealed record ObsOutcomeRule(string Condition, int Priority, ObsMediaActi
     public ObsMediaAction Highlight { get; init; } = Highlight ?? new();
 
     /// <summary>The media by their name in settings and messages.</summary>
+    [JsonIgnore]
     public IEnumerable<(string Name, ObsMediaAction Action)> Media => [("recording", Recording), ("replays", Replays), ("highlight", Highlight)];
 
-    /// <summary>The rule for a legacy Outcome: <c>obs</c> keeps its <see cref="Shortcut"/> and every medium; <c>move</c> moves the recording;
-    /// <c>delete</c> deletes each medium selected by its Delete flag.</summary>
+    /// <summary>OBS ends the recording: there is a <see cref="Shortcut"/>, or <see cref="ObsEndsRecording"/>.</summary>
+    [JsonIgnore]
+    public bool HandledByObs => !string.IsNullOrEmpty(Shortcut) || ObsEndsRecording;
+
+    /// <summary>The rule for a legacy Outcome: <c>obs</c> keeps its <see cref="Shortcut"/> and every medium (with <see cref="ObsEndsRecording"/>
+    /// when it has no shortcut, so OBS still ends the recording); <c>move</c> moves the recording; <c>delete</c> deletes each medium selected by its Delete flag.</summary>
     public static ObsOutcomeRule FromLegacy(string condition, int priority, ObsOutcome outcome)
     {
-        if (outcome.Handler == "obs") return new(condition, priority, Shortcut: outcome.Shortcut ?? "", Handler: "obs");
+        if (outcome.Handler == "obs")
+        {
+            var shortcut = outcome.Shortcut ?? "";
+            return new(condition, priority, Shortcut: shortcut, ObsEndsRecording: shortcut == "");
+        }
         static ObsMediaAction Delete(bool delete) => new(delete ? "delete" : "keep");
         return outcome.FileAction switch
         {
@@ -389,7 +433,7 @@ public sealed record ObsOutcomeRule(string Condition, int Priority, ObsMediaActi
     /// <summary>The legacy Outcome of this rule (what <see cref="ObsSink"/> runs): handler <c>obs</c> with its shortcut, a moved recording is
     /// a <c>move</c>, any deleted medium a <c>delete</c> with its Delete flags.</summary>
     public ObsOutcome ToLegacy() =>
-        Handler == "obs" ? new("obs", Shortcut: Shortcut ?? "")
+        HandledByObs ? new("obs", Shortcut: Shortcut ?? "")
         : Recording?.Action == "move" ? new("matchpulse", "move", Recording.Folder ?? "")
         : Media.Any(m => m.Action?.Action == "delete")
             ? new("matchpulse", "delete", DeleteRecording: Recording?.Action == "delete", DeleteReplays: Replays?.Action == "delete", DeleteHighlight: Highlight?.Action == "delete")
@@ -428,61 +472,60 @@ public static class ObsMigration
         }
     }
 
-    /// <summary>The settings in <paramref name="obs"/>: the new keys, with the legacy keys on top where they say something else than
-    /// the new ones (the settings window of before sends both). <c>save_replay</c> rules become <see cref="ReplayTrigger"/>s without duplicates.</summary>
-    public static ObsSettings Read(JsonObject obs)
+    /// <summary>The settings in <paramref name="obs"/>: the new keys, with each legacy key on top where it was changed. A legacy key counts as changed
+    /// when it says something else than <paramref name="current"/> (the saved settings, which the settings window sent in both schemas) or, without
+    /// <paramref name="current"/> (a config file), than the new keys. So a window that changes only legacy keys (the settings window of before) or
+    /// only new keys (and sends the legacy ones back as they were) is saved as changed. The same for <c>rules</c>, which there is the legacy list with
+    /// the <c>save_replay</c> rules: these become <see cref="ReplayTrigger"/>s without duplicates, in the order they ran (<see cref="ObsSettings.RuleOrder"/>).</summary>
+    public static ObsSettings Read(JsonObject obs, ObsSettings? current = null)
     {
         var legacy = LegacyKeys.Where(obs.ContainsKey).ToList();
         var clean = obs.DeepClone().AsObject();
         foreach (var key in LegacyKeys) clean.Remove(key);
-        // The settings window of before only knows save_replay rules: those are all the triggers.
-        if (legacy.Count > 0) clean.Remove("replayTriggers");
         var settings = clean.Deserialize<ObsSettings>(Json) ?? new();
+        var before = current ?? settings;
 
-        if (legacy.Count > 0)
+        if (obs.ContainsKey("recordMatches") && Get<bool>(obs, "recordMatches") is var record && record != before.RecordMatches)
+            settings = settings with { RecordMatches = record };
+        if (obs.ContainsKey("recordGames") && Get<string>(obs, "recordGames") is var games && games != before.RecordGames)
+            settings = settings with { RecordGames = games! };
+        if (obs.ContainsKey("highlightReel") && Get<bool>(obs, "highlightReel") is var reel && reel != before.HighlightReel)
+            settings = settings with { HighlightReel = reel };
+        // The "delete replays" of before deleted the replays of a highlight video whatever its Outcome said: that is DeleteReplaysAfterExport,
+        // the Outcomes keep what they said (keep stays keep), and switching it off ends that cleanup.
+        if (obs.ContainsKey("deleteReplays") && Get<bool>(obs, "deleteReplays") is var deleteReplays && deleteReplays != before.DeleteReplays)
+            settings = settings with { DeleteReplays = deleteReplays };
+        foreach (var condition in new[] { "victory", "kills", "otherwise" }.Where(obs.ContainsKey))
         {
-            if (obs.ContainsKey("recordMatches")) settings = settings with { RecordMatches = Get<bool>(obs, "recordMatches") };
-            if (obs.ContainsKey("recordGames")) settings = settings with { RecordGames = Get<string>(obs, "recordGames")! };
-            if (obs.ContainsKey("highlightReel")) settings = settings with { HighlightReel = Get<bool>(obs, "highlightReel") };
-            if (obs.ContainsKey("deleteReplays")) settings = settings with { DeleteReplays = Get<bool>(obs, "deleteReplays") };
-            foreach (var condition in new[] { "victory", "kills", "otherwise" }.Where(obs.ContainsKey))
-            {
-                var outcome = LegacyOutcome(condition, obs[condition]);
-                var current = settings.OutcomeRule(condition);
-                if (current is not null && current.ToLegacy() == outcome) continue;
-                var rule = ObsOutcomeRule.FromLegacy(condition, current?.Priority ?? ObsOutcomeRule.DefaultPriority(condition), outcome);
-                // A move to no folder went to a folder named after the Outcome.
-                if (rule.Recording.Action == "move" && string.IsNullOrWhiteSpace(rule.Recording.Folder))
-                    rule = rule with
-                    {
-                        Recording = new("move", condition switch { "victory" => "Victory", "kills" => $"{settings.KillThreshold}+ Kills", _ => "Other" }),
-                    };
-                settings = settings with { Outcomes = settings.WithOutcome(rule) };
-            }
-            // Before, the replays of a highlight video were deleted after it whatever its Outcome said; now the Outcome says so.
-            if (settings is { DeleteReplaysAfterExport: true, Highlight.Enabled: true })
-                settings = settings with
+            var outcome = LegacyOutcome(condition, obs[condition]);
+            if (outcome == before.LegacyOutcome(condition)) continue;
+            var rule = ObsOutcomeRule.FromLegacy(condition, settings.OutcomeRule(condition)?.Priority ?? ObsOutcomeRule.DefaultPriority(condition), outcome);
+            // A move to no folder went to a folder named after the Outcome.
+            if (rule.Recording.Action == "move" && string.IsNullOrWhiteSpace(rule.Recording.Folder))
+                rule = rule with
                 {
-                    Outcomes = [.. settings.Outcomes.Select(o => o is null || o.Highlight.Action == "delete" || o.Replays.Action == "delete" ? o
-                        : o with { Replays = new("delete") })],
+                    Recording = new("move", condition switch { "victory" => "Victory", "kills" => $"{settings.KillThreshold}+ Kills", _ => "Other" }),
                 };
+            settings = settings with { Outcomes = settings.WithOutcome(rule) };
         }
 
-        if (settings.ActionRules.Any(r => r?.Action == "save_replay"))
+        // "rules" as read: the action rules, and in the legacy schema the save_replay rules among them.
+        var rules = settings.ActionRules;
+        var fromReplayRules = false;
+        if (legacy.Count > 0 && current is not null)
         {
-            var triggers = settings.ReplayTriggers
-                .Concat(settings.ActionRules.Where(r => r?.Action == "save_replay").Select(ReplayTrigger.FromRule))
-                .DistinctBy(t => (t?.Event, t?.DelaySeconds, t?.FileName))
-                .ToList();
-            settings = settings with
-            {
-                ActionRules = [.. settings.ActionRules.Where(r => r?.Action != "save_replay")],
-                ReplayTriggers = triggers,
-                Replays = settings.Replays with { Enabled = true },
-            };
+            // The settings window: its rules are the legacy list of current (the replay triggers come from "replayTriggers"),
+            // unless the window of before changed them (then its save_replay rules are all the replay triggers).
+            fromReplayRules = !rules.SequenceEqual(current.Rules);
+            settings = fromReplayRules ? settings with { Rules = rules } : settings with { ActionRules = [.. rules.Where(r => r?.Action != "save_replay")] };
         }
-        else if (legacy.Count > 0 && settings.ReplayTriggers.Count > 0)
-            settings = settings with { Replays = settings.Replays with { Enabled = true } };
+        else if (rules.Any(r => r?.Action == "save_replay"))
+        {
+            fromReplayRules = true;
+            settings = settings with { Rules = settings.Rules }; // the replay triggers and all of rules, in their order, split again
+        }
+        // The replays of before were saved by save_replay rules alone.
+        if (fromReplayRules && settings.ReplayTriggers.Count > 0) settings = settings with { Replays = settings.Replays with { Enabled = true } };
         return settings;
     }
 

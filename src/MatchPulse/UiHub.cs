@@ -344,7 +344,7 @@ public sealed class UiHub : IEventSink
             case "savePlugin" when (string?)payload!["id"] == "obs":
                 var reelWasOn = _config().Obs.HighlightReel;
                 ObsSettings obsSettings;
-                try { obsSettings = ObsFrom(payload!.AsObject()); }
+                try { obsSettings = ObsFrom(payload!.AsObject(), _config().Obs); }
                 catch (Exception e) when (e is InvalidDataException or JsonException)
                 {
                     Logged(DateTimeOffset.Now, LogLevel.Error, $"Settings not saved: {e.Message}");
@@ -923,7 +923,9 @@ public sealed class UiHub : IEventSink
                     ["recording"] = JsonSerializer.SerializeToNode(obs.Recording, ObsJson), ["replays"] = JsonSerializer.SerializeToNode(obs.Replays, ObsJson),
                     ["highlight"] = JsonSerializer.SerializeToNode(obs.Highlight, ObsJson), ["outcomes"] = JsonSerializer.SerializeToNode(obs.Outcomes, ObsJson),
                     ["replayTriggers"] = JsonSerializer.SerializeToNode(obs.ReplayTriggers, ObsJson), ["deleteReplaysAfterExport"] = obs.DeleteReplaysAfterExport,
-                    // Legacy keys, from the new ones, for the settings window of before. A payload with them is read by ObsMigration.Read.
+                    ["ruleOrder"] = JsonSerializer.SerializeToNode(obs.RuleOrder, ObsJson),
+                    // Legacy keys, from the new ones, for the settings window of before. A payload with them is read by ObsMigration.Read:
+                    // the keys changed against the saved settings are saved, whichever schema they are in.
                     ["highlightReel"] = obs.HighlightReel, ["deleteReplays"] = obs.DeleteReplays, ["recordMatches"] = obs.RecordMatches, ["recordGames"] = obs.RecordGames,
                     ["victory"] = Outcome(obs.Victory), ["kills"] = Outcome(obs.Kills), ["otherwise"] = Outcome(obs.Otherwise) },
                 // Legacy: the action rules and the replay triggers as save_replay rules.
@@ -937,12 +939,13 @@ public sealed class UiHub : IEventSink
 
     static readonly JsonSerializerOptions ObsJson = new(JsonSerializerDefaults.Web);
 
-    static readonly string[] ObsKeys = ["recording", "replays", "highlight", "outcomes", "replayTriggers", "deleteReplaysAfterExport"];
+    static readonly string[] ObsKeys = ["recording", "replays", "highlight", "outcomes", "replayTriggers", "deleteReplaysAfterExport", "ruleOrder"];
 
     /// <summary>The OBS settings of the settings window: the new schema (<c>recording</c>, <c>outcomes</c>, ...), the legacy one
-    /// (<c>recordMatches</c>, <c>victory</c>, ...) or both, where the legacy keys win when they say something else.
+    /// (<c>recordMatches</c>, <c>victory</c>, ...) or both, as a snapshot sends them. With both, a legacy key that says something else than
+    /// <paramref name="current"/> (the saved settings) was changed and wins; else the new keys do (see <see cref="ObsMigration.Read"/>).
     /// Throws <see cref="InvalidDataException"/> for a legacy Outcome that cannot be read.</summary>
-    public static ObsSettings ObsFrom(JsonObject p)
+    public static ObsSettings ObsFrom(JsonObject p, ObsSettings? current = null)
     {
         var c = p["config"]!;
         var obs = new JsonObject
@@ -961,7 +964,7 @@ public sealed class UiHub : IEventSink
         };
         foreach (var key in ObsKeys.Concat(ObsMigration.LegacyKeys))
             if (c[key] is { } value) obs[key] = value.DeepClone();
-        return ObsMigration.Read(obs);
+        return ObsMigration.Read(obs, current);
     }
 
     static JsonObject Outcome(ObsOutcome o) => new()
