@@ -119,7 +119,9 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
                   "replayTriggers": [ { "id": "t1", "event": "kill", "delaySeconds": 0, "fileName": "" } ], "deleteReplaysAfterExport": false,
                   "recordMatches": true, "victory": { "handler": "matchpulse", "fileAction": "keep", … }, … },   // Legacy-Schlüssel, aus dem neuen Schema
       "rules": [ { "id": "r1", "event": "kill", "action": "save_replay", "param": "" } ] },   // Legacy: replayTriggers als save_replay-Regeln
-    // savePlugin "obs" akzeptiert beide Schemata. Die bestehende Weboberfläche sendet editLegacyObs: true.
+    // savePlugin "obs" akzeptiert beide Schemata. Die bestehende Weboberfläche sendet editLegacyObs: true und
+    // legacyBase: { config, rules } (das Plugin vor der Änderung). Übernommen wird nur, was sich gegenüber legacyBase geändert hat.
+    // Nach dem Speichern sendet der Host "plugin" (das OBS-Plugin wie gespeichert), und die Oberfläche ersetzt damit ihre Kopie.
     { "id": "audio", "enabled": false, "status": "ready",
       "config": { "apps": [ { "name": "Spotify.exe", "volume": 20 } ], "restoreOnExit": true },
       "rules": [ { "id": "r4", "event": "match_started", "action": "duck", "param": "" } ] }

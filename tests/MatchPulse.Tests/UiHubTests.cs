@@ -361,6 +361,84 @@ public sealed class UiHubTests : IDisposable
         Assert.Equal(new ObsMediaAction("delete"), saved.Highlight);
     }
 
+    /// <summary>What app.js's editPlug sends for OBS: the edited copy, with the copy as it was before the edit as legacyBase.</summary>
+    static JsonObject WebEdit(JsonObject shown, Action<JsonNode> edit)
+    {
+        var plugin = shown.DeepClone().AsObject();
+        edit(plugin["config"]!);
+        plugin["editLegacyObs"] = true;
+        plugin["legacyBase"] = new JsonObject { ["config"] = shown["config"]!.DeepClone(), ["rules"] = shown["rules"]!.DeepClone() };
+        return plugin;
+    }
+
+    static JsonObject WithoutWebKeys(JsonObject plugin)
+    {
+        var copy = plugin.DeepClone().AsObject();
+        foreach (var key in new[] { "editLegacyObs", "legacyBase", "status", "lastError" }) copy.Remove(key);
+        return copy;
+    }
+
+    [Theory]
+    [InlineData(false)] // the window keeps its own edited copy (no echo received yet)
+    [InlineData(true)]  // the window took the plugin echoed after the first save
+    public void Unchecking_a_legacy_replay_delete_then_changing_the_host_keeps_the_recording_move(bool useEcho)
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with
+        {
+            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"), new("delete"))),
+        } };
+        var shown = ObsSnapshotPayload();
+
+        var first = WebEdit(shown, c => c["otherwise"]!["deleteReplays"] = false);
+        SaveObs(first.DeepClone().AsObject());
+
+        Assert.Equal(new ObsMediaAction("move", "Aufnahmen"), _config.Obs.OutcomeRule("otherwise")!.Recording);
+        var echo = _posted.Last(p => p.Type == "plugin").Payload!.AsObject();
+        Assert.Equal("move", (string?)echo["config"]!["otherwise"]!["fileAction"]);
+        var nextShown = useEcho ? WithoutWebKeys(echo) : WithoutWebKeys(first);
+
+        SaveObs(WebEdit(nextShown, c => c["host"] = "obs-pc"));
+
+        var saved = _config.Obs;
+        Assert.Equal("obs-pc", saved.Host);
+        Assert.Equal(new ObsMediaAction("move", "Aufnahmen"), saved.OutcomeRule("otherwise")!.Recording);
+        Assert.Equal(new ObsMediaAction("keep"), saved.OutcomeRule("otherwise")!.Replays);
+        Assert.Equal(new ObsMediaAction("keep"), saved.OutcomeRule("otherwise")!.Highlight);
+    }
+
+    [Fact]
+    public void Successive_web_edits_from_a_stale_copy_change_only_the_media_each_edit_touches()
+    {
+        var obs = new ObsSettings();
+        _config = _config with { Obs = obs with
+        {
+            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"), new("delete"), new("move", "Highlights"))),
+        } };
+        // The window never takes the echo: each edit starts from its own previous copy.
+        var shown = WithoutWebKeys(ObsSnapshotPayload());
+        foreach (var edit in new Action<JsonNode>[]
+        {
+            c => c["otherwise"]!["deleteReplays"] = false,
+            c => c["host"] = "obs-pc",
+            c => c["otherwise"]!["deleteHighlight"] = true,
+            c => c["port"] = 4456,
+            c => c["recordMatches"] = true,
+        })
+        {
+            var plugin = WebEdit(shown, edit);
+            SaveObs(plugin.DeepClone().AsObject());
+            shown = WithoutWebKeys(plugin);
+        }
+
+        var saved = _config.Obs;
+        Assert.Equal(("obs-pc", 4456, true), (saved.Host, saved.Port, saved.RecordMatches));
+        var otherwise = saved.OutcomeRule("otherwise")!;
+        Assert.Equal(new ObsMediaAction("move", "Aufnahmen"), otherwise.Recording);
+        Assert.Equal(new ObsMediaAction("keep"), otherwise.Replays);
+        Assert.Equal(new ObsMediaAction("delete"), otherwise.Highlight);
+    }
+
     [Fact]
     public void New_schema_with_an_outcome_moving_replays_deleted_after_the_highlight_video_is_not_saved()
     {

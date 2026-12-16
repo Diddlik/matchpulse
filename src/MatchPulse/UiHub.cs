@@ -351,6 +351,8 @@ public sealed class UiHub : IEventSink
                     break;
                 }
                 Apply(_config() with { Obs = obsSettings });
+                // The window keeps its own copy of the plugin: replace it with what is in force, so its next edit starts from that.
+                Send("plugin", Obs(_config().Obs));
                 if (!reelWasOn && _config().Obs.HighlightReel) SendFfmpeg();
                 break;
             case "checkFfmpeg": SendFfmpeg(); break;
@@ -960,6 +962,7 @@ public sealed class UiHub : IEventSink
         };
         foreach (var key in ObsKeys.Concat(ObsMigration.LegacyKeys))
             if (c[key] is { } value) obs[key] = value.DeepClone();
+        JsonObject? shownOutcomes = null;
         if ((bool?)p["editLegacyObs"] == true && current is not null)
         {
             // The web controls retain their original snapshot while applying successive legacy edits.
@@ -967,8 +970,32 @@ public sealed class UiHub : IEventSink
             foreach (var key in ObsKeys)
                 if (saved[key] is { } value) obs[key] = value.DeepClone();
                 else obs.Remove(key);
+            // legacyBase: the plugin as the window showed it before this edit. That snapshot can be older than the saved settings
+            // (the window keeps its own copy), so only what differs from it is an edit; everything else keeps the saved value.
+            if (p["legacyBase"] is JsonObject legacyBase && legacyBase["config"] is JsonObject baseConfig)
+            {
+                shownOutcomes = [];
+                foreach (var key in ObsMigration.LegacyKeys.Where(k => obs.ContainsKey(k)))
+                {
+                    if (!JsonNode.DeepEquals(obs[key], baseConfig[key]))
+                    {
+                        if (key is "victory" or "kills" or "otherwise" && baseConfig[key] is { } shown) shownOutcomes[key] = shown.DeepClone();
+                        continue;
+                    }
+                    obs[key] = key switch
+                    {
+                        "recordMatches" => current.RecordMatches,
+                        "recordGames" => current.RecordGames,
+                        "highlightReel" => current.HighlightReel,
+                        "deleteReplays" => current.DeleteReplays,
+                        _ => JsonSerializer.SerializeToNode(current.LegacyOutcome(key), ObsJson),
+                    };
+                }
+                if (JsonNode.DeepEquals(p["rules"], legacyBase["rules"]))
+                    obs["rules"] = JsonSerializer.SerializeToNode(current.Rules, ObsJson);
+            }
         }
-        return ObsMigration.Read(obs, current);
+        return ObsMigration.Read(obs, current, shownOutcomes);
     }
 
     static JsonObject Outcome(ObsOutcome o) => new()

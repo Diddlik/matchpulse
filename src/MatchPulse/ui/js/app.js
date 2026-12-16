@@ -691,13 +691,14 @@
   const huSelect = (chg, r, value, list, label) => `<select class="select" aria-label="${esc(t(label))}" data-change="${chg}" data-id="${esc(r.id)}">${
     (value && !list.some((x) => x.id === value) ? [{ id: value, name: value }] : !value ? [{ id: '', name: '–' }] : []).concat(list)
       .map((x) => `<option value="${esc(x.id)}" ${x.id === value ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`;
-  const savePlug = (p) => {
+  // OBS: legacyBase is the plugin as shown before this edit, so the service applies only what this edit changed.
+  const savePlug = (p, base) => {
     S.plugins = S.plugins.map((x) => (x.id === p.id ? p : x));
-    B.send('savePlugin', p.id === 'obs' ? { ...p, editLegacyObs: true } : p);
+    B.send('savePlugin', p.id === 'obs' ? { ...p, editLegacyObs: true, legacyBase: base ? { config: base.config, rules: base.rules } : undefined } : p);
   };
   // The ffmpeg notice: asked for when the plugins page opens with the highlight video on.
   const checkFfmpeg = () => { const o = S.plugins.find((x) => x.id === 'obs'); if (S.page === 'plugins' && o && o.config.highlightReel) B.send('checkFfmpeg'); };
-  const editPlug = (fn, id) => { const p = clone(id ? S.plugins.find((x) => x.id === id) : curPlug()); fn(p); savePlug(p); };
+  const editPlug = (fn, id) => { const base = id ? S.plugins.find((x) => x.id === id) : curPlug(); const p = clone(base); fn(p); savePlug(p, base); };
   const saveSinks = () => B.send('saveSinks', S.sinks);
   const validate = (kind, v) => {
     v = (v || '').trim();
@@ -894,6 +895,8 @@
     livePreview: (p) => { if (S.livePreview) S.preview = p; },
     killHighlight: (h) => { S.highlights = S.highlights.concat([h]); S.liveIdx = -1; },
     sinks: (list) => { S.sinks = list; },
+    // The plugin's settings as saved (OBS, after each save): status and error stay as reported by pluginStatus.
+    plugin: (np) => { S.plugins = S.plugins.map((p) => (p.id === np.id ? Object.assign({}, p, { enabled: np.enabled, config: np.config, rules: np.rules }) : p)); },
     pluginStatus: ({ id, status, lastError, devices }) => { S.plugins = S.plugins.map((p) => (p.id === id ? Object.assign({}, p, { status, lastError: lastError || null },
       devices && p.devices ? { devices: p.devices.map((d) => Object.assign({}, d, devices[d.id] || {})) } : {}) : p)); if (status !== 'error' && id !== 'sound') toast(t(id === 'obs' ? 'obs_ok' : id === 'homeassistant' ? 'ha_ok' : id === 'wled' ? 'wl_ok' : id === 'hue' ? 'hu_ok' : 'mq_ok')); },
     settings: (s) => { const wasDirty = dirty(); S.settings = s; if (!wasDirty) { S.draft = clone(s); S.hexDraft = s.killMarkerColor; } },

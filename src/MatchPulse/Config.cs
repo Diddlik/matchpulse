@@ -367,7 +367,7 @@ public sealed record ObsSettings
     public ObsOutcome LegacyOutcome(string condition) => OutcomeRule(condition)?.ToLegacy() ?? new();
 
     internal IReadOnlyList<ObsOutcomeRule> WithLegacy(string condition, ObsOutcome? outcome, bool resolveDefaultFolder = false,
-        bool preserveUneditedMedia = false)
+        bool preserveUneditedMedia = false, ObsOutcome? shownOutcome = null)
     {
         var existing = OutcomeRule(condition);
         var priority = existing?.Priority ?? ObsOutcomeRule.DefaultPriority(condition);
@@ -381,8 +381,9 @@ public sealed record ObsSettings
             rule = rule with { Replays = legacyReplays with { InheritExportCleanup = true } };
         if (preserveUneditedMedia && existing is not null)
         {
-            // The old UI can only show one file action. Apply changes to that view without replacing media it cannot represent.
-            var shown = ObsOutcomeRule.FromLegacy(condition, priority, existing.ToLegacy());
+            // The old UI can only show one file action. Apply changes to that view (as the window showed it, which can be older than
+            // the saved rule) without replacing media it cannot represent or the edit did not touch.
+            var shown = ObsOutcomeRule.FromLegacy(condition, priority, shownOutcome ?? existing.ToLegacy());
             // Switching to OBS makes all media keep. An inherited replay keep still allows export cleanup.
             var switchingToObs = !existing.HandledByObs && rule.HandledByObs;
             rule = rule with
@@ -533,7 +534,9 @@ public static class ObsMigration
 
     /// <summary>Reads either schema. For a dual-schema snapshot, a legacy edit applies when the equivalent new value still matches
     /// <paramref name="current"/>. A client sending the new schema alone can supply its action rules and replay triggers independently.</summary>
-    public static ObsSettings Read(JsonObject obs, ObsSettings? current = null)
+    /// <param name="shownOutcomes">For a legacy Outcome edited in a window whose copy may be older than <paramref name="current"/>:
+    /// the Outcome as that window showed it before the edit, so only the media changed in it are replaced.</param>
+    public static ObsSettings Read(JsonObject obs, ObsSettings? current = null, JsonObject? shownOutcomes = null)
     {
         var legacy = LegacyKeys.Where(obs.ContainsKey).ToList();
         var clean = obs.DeepClone().AsObject();
@@ -557,10 +560,11 @@ public static class ObsMigration
         foreach (var condition in new[] { "victory", "kills", "otherwise" }.Where(obs.ContainsKey))
         {
             var outcome = LegacyOutcome(condition, obs[condition]);
-            if (!hasOutcomes || current is not null && outcome != current.LegacyOutcome(condition)
+            var shown = shownOutcomes?[condition] is { } shownNode ? LegacyOutcome(condition, shownNode) : current?.LegacyOutcome(condition);
+            if (!hasOutcomes || current is not null && outcome != shown
                 && settings.OutcomeRule(condition) == current.OutcomeRule(condition))
                 settings = settings with { Outcomes = settings.WithLegacy(condition, outcome, resolveDefaultFolder: true,
-                    preserveUneditedMedia: hasOutcomes) };
+                    preserveUneditedMedia: hasOutcomes, shownOutcome: shown) };
         }
         if (obs.ContainsKey("deleteReplays") && Get<bool>(obs, "deleteReplays") is var deleteReplays
             && UseLegacy(obs.ContainsKey("deleteReplaysAfterExport"), settings.DeleteReplays, deleteReplays, current?.DeleteReplays ?? false))
