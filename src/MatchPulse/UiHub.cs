@@ -386,7 +386,10 @@ public sealed class UiHub : IEventSink
             case "openLiveWindow": WindowRequested?.Invoke("live"); break;
             case "askLivePreview": Preview.Ask(); break;
             case "checkUpdates" when _updates is not null: _ = _updates.CheckAsync(); break;
-            case "installUpdate" when _updates is not null: _ = _updates.InstallAsync(); break;
+            // The offer the page showed (State()["offer"]): a click on an offer replaced meanwhile installs nothing.
+            case "installUpdate" when _updates is not null && payload is not null && payload["offer"] is JsonValue offer && offer.TryGetValue<long>(out var offerId):
+                _ = _updates.InstallAsync(offerId);
+                break;
             case "disableMpo":
                 _ = Task.Run(() =>
                 {

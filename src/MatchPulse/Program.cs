@@ -21,8 +21,11 @@ static class Program
         var configPath = args is [.., "--config", var path] ? path : Config.DefaultPath;
         switch (args)
         {
-            case [] or ["--show"]:
+            case [] or ["--show"] or ["--after-setup"]:
             {
+                // An auto-update the installer did not carry out (the game was running, installer/MatchPulse.iss) starts
+                // MatchPulse again with --after-setup while it still runs: wait for it to end, then start as usual.
+                if (args is ["--after-setup"]) WaitForSetupToEnd(TimeSpan.FromMinutes(2));
                 // An installer is replacing the files (SetupMutex in installer/MatchPulse.iss): starting now would lock
                 // them and make it fail. It starts MatchPulse itself when done.
                 if (SetupRunning())
@@ -106,6 +109,12 @@ static class Program
             .. config.Hue.Enabled ? config.Hue.Bridges.Where(b => b.Rules.Count > 0 && b.Host.Trim() != "" && b.AppKey != "").Select(b => new HueSink(http, b, later)) : [],
             .. config.Sound is { Enabled: true, Rules.Count: > 0 } ? [new SoundSink(config.Sound)] : Array.Empty<IEventSink>(),
         ];
+
+    static void WaitForSetupToEnd(TimeSpan limit)
+    {
+        var until = DateTime.UtcNow + limit;
+        while (SetupRunning() && DateTime.UtcNow < until) Thread.Sleep(500);
+    }
 
     static bool SetupRunning()
     {

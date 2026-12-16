@@ -87,3 +87,37 @@ function Relaunch: Boolean;
 begin
   Result := ExpandConstant('{param:relaunch|0}') = '1';
 end;
+
+// True while Battlefield 6 (bf6.exe, like GameWatcher.IsGameRunning) runs. False when WMI cannot be asked.
+function GameRunning: Boolean;
+var
+  Locator, Service, Found: Variant;
+begin
+  Result := False;
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('', 'root\CIMV2', '', '');
+    Found := Service.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE Name = ''bf6.exe''');
+    Result := Found.Count > 0;
+  except
+    Log('Could not check for Battlefield 6: ' + GetExceptionMessage);
+  end;
+end;
+
+// Called before Setup closes MatchPulse and replaces any file. MatchPulse checks for the game right before it starts
+// the auto-update, but an installation for all users waits for the UAC prompt first, and the game may start meanwhile:
+// then nothing is installed, MatchPulse starts again (it waits for this Setup to end, see Program.WaitForSetupToEnd)
+// and offers the update again after the game. A manual installation is not affected.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  if Relaunch and GameRunning then
+  begin
+    Log('Battlefield 6 is running: auto-update not installed');
+    if not ExecAsOriginalUser(ExpandConstant('{app}\MatchPulse.exe'), '--after-setup', '', SW_SHOWNORMAL, ewNoWait, ResultCode) then
+      Log('Could not start MatchPulse again: ' + SysErrorMessage(ResultCode));
+    Result := 'Battlefield 6 is running; the update is installed after the game.';
+  end;
+end;

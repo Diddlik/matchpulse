@@ -191,23 +191,53 @@ public sealed class Updater(HttpClient http, Version current, string baseUrl = U
 
     static string? Text(JsonObject o, string name) => o[name] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
-    /// <summary>Downloads the installer to <paramref name="folder"/> and checks its SHA-256; throws on a mismatch.</summary>
+    /// <summary>Downloads the installer into a new, randomly named folder below <paramref name="folder"/> (one per attempt,
+    /// so its path cannot be prepared in advance; older attempts are removed) and checks its SHA-256; throws on a mismatch.
+    /// Start it only while holding <see cref="OpenVerified"/>, which checks it again and keeps it from being replaced.</summary>
     public async Task<string> DownloadAsync(UpdateManifest manifest, string folder, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(folder);
-        var path = Path.Combine(folder, manifest.Installer);
-        await using (var source = await http.GetStreamAsync($"{baseUrl}/download/v{manifest.Version}/{manifest.Installer}", cancellationToken))
-        await using (var file = File.Create(path))
-            await source.CopyToAsync(file, cancellationToken);
-        string hash;
-        await using (var file = File.OpenRead(path))
-            hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(file, cancellationToken));
-        if (hash != manifest.Sha256)
+        foreach (var old in Directory.GetDirectories(folder))
         {
-            File.Delete(path);
-            throw new InvalidDataException($"Update {manifest.Installer} has SHA-256 {hash}, expected {manifest.Sha256}; not installed.");
+            try { Directory.Delete(old, true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } // still in use: removed next time
         }
-        return path;
+        var attempt = Directory.CreateDirectory(Path.Combine(folder, Guid.NewGuid().ToString("N"))).FullName;
+        var path = Path.Combine(attempt, manifest.Installer);
+        try
+        {
+            await using (var source = await http.GetStreamAsync($"{baseUrl}/download/v{manifest.Version}/{manifest.Installer}", cancellationToken))
+            await using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                await source.CopyToAsync(file, cancellationToken);
+            using (OpenVerified(path, manifest.Sha256)) { }
+            return path;
+        }
+        catch
+        {
+            try { Directory.Delete(attempt, true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
+    }
+
+    /// <summary>Opens the downloaded installer so that it can be read and started but neither written, renamed nor deleted
+    /// while the returned stream is open, and checks its SHA-256 through that handle; throws on a mismatch. Holding it while
+    /// the installer starts binds the checked file to the started one.</summary>
+    public static FileStream OpenVerified(string path, string sha256)
+    {
+        var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            var hash = Convert.ToHexStringLower(SHA256.HashData(file));
+            if (hash != sha256)
+                throw new InvalidDataException($"Update {Path.GetFileName(path)} has SHA-256 {hash}, expected {sha256}; not installed.");
+            return file;
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
     }
 
     /// <summary>True when this copy was installed by the installer (not a portable copy), so it can update itself.</summary>

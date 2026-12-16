@@ -764,7 +764,8 @@
     logFilter: (f) => { S.logFilter = f; },
     checkUpdates: () => B.send('checkUpdates'),
     setActive: (v) => { S.settings = Object.assign({}, S.settings, { active: v === '1' }); S.draft = Object.assign({}, S.draft, { active: v === '1' }); B.send('setActive', { active: v === '1' }); },
-    installUpdate: () => B.send('installUpdate'),
+    // The offer shown: the service ignores the click when another manifest was found meanwhile.
+    installUpdate: () => { if (S.update && S.update.offer != null) B.send('installUpdate', { offer: S.update.offer }); },
     openReleasePage: () => B.send('openReleasePage'),
     disableMpo: () => B.send('disableMpo'),
     copyLog: () => { B.send('copyLog'); toast(t('copy_log_done')); },
