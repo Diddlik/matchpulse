@@ -28,7 +28,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     public ObsSettings Settings => settings;
 
     readonly Lock _lock = new();
-    const int OutputNotRunning = 501;
+    const int OutputRunning = 500, OutputNotRunning = 501;
 
     readonly MatchRecording _recording = recording ?? new();
     readonly List<Task> _fileActions = []; // under _lock
@@ -224,8 +224,13 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         }
         if (e.MatchId is not null && InScope(settings.Recording, e))
         {
-            await using (var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken))
-                await obs.RequestAsync("StartRecord", alreadyDone: true);
+            await using var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken);
+            try { await obs.RequestAsync("StartRecord"); }
+            catch (ObsException x) when (x.Code == OutputRunning)
+            {
+                // OBS was already recording. Only a successful StartRecord gives this Match ownership of the file.
+                return;
+            }
             (_recording.Match, _recording.RecordedOn) = (e.MatchId, settings);
         }
     }

@@ -1413,6 +1413,22 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
+    public async Task Match_outcome_keeps_a_recording_that_was_already_running()
+    {
+        _obs.RecordActive = true;
+        _obs.Fail["StartRecord"] = 500;
+        var settings = Recording();
+        settings = settings with { Outcomes = settings.WithOutcome(new("otherwise", 4, Recording: new("delete"))) };
+        await using var sink = new ObsSink(settings, recycle: _ => throw new InvalidOperationException("Cannot recycle a recording started outside MatchPulse."));
+
+        await sink.SendAsync(Started("m1", "redsec"), default);
+        await sink.SendAsync(Ended("m1", "redsec"), default);
+
+        Assert.True(_obs.RecordActive);
+        Assert.Equal("StartRecord", Assert.Single(_obs.Requests).Type);
+    }
+
+    [Fact]
     public async Task Starting_a_running_recording_is_fine_but_saving_a_stopped_replay_buffer_fails()
     {
         _obs.Fail["StartRecord"] = 500;
