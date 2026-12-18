@@ -162,10 +162,20 @@ public sealed class ObsSinkTests : IDisposable
     [Fact]
     public async Task Replays_of_the_built_highlight_video_go_to_the_Recycle_Bin_overlapping_ones_included()
     {
+        var (error, files) = await HighlightVideoAsync(deleteReplays: true, validReplays: true, includeMissing: false);
+
+        Assert.Null(error);
+        Assert.StartsWith("Highlights", Assert.Single(files));
+    }
+
+    [Fact]
+    public async Task All_existing_replays_stay_when_export_cleanup_has_a_missing_replay()
+    {
         var (error, files) = await HighlightVideoAsync(deleteReplays: true, validReplays: true);
 
         Assert.Contains("missing.mkv is not on this PC", Assert.IsType<ObsException>(error).Message);
-        Assert.StartsWith("Highlights", Assert.Single(files));
+        Assert.Single(files, f => f.StartsWith("Highlights"));
+        Assert.Equal(["a.mkv", "b.mkv"], files.Where(f => !f.StartsWith("Highlights")));
     }
 
     [Fact]
@@ -187,11 +197,11 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true, false, false, 1, 0)]
-    [InlineData(true, true, false, 0, 0)]
-    [InlineData(true, true, true, 0, 2)]
-    [InlineData(false, false, false, 0, 0)]
-    public async Task Outcome_deletes_only_selected_replay_media(bool build, bool deleteHighlight, bool keepReplays, int highlights, int replays)
+    [InlineData(true, false, false, 1)]
+    [InlineData(true, true, false, 0)]
+    [InlineData(true, true, true, 0)]
+    [InlineData(false, false, false, 0)]
+    public async Task Outcome_deletes_only_selected_replay_media(bool build, bool deleteHighlight, bool keepReplays, int highlights)
     {
         var outcome = new ObsOutcome(FileAction: "delete", DeleteRecording: false, DeleteReplays: !keepReplays, DeleteHighlight: deleteHighlight);
         var (error, files) = await HighlightVideoAsync(deleteReplays: false, validReplays: build && !deleteHighlight,
@@ -200,12 +210,13 @@ public sealed class ObsSinkTests : IDisposable
         if (keepReplays) Assert.Null(error);
         else Assert.Contains("missing.mkv is not on this PC", Assert.IsType<ObsException>(error).Message);
         Assert.Equal(highlights, files.Count(f => f.StartsWith("Highlights")));
-        Assert.Equal(replays, files.Count(f => !f.StartsWith("Highlights")));
+        Assert.Equal(["a.mkv", "b.mkv"], files.Where(f => !f.StartsWith("Highlights")));
     }
 
-    // Two overlapping replays a and b (b covers a in the video) and one that is not on this PC; returns what the
+    // Two overlapping replays a and b (b covers a in the video) and optionally one that is not on this PC; returns what the
     // highlight video reported and the files left in the replay folder. Valid replays are made with ffmpeg.
-    async Task<(Exception? Error, string[] Files)> HighlightVideoAsync(bool deleteReplays, bool validReplays, bool build = true, ObsOutcome? outcome = null)
+    async Task<(Exception? Error, string[] Files)> HighlightVideoAsync(bool deleteReplays, bool validReplays, bool build = true, ObsOutcome? outcome = null,
+        bool includeMissing = true)
     {
         var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
         try
@@ -216,7 +227,7 @@ public sealed class ObsSinkTests : IDisposable
                 { HighlightReel = build, DeleteReplays = deleteReplays, Otherwise = outcome ?? new() },
                 (_, e) => { lock (later) later.Add(e); }, recycle: path => { File.Delete(path); return Task.CompletedTask; });
             var sequence = 1;
-            foreach (var name in (string[])["a.mkv", "b.mkv", "missing.mkv"])
+            foreach (var name in includeMissing ? (string[])["a.mkv", "b.mkv", "missing.mkv"] : ["a.mkv", "b.mkv"])
             {
                 _obs.ReplayPath = Path.Combine(folder, name);
                 if (name != "missing.mkv") await ReplayAsync(_obs.ReplayPath, validReplays);

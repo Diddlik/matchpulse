@@ -586,9 +586,16 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     bool StopRetried(GameEvent ended) => ended.MatchId is { } id && _recording.FailedStop?.Ended.MatchId == id;
 
-    // Try every replay and report any missing file or failed action after processing the batch.
+    // Check the whole group before deleting anything. Moves still try each replay independently.
     async Task ApplyReplaysAsync(ObsMediaAction action, List<HighlightReel.Replay> replays, GameEvent ended, string defaultFolder)
     {
+        if (action.Action == "delete")
+        {
+            var missing = replays.Where(replay => !File.Exists(replay.Path))
+                .Select(replay => $"Replay {replay.Path} is not on this PC, so its Outcome did not run.").ToArray();
+            if (missing.Length > 0) throw new ObsException(string.Join(" ", missing));
+        }
+
         List<Exception> errors = [];
         foreach (var replay in replays)
             try { await ApplyAsync(action, replay.Path, ended, defaultFolder, "Replay"); }
