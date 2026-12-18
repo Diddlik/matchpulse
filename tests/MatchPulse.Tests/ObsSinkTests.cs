@@ -91,6 +91,19 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
+    public async Task Delayed_replay_failure_surfaces_at_match_end_without_a_result_callback()
+    {
+        _obs.Fail["SaveReplayBuffer"] = 501;
+        await using var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay", DelaySeconds: 0.1)));
+
+        await sink.SendAsync(Event("kill"), default);
+        var error = await Assert.ThrowsAsync<ObsException>(() => sink.SendAsync(Ended("m1", "redsec"), default));
+
+        Assert.Equal(501, error.Code);
+        Assert.Equal(["SaveReplayBuffer", "StartReplayBuffer"], _obs.Requests.Select(r => r.Type));
+    }
+
+    [Fact]
     public async Task Saved_replay_is_renamed_from_its_template()
     {
         var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;

@@ -46,9 +46,9 @@ public static class HighlightReel
         if (existing.Count == 0) throw new ObsException("Highlight video: the saved replays are not on this PC.");
         var ext = System.IO.Path.GetExtension(existing[0].Path);
         var directory = Directory.CreateDirectory(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(existing[0].Path)!, folder)).FullName;
-        // A file of the same name stays: ffmpeg would overwrite it (-y), so the video gets " (2)" like a moved file.
-        var output = FreePath(System.IO.Path.Combine(directory,
-            $"Highlights {matchEnded.ToLocalTime().ToString("yyyy-MM-dd HH-mm", CultureInfo.InvariantCulture)} {matchId[..Math.Min(8, matchId.Length)]}{ext}"));
+        var name = $"Highlights {matchEnded.ToLocalTime().ToString("yyyy-MM-dd HH-mm", CultureInfo.InvariantCulture)} {matchId[..Math.Min(8, matchId.Length)]}{ext}";
+        // Stage in the destination directory so publishing can use a rename that never overwrites an existing video.
+        var staged = System.IO.Path.Combine(directory, $".matchpulse-{Guid.NewGuid():N}{ext}");
         var temp = Directory.CreateTempSubdirectory("MatchPulse-reel-").FullName;
         try
         {
@@ -69,12 +69,15 @@ public static class HighlightReel
             await File.WriteAllLinesAsync(list, parts.Select(p => $"file '{p.Replace("'", @"'\''")}'"));
             // Encode audio once for the whole reel, so AAC encoder padding stays off the cuts.
             await FfmpegAsync("-f", "concat", "-safe", "0", "-i", list, "-map", "0:v:0", "-map", "0:a?",
-                "-c:v", "copy", "-c:a", "aac", output);
-            if (!File.Exists(output) || new FileInfo(output).Length == 0) throw new ObsException("Highlight video: ffmpeg wrote no video.");
+                "-c:v", "copy", "-c:a", "aac", staged);
+            if (!File.Exists(staged) || new FileInfo(staged).Length == 0) throw new ObsException("Highlight video: ffmpeg wrote no video.");
+            var output = FreePath(System.IO.Path.Combine(directory, name));
+            File.Move(staged, output);
             return output;
         }
         finally
         {
+            try { File.Delete(staged); } catch (IOException) { }
             try { Directory.Delete(temp, true); } catch (IOException) { }
         }
     }

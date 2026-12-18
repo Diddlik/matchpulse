@@ -86,13 +86,17 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         foreach (var rule in rules.Where(r => r.DelaySeconds > 0))
         {
             var replay = rule.Action == "save_replay";
-            var task = Later(TimeSpan.FromSeconds(rule.DelaySeconds), session => RunAsync(session, rule, gameEvent), replay);
+            var delay = TimeSpan.FromSeconds(rule.DelaySeconds);
+            // Without a callback, the match lifecycle reports failures of its delayed replay saves.
+            var task = replay && gameEvent.MatchId is not null && later is null
+                ? RunLaterAsync(delay, session => RunAsync(session, rule, gameEvent), replay)
+                : Later(delay, session => RunAsync(session, rule, gameEvent), replay);
             if (replay && gameEvent.MatchId is { } match)
                 lock (_recording.ReplayLock)
                 {
                     if (!_recording.DelayedReplays.TryGetValue(match, out var pending))
                         _recording.DelayedReplays[match] = pending = [];
-                    pending.RemoveAll(t => t.IsCompleted);
+                    pending.RemoveAll(t => t.IsCompletedSuccessfully);
                     pending.Add(task);
                 }
         }
@@ -423,11 +427,14 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     static Task SetEnabledAsync(ObsSession obs, string scene, int item, bool enabled) =>
         obs.RequestAsync("SetSceneItemEnabled", new JsonObject { ["sceneName"] = scene, ["sceneItemId"] = item, ["sceneItemEnabled"] = enabled });
 
-    Task Later(TimeSpan delay, Func<ObsSession, Task> action, bool replayEvents) => Background(async () =>
+    Task Later(TimeSpan delay, Func<ObsSession, Task> action, bool replayEvents) =>
+        Background(() => RunLaterAsync(delay, action, replayEvents));
+
+    async Task RunLaterAsync(TimeSpan delay, Func<ObsSession, Task> action, bool replayEvents)
     {
         await Task.Delay(delay);
         await WithSessionAsync(replayEvents, CancellationToken.None, action);
-    });
+    }
 
     async Task WithSessionAsync(bool replayEvents, CancellationToken cancellationToken, Func<ObsSession, Task> action)
     {
@@ -490,7 +497,16 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             // Taken now (under the replay lock), so only one lifecycle, of the old or the new sink across a settings save, handles them.
             List<Task>? pending;
             lock (_recording.ReplayLock) _recording.DelayedReplays.Remove(matchId, out pending);
-            if (pending is not null) await Task.WhenAll(pending); // they report their own errors
+            if (pending is not null)
+            {
+                var saves = Task.WhenAll(pending);
+                try { await saves; }
+                catch (Exception e)
+                {
+                    if (saves.Exception is { } failures) errors.AddRange(failures.InnerExceptions);
+                    else errors.Add(e);
+                }
+            }
             List<HighlightReel.Replay>? replays;
             lock (_recording.ReplayLock) _recording.Replays.Remove(matchId, out replays);
 
@@ -517,7 +533,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                     catch (Exception e) { errors.Add(e); }
             }
 
-            if (stopped is not null && outcome.Recording.Action is "move" or "delete" && recordingOn)
+            if (stopped is not null && recordingOn && !outcome.HandledByObs && outcome.Recording.Action is "move" or "delete")
                 try { await ApplyAsync(outcome.Recording, stopped.Path, ended, DefaultFolder(outcome, s), "Match Recording"); }
                 catch (Exception e) { errors.Add(e); }
 
