@@ -709,6 +709,21 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true, "multiplayer", 2)]
+    [InlineData(true, "redsec", 0)]
+    [InlineData(false, "multiplayer", 0)]
+    public async Task Kills_outside_a_match_use_the_multiplayer_replay_scope(bool enabled, string games, int saves)
+    {
+        var settings = Settings("secret", new ObsRule("r1", "kill", "save_replay")) with { Replays = new(enabled, games) };
+        await using var sink = new ObsSink(settings);
+
+        await sink.SendAsync(Event("kill", sequence: 2) with { MatchId = null }, default);
+        await sink.SendAsync(Event("kill", sequence: 3) with { MatchId = null }, default);
+
+        Assert.Equal(Enumerable.Repeat("SaveReplayBuffer", saves), _obs.Requests.Select(r => r.Type));
+    }
+
+    [Theory]
     [InlineData(false, "both")]
     [InlineData(true, "redsec")]
     public async Task Replays_saved_only_for_the_highlight_video_get_no_replay_action(bool replays, string games)

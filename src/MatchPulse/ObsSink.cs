@@ -600,12 +600,16 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     MediaPlan PlanMedia(GameEvent ended) =>
         new(settings, InScope(settings.Highlight, ended), InScope(settings.Replays, ended), InScope(settings.Recording, ended));
 
-    /// <summary>Whether a medium is on for the game of <paramref name="e"/>'s Match (from the event, else from its match_started).
-    /// A Match of unknown game is only in a medium for both games.</summary>
+    /// <summary>Whether a medium is on for the event's game. The detector also emits multiplayer kills outside a Match.</summary>
     bool InScope(ObsMedia medium, GameEvent e) => medium.Enabled && (medium.Games == "both" || GameOf(e) == medium.Games);
 
     string? GameOf(GameEvent e) => e.Data.GetValueOrDefault("game")
-        ?? (e.MatchId is { } id ? _recording.MatchGames.GetValueOrDefault(id) : null);
+        ?? (e switch
+        {
+            { MatchId: { } id } => _recording.MatchGames.GetValueOrDefault(id),
+            { Type: "kill" } => "multiplayer",
+            _ => null
+        });
 
     static bool SamePath(string a, string b)
     {
