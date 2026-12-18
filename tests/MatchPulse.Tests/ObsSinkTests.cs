@@ -774,9 +774,10 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(120)]
-    public async Task Failed_outcome_shortcut_on_an_external_recording_keeps_all_media_and_reports_once(int victorySeconds)
+    [InlineData(0, true)]
+    [InlineData(120, true)]
+    [InlineData(0, false)]
+    public async Task Failed_outcome_shortcut_on_an_external_recording_keeps_all_media_and_reports_once(int victorySeconds, bool background)
     {
         var folder = Directory.CreateTempSubdirectory("mp-failed-shortcut-");
         try
@@ -803,20 +804,24 @@ public sealed class ObsSinkTests : IDisposable
             var reports = new System.Collections.Concurrent.ConcurrentQueue<Exception?>();
             var recycled = new List<string>();
             var recording = new MatchRecording();
-            await using var sink = new ObsSink(settings, (_, e) => reports.Enqueue(e),
+            await using var sink = new ObsSink(settings, background ? (_, e) => reports.Enqueue(e) : null,
                 press: _ => throw failure, recycle: path => { recycled.Add(path); File.Delete(path); return Task.CompletedTask; },
                 recording: recording);
             await using var renewed = new ObsSink(settings, (_, e) => reports.Enqueue(e), recording: recording);
 
             var ended = Ended("m1", "redsec", "victory");
             await sink.SendAsync(Started("m1", "redsec"), default);
-            await sink.SendAsync(ended, default);
+            if (background)
+                await sink.SendAsync(ended, default);
+            else
+                Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => sink.SendAsync(ended, default)));
             await renewed.SendAsync(ended, default);
             await recording.EndNowAsync();
             await sink.DisposeAsync();
             await renewed.DisposeAsync();
 
-            Assert.Same(failure, Assert.Single(reports));
+            if (background) Assert.Same(failure, Assert.Single(reports));
+            else Assert.Empty(reports);
             Assert.Empty(recycled);
             Assert.Empty(recording.DelayedReplays);
             Assert.Empty(recording.Replays);

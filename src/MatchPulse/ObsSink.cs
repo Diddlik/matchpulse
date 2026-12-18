@@ -157,7 +157,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                     var noEnd = settings.OutcomeOf(ended);
                     var noEndPlan = PlanMedia(ended);
                     var stopped = NotStopped;
-                    try { stopped = Task.FromResult(await EndLockedAsync(ended, noEnd, noEndPlan, cancellationToken)); }
+                    try { stopped = await EndImmediatelyLockedAsync(ended, noEnd, noEndPlan, cancellationToken); }
                     finally { if (!StopRetried(ended)) fileActions.Add(EndMedia(ended, noEnd, noEndPlan, stopped)); }
                 }
                 await StartLockedAsync(e, fileActions, errors, cancellationToken);
@@ -165,7 +165,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             else if (outcome is not null)
                 return KeepsRecording(e, outcome)
                     ? EndLater(e, outcome, plan!)
-                    : Task.FromResult(await EndLockedAsync(e, outcome, plan!, cancellationToken));
+                    : await EndImmediatelyLockedAsync(e, outcome, plan!, cancellationToken);
         }
         finally { _recording.Gate.Release(); }
         return null;
@@ -267,6 +267,17 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         finally { _recording.Gate.Release(); }
     }
 
+    // Keep an immediate shortcut failure with the lifecycle, just like a delayed one. A failed stop of an
+    // owned recording still goes to the caller and holds the media for the next Match's retry.
+    async Task<Task<Stopped?>> EndImmediatelyLockedAsync(GameEvent e, ObsOutcomeRule outcome, MediaPlan plan, CancellationToken cancellationToken)
+    {
+        try { return Task.FromResult(await EndLockedAsync(e, outcome, plan, cancellationToken)); }
+        catch (Exception x) when (x is not OperationCanceledException && !StopRetried(e))
+        {
+            return Task.FromException<Stopped?>(x);
+        }
+    }
+
     // Runs the Outcome of the ended Match: stops its recording or presses the shortcut. Returns the recording MatchPulse stopped, if any:
     // with a shortcut, OBS ends the recording and MatchPulse keeps it.
     Task<Stopped?> EndLockedAsync(GameEvent e, ObsOutcomeRule outcome, MediaPlan plan, CancellationToken cancellationToken)
@@ -276,14 +287,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         {
             if (ownsRecording) _recording.FailedStop = (e, outcome, plan);
             if (outcome.Shortcut != "" && (ownsRecording || _recording.Match is null))
-            {
-                try { (press ?? Hotkey.Press)(outcome.Shortcut); }
-                // There is no owned recording to retry. Let the lifecycle finish collecting replay saves and report the failure.
-                catch (Exception x) when (!ownsRecording && x is not OperationCanceledException)
-                {
-                    return Task.FromException<Stopped?>(x);
-                }
-            }
+                (press ?? Hotkey.Press)(outcome.Shortcut);
             if (ownsRecording)
                 (_recording.Match, _recording.FailedStop, _recording.ObsStopsSince) = (null, null, DateTimeOffset.UtcNow);
             return NotStopped;
