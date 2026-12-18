@@ -597,6 +597,68 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Theory]
+    [InlineData(100)] // OBS A confirms the retry.
+    [InlineData(600)] // OBS A rejects the retry.
+    [InlineData(500)] // OutputRunning is not confirmation that StopRecord succeeded.
+    [InlineData(501)] // Already stopped, but the original stop and its file were never confirmed.
+    public async Task Failed_stop_after_switching_OBS_retries_only_on_the_original_instance(int retryCode)
+    {
+        using var other = new FakeObs("secret") { RecordActive = true };
+        other.Fail["StartRecord"] = 500; // OBS B was already recording when the settings changed.
+        var folder = Directory.CreateTempSubdirectory("mp-failed-stop-obs-switch-");
+        try
+        {
+            _obs.RecordPath = Path.Combine(folder.FullName, "obs-a.mkv");
+            _obs.ReplayPath = Path.Combine(folder.FullName, "replay-a.mkv");
+            other.RecordPath = Path.Combine(folder.FullName, "obs-b.mkv");
+            foreach (var path in new[] { _obs.RecordPath, _obs.ReplayPath, other.RecordPath })
+                File.WriteAllText(path, path);
+
+            var settings = Recording() with { Rules = [new("r1", "kill", "save_replay")], Replays = new(true) };
+            settings = settings with { Outcomes = settings.WithOutcome(new("otherwise", 4, Recording: new("delete"), Replays: new("delete"))) };
+            var recording = new MatchRecording();
+            var deleted = new List<string>();
+            Task Recycle(string path)
+            {
+                deleted.Add(path);
+                File.Delete(path);
+                return Task.CompletedTask;
+            }
+
+            await using var before = new ObsSink(settings, recycle: Recycle, recording: recording);
+            await before.SendAsync(Started("m1", "redsec"), default);
+            await before.SendAsync(Event("kill"), default);
+            _obs.Fail["StopRecord"] = 600;
+            await Assert.ThrowsAsync<ObsException>(() => before.SendAsync(Ended("m1", "redsec"), default));
+            Assert.Empty(deleted);
+
+            _obs.Fail["StopRecord"] = retryCode;
+            await using var after = new ObsSink(settings with { Port = other.Port }, recycle: Recycle, recording: recording);
+            var startNextMatch = () => after.SendAsync(Started("m2", "redsec"), default);
+            if (retryCode == 100)
+            {
+                await startNextMatch();
+                Assert.Equal(new[] { _obs.ReplayPath, _obs.RecordPath }, deleted);
+            }
+            else
+            {
+                var conflict = await Assert.ThrowsAsync<ObsException>(startNextMatch);
+                Assert.Contains($"127.0.0.1:{_obs.Port}", conflict.Message);
+                Assert.Contains($"127.0.0.1:{other.Port}", conflict.Message);
+                Assert.Contains("did not confirm the stop", conflict.Message);
+                Assert.Empty(deleted);
+                Assert.True(File.Exists(_obs.RecordPath));
+                Assert.True(File.Exists(_obs.ReplayPath));
+            }
+
+            Assert.Equal(["StartRecord", "SaveReplayBuffer", "StopRecord", "StopRecord"], _obs.Requests.Select(r => r.Type));
+            Assert.Equal(["StartRecord"], other.Requests.Select(r => r.Type));
+            Assert.Equal(other.RecordPath, File.ReadAllText(other.RecordPath));
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Theory]
     [InlineData(false, "both", false, "multiplayer", 0)]
     [InlineData(true, "redsec", false, "multiplayer", 0)]
     [InlineData(true, "redsec", false, "redsec", 1)]

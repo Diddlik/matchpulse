@@ -28,7 +28,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     public ObsSettings Settings => settings;
 
     readonly Lock _lock = new();
-    const int ReplayBufferOff = 501; // OBS: OutputNotRunning
+    const int OutputNotRunning = 501;
 
     readonly MatchRecording _recording = recording ?? new();
     readonly List<Task> _fileActions = []; // under _lock
@@ -102,7 +102,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             // The recording first: at match_ended it is stopped before a rule of the Player's can stop it, so its file is known.
             // The media of the ended Match (a move can take long) are handled after the rules: in the background when there is
             // later to report to, else before SendAsync returns, so their errors are not lost.
-            try { recordingEnd = await RecordAsync(gameEvent, outcome, plan, fileActions, cancellationToken) ?? NotStopped; }
+            try { recordingEnd = await RecordAsync(gameEvent, outcome, plan, fileActions, errors, cancellationToken) ?? NotStopped; }
             catch (Exception e) when (e is not OperationCanceledException) { errors.Add(e); }
             try { await RunNowAsync(rules.Where(r => r.DelaySeconds <= 0).ToList(), gameEvent, cancellationToken); }
             catch (Exception e) when (e is not OperationCanceledException) { errors.Add(e); }
@@ -126,7 +126,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     // At match_ended returns the end of its Match Recording (later for a Victory that keeps recording); null otherwise.
     async Task<Task<Stopped?>?> RecordAsync(GameEvent e, ObsOutcomeRule? outcome, MediaPlan? plan, List<Func<Task>> fileActions,
-        CancellationToken cancellationToken)
+        List<Exception> errors, CancellationToken cancellationToken)
     {
         if (e.Type != "match_started" && outcome is null) return null;
 
@@ -156,7 +156,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                     try { stopped = Task.FromResult(await EndLockedAsync(ended, noEnd, noEndPlan, cancellationToken)); }
                     finally { if (!StopRetried(ended)) fileActions.Add(EndMedia(ended, noEnd, noEndPlan, stopped)); }
                 }
-                await StartLockedAsync(e, fileActions, cancellationToken);
+                await StartLockedAsync(e, fileActions, errors, cancellationToken);
             }
             else if (outcome is not null)
                 return KeepsRecording(e, outcome)
@@ -167,34 +167,32 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         return null;
     }
 
-    async Task StartLockedAsync(GameEvent e, List<Func<Task>> fileActions, CancellationToken cancellationToken)
+    async Task StartLockedAsync(GameEvent e, List<Func<Task>> fileActions, List<Exception> errors, CancellationToken cancellationToken)
     {
-        ObsException? conflict = null;
         if (_recording.FailedStop is { } failed)
         {
             // Its media waited for this stop: now all of them, in the order of its end (EndMedia), as decided at its end: settings
             // saved since then (a highlight video turned off, ...) do not change what happens to its files.
             // The stop goes to the OBS that records the Match (RecordingObs), never to one the settings switched to since.
+            var on = RecordingObs();
             try
             {
                 var stopped = await StopLockedAsync(failed.Ended, failed.Outcome, failed.Plan, cancellationToken, retry: true);
                 fileActions.Add(EndMedia(failed.Ended, failed.Outcome, failed.Plan, Task.FromResult<Stopped?>(stopped)));
             }
-            catch (Exception x) when (x is not OperationCanceledException && RecordingObs() != settings)
+            catch (Exception x) when (!cancellationToken.IsCancellationRequested
+                && (on != settings || x is ObsException { Code: OutputNotRunning }))
             {
-                // The OBS that records it is no longer the configured one and did not confirm the stop: its files are held back for
-                // good (none is moved or deleted, no highlight video is built), and the new OBS records the next Match.
-                var on = RecordingObs();
+                // When OBS changed, or the original OBS has no recording left to stop, abandon this retry and preserve its files.
                 var matchId = failed.Ended.MatchId!;
-                (_recording.FailedStop, _recording.Match) = (null, null);
+                (_recording.FailedStop, _recording.Match, _recording.RecordedOn) = (null, null, null);
                 lock (_recording.ReplayLock)
                 {
                     _recording.Replays.Remove(matchId);
                     _recording.DelayedReplays.Remove(matchId);
                 }
-                conflict = new ObsException($"Match Recording of the last Match not stopped: OBS {on.Host}:{on.Port}, which records it, " +
-                    $"did not confirm the stop ({x.Message}). MatchPulse now uses OBS {settings.Host}:{settings.Port} and left the files " +
-                    "of that Match (recording, replays) as they are.");
+                errors.Add(new ObsException($"OBS {on.Host}:{on.Port} did not confirm the stop of the last Match Recording ({x.Message}). " +
+                    $"MatchPulse left that Match's files as they are. The configured OBS is {settings.Host}:{settings.Port}."));
             }
         }
         if (_recording.ObsStopsSince is { } handoff)
@@ -226,7 +224,6 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                 await obs.RequestAsync("StartRecord", alreadyDone: true);
             (_recording.Match, _recording.RecordedOn) = (e.MatchId, settings);
         }
-        if (conflict is not null) throw conflict;
     }
 
     /// <summary>The OBS that records the Match: the one it was started on (<see cref="MatchRecording.RecordedOn"/>) when a settings save
@@ -283,7 +280,8 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         string? path;
         _recording.FailedStop = (e, outcome, plan);
         await using (var obs = await ObsSession.ConnectAsync(RecordingObs(), false, cancellationToken))
-            path = (string?)(await obs.RequestAsync("StopRecord", alreadyDone: true))?["outputPath"];
+            // A retry can release every held file action. Require OBS to confirm StopRecord succeeded.
+            path = (string?)(await obs.RequestAsync("StopRecord", alreadyDone: !retry))?["outputPath"];
         (_recording.Match, _recording.FailedStop) = (null, null);
         if (retry)
             log?.Invoke("Match Recording stopped at the start of the next Match: stopping it at the end of its Match had failed.");
@@ -378,11 +376,11 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                 {
                     await obs.RequestAsync("SaveReplayBuffer");
                 }
-                catch (ObsException off) when (off.Code == ReplayBufferOff)
+                catch (ObsException off) when (off.Code == OutputNotRunning)
                 {
                     // The replay buffer was not running (e.g. no match_started in multiplayer): start it for the next kills.
                     await obs.RequestAsync("StartReplayBuffer", alreadyDone: true);
-                    throw new ObsException("The replay buffer was off in OBS. MatchPulse started it now: this clip is missing, the next ones are saved.", ReplayBufferOff);
+                    throw new ObsException("The replay buffer was off in OBS. MatchPulse started it now: this clip is missing, the next ones are saved.", OutputNotRunning);
                 }
                 if (rule.Param is "" && e.MatchId is null) break;
                 var saved = await obs.WaitForReplayAsync();
