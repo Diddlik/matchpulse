@@ -556,6 +556,46 @@ public sealed class ObsSinkTests : IDisposable
         finally { folder.Delete(true); }
     }
 
+    [Fact]
+    public async Task Failed_stop_retried_after_a_settings_save_still_builds_the_highlight_video_before_deleting_the_replays()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-failed-stop-plan-");
+        try
+        {
+            _obs.RecordPath = Path.Combine(folder.FullName, "rec.mkv");
+            _obs.ReplayPath = Path.Combine(folder.FullName, "a.mkv");
+            File.WriteAllText(_obs.RecordPath, "");
+            await ReplayAsync(_obs.ReplayPath, valid: true);
+            var settings = Recording() with { Rules = [new("r1", "kill", "save_replay")], Replays = new(true), Highlight = new(true) };
+            settings = settings with { Outcomes = settings.WithOutcome(new("otherwise", 4, Replays: new("delete"))) };
+            var recording = new MatchRecording();
+            var steps = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            Func<string, Task> recycle = path => { steps.Enqueue("delete " + Path.GetFileName(path)); File.Delete(path); return Task.CompletedTask; };
+            await using var before = new ObsSink(settings, (_, e) => { if (e is not null) errors.Enqueue(e); }, steps.Enqueue, recycle, recording: recording);
+
+            await before.SendAsync(Started("m1", "redsec"), default);
+            await before.SendAsync(Event("kill"), default);
+            _obs.Fail["StopRecord"] = 600;
+            await Assert.ThrowsAsync<ObsException>(() => before.SendAsync(Ended("m1", "redsec"), default));
+            await before.DisposeAsync();
+            _obs.Fail.Remove("StopRecord");
+
+            // The highlight video is turned off before the next Match retries the stop: m1 keeps what was decided at its end.
+            await using var after = new ObsSink(settings with { Highlight = new(false) }, (_, e) => { if (e is not null) errors.Enqueue(e); },
+                steps.Enqueue, recycle, recording: recording);
+            await after.SendAsync(Started("m2", "redsec"), default);
+            await after.DisposeAsync();
+
+            Assert.Empty(errors);
+            string[] order = ["Match Recording stopped ", "Highlight video ", "delete a.mkv"];
+            Assert.Equal(order, steps.Select(s => order.FirstOrDefault(s.StartsWith) ?? s));
+            Assert.Single(folder.GetFiles("Highlights*"));
+            Assert.False(File.Exists(_obs.ReplayPath));
+        }
+        finally { folder.Delete(true); }
+    }
+
     [Theory]
     [InlineData(false, "both", false, "multiplayer", 0)]
     [InlineData(true, "redsec", false, "multiplayer", 0)]
