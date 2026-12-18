@@ -80,24 +80,37 @@ public sealed class ObsSinkTests : IDisposable
     public async Task Delayed_rule_runs_later_without_holding_up_the_Game_Event()
     {
         var later = new List<Exception?>();
-        var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay", DelaySeconds: 0.3)), (_, e) => later.Add(e));
+        await using var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay", DelaySeconds: 0.3)), (_, e) => later.Add(e));
 
         await sink.SendAsync(Event("kill"), default);
         Assert.Empty(_obs.Requests);
-        await Until(() => later.Count == 1);
+        await sink.SendAsync(Ended("m1", "redsec"), default);
+        await sink.DisposeAsync();
 
         Assert.Equal("SaveReplayBuffer", Assert.Single(_obs.Requests).Type);
         Assert.Null(later[0]);
     }
 
-    [Fact]
-    public async Task Delayed_replay_failure_surfaces_at_match_end_without_a_result_callback()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Delayed_replay_failure_is_reported_once_at_match_end(bool background)
     {
         _obs.Fail["SaveReplayBuffer"] = 501;
-        await using var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay", DelaySeconds: 0.1)));
+        var results = new List<Exception?>();
+        await using var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay", DelaySeconds: 0.1)),
+            background ? (_, failure) => results.Add(failure) : null);
 
         await sink.SendAsync(Event("kill"), default);
-        var error = await Assert.ThrowsAsync<ObsException>(() => sink.SendAsync(Ended("m1", "redsec"), default));
+        var end = () => sink.SendAsync(Ended("m1", "redsec"), default);
+        ObsException error;
+        if (background)
+        {
+            await end();
+            await sink.DisposeAsync();
+            error = Assert.IsType<ObsException>(Assert.Single(results));
+        }
+        else error = await Assert.ThrowsAsync<ObsException>(end);
 
         Assert.Equal(501, error.Code);
         Assert.Equal(["SaveReplayBuffer", "StartReplayBuffer"], _obs.Requests.Select(r => r.Type));
@@ -151,7 +164,7 @@ public sealed class ObsSinkTests : IDisposable
     {
         var (error, files) = await HighlightVideoAsync(deleteReplays: true, validReplays: true);
 
-        Assert.Null(error);
+        Assert.Contains("missing.mkv is not on this PC", Assert.IsType<ObsException>(error).Message);
         Assert.StartsWith("Highlights", Assert.Single(files));
     }
 
@@ -184,7 +197,8 @@ public sealed class ObsSinkTests : IDisposable
         var (error, files) = await HighlightVideoAsync(deleteReplays: false, validReplays: build && !deleteHighlight,
             build: build, outcome: outcome);
 
-        Assert.Null(error);
+        if (keepReplays) Assert.Null(error);
+        else Assert.Contains("missing.mkv is not on this PC", Assert.IsType<ObsException>(error).Message);
         Assert.Equal(highlights, files.Count(f => f.StartsWith("Highlights")));
         Assert.Equal(replays, files.Count(f => !f.StartsWith("Highlights")));
     }

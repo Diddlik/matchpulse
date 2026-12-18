@@ -87,8 +87,8 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         {
             var replay = rule.Action == "save_replay";
             var delay = TimeSpan.FromSeconds(rule.DelaySeconds);
-            // Without a callback, the match lifecycle reports failures of its delayed replay saves.
-            var task = replay && gameEvent.MatchId is not null && later is null
+            // Match-scoped saves report through the lifecycle so its delayed and file-action failures are reported together.
+            var task = replay && gameEvent.MatchId is not null
                 ? RunLaterAsync(delay, session => RunAsync(session, rule, gameEvent), replay)
                 : Later(delay, session => RunAsync(session, rule, gameEvent), replay);
             if (replay && gameEvent.MatchId is { } match)
@@ -533,7 +533,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                         if (outcome.Replays.Action is "move" or "delete")
                             await ApplyReplaysAsync(outcome.Replays, replays, ended, DefaultFolder(outcome, s));
                         else if (built && s.DeleteReplaysAfterExport && outcome.Replays.InheritExportCleanup)
-                            await HighlightReel.RecycleAsync(replays, recycle, log);
+                            await ApplyReplaysAsync(new("delete"), replays, ended, DefaultFolder(outcome, s));
                     }
                     catch (Exception e) { errors.Add(e); }
             }
@@ -570,14 +570,9 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     bool StopRetried(GameEvent ended) => ended.MatchId is { } id && _recording.FailedStop?.Ended.MatchId == id;
 
-    // Moves or deletes each replay like the Match Recording. A move tries every replay; one that is missing or fails stays and is reported.
+    // Try every replay and report any missing file or failed action after processing the batch.
     async Task ApplyReplaysAsync(ObsMediaAction action, List<HighlightReel.Replay> replays, GameEvent ended, string defaultFolder)
     {
-        if (action.Action == "delete")
-        {
-            await HighlightReel.RecycleAsync(replays, recycle, log);
-            return;
-        }
         List<Exception> errors = [];
         foreach (var replay in replays)
             try { await ApplyAsync(action, replay.Path, ended, defaultFolder, "Replay"); }
