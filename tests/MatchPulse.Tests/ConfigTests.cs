@@ -406,6 +406,34 @@ public class ConfigTests
     }
 
     [Theory]
+    [InlineData("replays", "move", true)]
+    [InlineData("replays", "delete", true)]
+    [InlineData("highlight", "move", true)]
+    [InlineData("highlight", "delete", true)]
+    [InlineData("recording", "move", false)]
+    [InlineData("recording", "delete", false)]
+    public void Outcome_with_a_shortcut_keeps_only_the_recording(string medium, string action, bool valid)
+    {
+        var obs = new ObsSettings();
+        var media = new ObsMediaAction(action, action == "move" ? "Archive" : "");
+        var rule = new ObsOutcomeRule("victory", 1, Shortcut: "Ctrl+Alt+F9") with
+        {
+            Recording = medium == "recording" ? media : new(),
+            Replays = medium == "replays" ? media : new(),
+            Highlight = medium == "highlight" ? media : new(),
+        };
+        var config = new Config([], Obs: obs with { Outcomes = obs.WithOutcome(rule) });
+
+        if (valid)
+        {
+            config.Save(_path);
+            Assert.Equal(rule, Config.Load(_path).Obs.OutcomeRule("victory"));
+        }
+        else
+            Assert.Contains("recording must be kept", Assert.Throws<InvalidDataException>(() => config.Save(_path)).Message);
+    }
+
+    [Theory]
     [InlineData("redsec",      "victory", "end_screen", "0",  "victory")]
     [InlineData("multiplayer", "victory", "end_screen", "15", "victory")]
     [InlineData("redsec",      "defeat",  "end_screen", "0",  "defeat")]
