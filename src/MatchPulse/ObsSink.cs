@@ -276,7 +276,14 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         {
             if (ownsRecording) _recording.FailedStop = (e, outcome, plan);
             if (outcome.Shortcut != "" && (ownsRecording || _recording.Match is null))
-                (press ?? Hotkey.Press)(outcome.Shortcut);
+            {
+                try { (press ?? Hotkey.Press)(outcome.Shortcut); }
+                // There is no owned recording to retry. Let the lifecycle finish collecting replay saves and report the failure.
+                catch (Exception x) when (!ownsRecording && x is not OperationCanceledException)
+                {
+                    return Task.FromException<Stopped?>(x);
+                }
+            }
             if (ownsRecording)
                 (_recording.Match, _recording.FailedStop, _recording.ObsStopsSince) = (null, null, DateTimeOffset.UtcNow);
             return NotStopped;
@@ -483,7 +490,8 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     /// Match's game does nothing. A failed step leaves its files where they are, the next steps still run, and all errors are thrown
     /// at the end. The cleanup after the export (<see cref="ObsSettings.DeleteReplaysAfterExport"/>) is a replay action too: only for
     /// replays on for the game, and only once the highlight video is where its Outcome puts it. When the recording's stop failed, nothing
-    /// runs until the next Match stopped it (<see cref="StopRetriedException"/>).</summary>
+    /// runs until the next Match stopped it (<see cref="StopRetriedException"/>). A shortcut failure without an owned recording
+    /// has no retry; the lifecycle collects its pending replay saves and preserves the files.</summary>
     Func<Task> EndMedia(GameEvent ended, ObsOutcomeRule outcome, MediaPlan plan, Task<Stopped?> recordingEnd)
     {
         var matchId = ended.MatchId!;
@@ -515,7 +523,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             List<HighlightReel.Replay>? replays;
             lock (_recording.ReplayLock) _recording.Replays.Remove(matchId, out replays);
 
-            if (replays is { Count: > 0 })
+            if (recordingEnd.IsCompletedSuccessfully && replays is { Count: > 0 })
             {
                 var build = s.BuildsHighlight(outcome) && highlightOn;
                 // Only a highlight video built where its Outcome puts it releases its replays.
@@ -557,7 +565,11 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         var folder = reelFolder;
         var atTarget = true;
         if (outcome.Highlight.Action == "move" && replays.FirstOrDefault(r => File.Exists(r.Path)) is { } first)
-            try { folder = MoveFolder(outcome.Highlight, ended, Path.GetDirectoryName(Path.GetFullPath(first.Path))!, reelFolder, "Highlight video"); }
+            try
+            {
+                var replayFolder = Path.GetDirectoryName(Path.GetFullPath(first.Path))!;
+                folder = MoveFolder(outcome.Highlight, ended, replayFolder, DefaultFolder(outcome, settings), "Highlight video");
+            }
             catch (ObsException e) { errors.Add(e); atTarget = false; }
         var reel = await HighlightReel.BuildAsync(replays, settings.ClipSeconds, ended.OccurredAt, ended.MatchId!, folder);
         log?.Invoke($"Highlight video {reel}");

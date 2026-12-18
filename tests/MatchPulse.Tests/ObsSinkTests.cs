@@ -515,20 +515,24 @@ public sealed class ObsSinkTests : IDisposable
         finally { folder.Delete(true); }
     }
 
-    [Fact]
-    public async Task Highlight_video_moved_next_to_a_file_of_the_same_name_keeps_that_file()
+    [Theory]
+    [InlineData("Reels", "Reels")]
+    [InlineData("", "Other")]
+    [InlineData("{map}", "Other")]
+    public async Task Highlight_video_uses_the_move_folder_or_the_outcome_default_and_keeps_existing_files(string moveFolder, string expectedFolder)
     {
         var folder = Directory.CreateTempSubdirectory("mp-highlight-collision-");
         try
         {
             _obs.ReplayPath = Path.Combine(folder.FullName, "a.mkv");
             await ReplayAsync(_obs.ReplayPath, valid: true);
-            var reels = Directory.CreateDirectory(Path.Combine(folder.FullName, "Reels"));
+            var reels = Directory.CreateDirectory(Path.Combine(folder.FullName, expectedFolder));
             var name = $"Highlights {Start.ToLocalTime().ToString("yyyy-MM-dd HH-mm", System.Globalization.CultureInfo.InvariantCulture)} m1";
             var existing = Path.Combine(reels.FullName, name + ".mkv");
             File.WriteAllText(existing, "earlier video");
-            var settings = Settings("secret", new ObsRule("r1", "kill", "save_replay")) with { Highlight = new(true) };
-            settings = settings with { Outcomes = settings.WithOutcome(new("otherwise", 4, Highlight: new("move", "Reels"))) };
+            var reelFolder = Path.Combine(folder.FullName, "DefaultExport");
+            var settings = Settings("secret", new ObsRule("r1", "kill", "save_replay")) with { Highlight = new(true), ReelFolder = reelFolder };
+            settings = settings with { Outcomes = settings.WithOutcome(new("otherwise", 4, Highlight: new("move", moveFolder))) };
             var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
             await using var sink = new ObsSink(settings, (_, e) => { if (e is not null) errors.Enqueue(e); });
 
@@ -540,6 +544,7 @@ public sealed class ObsSinkTests : IDisposable
             Assert.Empty(errors);
             Assert.Equal("earlier video", File.ReadAllText(existing));
             Assert.True(new FileInfo(Path.Combine(reels.FullName, name + " (2).mkv")).Length > 0);
+            Assert.False(Directory.Exists(reelFolder));
         }
         finally { folder.Delete(true); }
     }
@@ -763,6 +768,61 @@ public sealed class ObsSinkTests : IDisposable
             var highlight = Assert.Single(Directory.GetFiles(Path.Combine(folder.FullName, "Reels")));
             Assert.Equal(["press Ctrl+Alt+F9", $"Highlight video {highlight}", "delete a.mkv"], steps);
             Assert.Equal("rec.mkv", Assert.Single(folder.GetFiles()).Name);
+            Assert.Equal(["StartRecord", "SaveReplayBuffer"], _obs.Requests.Select(r => r.Type));
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(120)]
+    public async Task Failed_outcome_shortcut_on_an_external_recording_keeps_all_media_and_reports_once(int victorySeconds)
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-failed-shortcut-");
+        try
+        {
+            _obs.RecordActive = true;
+            _obs.Fail["StartRecord"] = 500;
+            _obs.RecordPath = Path.Combine(folder.FullName, "rec.mkv");
+            _obs.ReplayPath = Path.Combine(folder.FullName, "a.mkv");
+            File.WriteAllText(_obs.RecordPath, "");
+            await ReplayAsync(_obs.ReplayPath, valid: true);
+            var settings = Recording() with
+            {
+                VictorySeconds = victorySeconds,
+                Rules = [new("r1", "match_ended", "save_replay", DelaySeconds: 0.1)],
+                Replays = new(true),
+                Highlight = new(true),
+            };
+            settings = settings with
+            {
+                Outcomes = settings.WithOutcome(new("victory", 1, Replays: new("delete"),
+                    Highlight: new("move", "Reels"), Shortcut: "Ctrl+Alt+F9")),
+            };
+            var failure = new InvalidOperationException("Windows did not press the shortcut.");
+            var reports = new System.Collections.Concurrent.ConcurrentQueue<Exception?>();
+            var recycled = new List<string>();
+            var recording = new MatchRecording();
+            await using var sink = new ObsSink(settings, (_, e) => reports.Enqueue(e),
+                press: _ => throw failure, recycle: path => { recycled.Add(path); File.Delete(path); return Task.CompletedTask; },
+                recording: recording);
+            await using var renewed = new ObsSink(settings, (_, e) => reports.Enqueue(e), recording: recording);
+
+            var ended = Ended("m1", "redsec", "victory");
+            await sink.SendAsync(Started("m1", "redsec"), default);
+            await sink.SendAsync(ended, default);
+            await renewed.SendAsync(ended, default);
+            await recording.EndNowAsync();
+            await sink.DisposeAsync();
+            await renewed.DisposeAsync();
+
+            Assert.Same(failure, Assert.Single(reports));
+            Assert.Empty(recycled);
+            Assert.Empty(recording.DelayedReplays);
+            Assert.Empty(recording.Replays);
+            Assert.Empty(folder.GetDirectories());
+            Assert.Equal(["a.mkv", "rec.mkv"], folder.GetFiles().Select(f => f.Name).Order());
+            Assert.True(_obs.RecordActive);
             Assert.Equal(["StartRecord", "SaveReplayBuffer"], _obs.Requests.Select(r => r.Type));
         }
         finally { folder.Delete(true); }
