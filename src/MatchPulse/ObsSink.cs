@@ -169,12 +169,33 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     async Task StartLockedAsync(GameEvent e, List<Func<Task>> fileActions, CancellationToken cancellationToken)
     {
+        ObsException? conflict = null;
         if (_recording.FailedStop is { } failed)
         {
             // Its media waited for this stop: now all of them, in the order of its end (EndMedia), as decided at its end: settings
             // saved since then (a highlight video turned off, ...) do not change what happens to its files.
-            var stopped = await StopLockedAsync(failed.Ended, failed.Outcome, failed.Plan, cancellationToken, retry: true);
-            fileActions.Add(EndMedia(failed.Ended, failed.Outcome, failed.Plan, Task.FromResult<Stopped?>(stopped)));
+            // The stop goes to the OBS that records the Match (RecordingObs), never to one the settings switched to since.
+            try
+            {
+                var stopped = await StopLockedAsync(failed.Ended, failed.Outcome, failed.Plan, cancellationToken, retry: true);
+                fileActions.Add(EndMedia(failed.Ended, failed.Outcome, failed.Plan, Task.FromResult<Stopped?>(stopped)));
+            }
+            catch (Exception x) when (x is not OperationCanceledException && RecordingObs() != settings)
+            {
+                // The OBS that records it is no longer the configured one and did not confirm the stop: its files are held back for
+                // good (none is moved or deleted, no highlight video is built), and the new OBS records the next Match.
+                var on = RecordingObs();
+                var matchId = failed.Ended.MatchId!;
+                (_recording.FailedStop, _recording.Match) = (null, null);
+                lock (_recording.ReplayLock)
+                {
+                    _recording.Replays.Remove(matchId);
+                    _recording.DelayedReplays.Remove(matchId);
+                }
+                conflict = new ObsException($"Match Recording of the last Match not stopped: OBS {on.Host}:{on.Port}, which records it, " +
+                    $"did not confirm the stop ({x.Message}). MatchPulse now uses OBS {settings.Host}:{settings.Port} and left the files " +
+                    "of that Match (recording, replays) as they are.");
+            }
         }
         if (_recording.ObsStopsSince is { } handoff)
         {
@@ -182,7 +203,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             _recording.ObsStopsSince = null;
             try
             {
-                await using var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken);
+                await using var obs = await ObsSession.ConnectAsync(RecordingObs(), false, cancellationToken);
                 var since = DateTimeOffset.UtcNow - handoff;
                 var status = await obs.RequestAsync("GetRecordStatus");
                 var ran = TimeSpan.FromMilliseconds((long?)status?["outputDuration"] ?? 0);
@@ -199,12 +220,21 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                 log?.Invoke($"Could not check that OBS stopped the Match Recording for its Outcome: {x.Message}");
             }
         }
-        if (e.MatchId is null || !InScope(settings.Recording, e)) return;
-
-        await using (var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken))
-            await obs.RequestAsync("StartRecord", alreadyDone: true);
-        _recording.Match = e.MatchId;
+        if (e.MatchId is not null && InScope(settings.Recording, e))
+        {
+            await using (var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken))
+                await obs.RequestAsync("StartRecord", alreadyDone: true);
+            (_recording.Match, _recording.RecordedOn) = (e.MatchId, settings);
+        }
+        if (conflict is not null) throw conflict;
     }
+
+    /// <summary>The OBS that records the Match: the one it was started on (<see cref="MatchRecording.RecordedOn"/>) when a settings save
+    /// switched to another OBS (host or port) since, so its stop never reaches a recording of the other OBS. On the same OBS the current
+    /// settings, which may have a corrected password. Assumption: one host and port is one OBS instance.</summary>
+    ObsSettings RecordingObs() =>
+        _recording.RecordedOn is { } on && !(string.Equals(on.Host.Trim(), settings.Host.Trim(), StringComparison.OrdinalIgnoreCase) && on.Port == settings.Port)
+            ? on : settings;
 
     // A Victory keeps recording long enough for the first stats, unless a configured rule stops it.
     bool KeepsRecording(GameEvent e, ObsOutcomeRule outcome) =>
@@ -252,7 +282,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     {
         string? path;
         _recording.FailedStop = (e, outcome, plan);
-        await using (var obs = await ObsSession.ConnectAsync(settings, false, cancellationToken))
+        await using (var obs = await ObsSession.ConnectAsync(RecordingObs(), false, cancellationToken))
             path = (string?)(await obs.RequestAsync("StopRecord", alreadyDone: true))?["outputPath"];
         (_recording.Match, _recording.FailedStop) = (null, null);
         if (retry)
@@ -596,6 +626,8 @@ public sealed class MatchRecording
 
     /// <summary>The Match whose recording MatchPulse started and has not stopped.</summary>
     public string? Match { get; set; }
+    /// <summary>The connection of the OBS that MatchPulse started the last Match Recording on: its stop goes there, also after a settings save.</summary>
+    internal ObsSettings? RecordedOn { get; set; }
     /// <summary>The next Match retries stopping this recording with its original Outcome, then handles its media as planned at its end.</summary>
     internal (GameEvent Ended, ObsOutcomeRule Outcome, MediaPlan Plan)? FailedStop { get; set; }
     /// <summary>When the Outcome of the last Match left stopping the recording to OBS; the next Match checks that OBS did.</summary>
