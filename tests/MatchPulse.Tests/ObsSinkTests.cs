@@ -429,6 +429,134 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, "both", 0)]
+    [InlineData(true, "redsec", 0)]
+    [InlineData(true, "both", 1)]
+    public async Task Cleanup_after_the_highlight_video_deletes_replays_only_while_the_replay_medium_is_on_for_the_game(bool replays, string games, int deleted)
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-export-cleanup-scope-");
+        try
+        {
+            _obs.ReplayPath = Path.Combine(folder.FullName, "a.mkv");
+            await ReplayAsync(_obs.ReplayPath, valid: true);
+            var settings = Settings("secret", new ObsRule("r1", "kill", "save_replay")) with
+                { DeleteReplays = true, Replays = new(replays, games), Highlight = new(true) };
+            var recycled = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            await using var sink = new ObsSink(settings, (_, e) => { if (e is not null) errors.Enqueue(e); },
+                recycle: path => { recycled.Enqueue(Path.GetFileName(path)); File.Delete(path); return Task.CompletedTask; });
+
+            await sink.SendAsync(Started("m1", "multiplayer"), default);
+            await sink.SendAsync(Event("kill"), default);
+            await sink.SendAsync(Ended("m1", "multiplayer"), default);
+            await sink.DisposeAsync();
+
+            Assert.Empty(errors);
+            Assert.Equal(deleted, recycled.Count);
+            Assert.Equal(1 - deleted, folder.GetFiles("a.mkv").Length);
+            Assert.Single(folder.GetFiles("Highlights*"));
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Fact]
+    public async Task Highlight_video_with_an_invalid_move_folder_is_reported_and_keeps_its_replays()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-highlight-bad-folder-");
+        try
+        {
+            _obs.ReplayPath = Path.Combine(folder.FullName, "a.mkv");
+            await ReplayAsync(_obs.ReplayPath, valid: true);
+            var settings = Settings("secret", new ObsRule("r1", "kill", "save_replay")) with { Highlight = new(true) };
+            // The Match has no map, so the folder fills to "\Reels": neither a full path nor relative.
+            settings = settings with { Outcomes = settings.WithOutcome(new("otherwise", 4, Replays: new("delete"), Highlight: new("move", @"{map}\Reels"))) };
+            var recycled = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            await using var sink = new ObsSink(settings, (_, e) => { if (e is not null) errors.Enqueue(e); },
+                recycle: path => { recycled.Enqueue(path); File.Delete(path); return Task.CompletedTask; });
+
+            await sink.SendAsync(Started("m1", "multiplayer"), default);
+            await sink.SendAsync(Event("kill"), default);
+            await sink.SendAsync(Ended("m1", "multiplayer"), default);
+            await sink.DisposeAsync();
+
+            Assert.Contains("Highlight video", Assert.IsType<ObsException>(Assert.Single(errors)).Message);
+            Assert.Empty(recycled);
+            Assert.True(File.Exists(_obs.ReplayPath));
+            Assert.Single(folder.GetFiles("Highlights*")); // built into the reel folder instead
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Fact]
+    public async Task Highlight_video_moved_next_to_a_file_of_the_same_name_keeps_that_file()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-highlight-collision-");
+        try
+        {
+            _obs.ReplayPath = Path.Combine(folder.FullName, "a.mkv");
+            await ReplayAsync(_obs.ReplayPath, valid: true);
+            var reels = Directory.CreateDirectory(Path.Combine(folder.FullName, "Reels"));
+            var name = $"Highlights {Start.ToLocalTime().ToString("yyyy-MM-dd HH-mm", System.Globalization.CultureInfo.InvariantCulture)} m1";
+            var existing = Path.Combine(reels.FullName, name + ".mkv");
+            File.WriteAllText(existing, "earlier video");
+            var settings = Settings("secret", new ObsRule("r1", "kill", "save_replay")) with { Highlight = new(true) };
+            settings = settings with { Outcomes = settings.WithOutcome(new("otherwise", 4, Highlight: new("move", "Reels"))) };
+            var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            await using var sink = new ObsSink(settings, (_, e) => { if (e is not null) errors.Enqueue(e); });
+
+            await sink.SendAsync(Started("m1", "multiplayer"), default);
+            await sink.SendAsync(Event("kill"), default);
+            await sink.SendAsync(Ended("m1", "multiplayer"), default);
+            await sink.DisposeAsync();
+
+            Assert.Empty(errors);
+            Assert.Equal("earlier video", File.ReadAllText(existing));
+            Assert.True(new FileInfo(Path.Combine(reels.FullName, name + " (2).mkv")).Length > 0);
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Fact]
+    public async Task Failed_stop_at_the_Match_end_holds_back_all_media_until_the_next_Match_stopped_the_recording()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-failed-stop-media-");
+        try
+        {
+            _obs.RecordPath = Path.Combine(folder.FullName, "rec.mkv");
+            _obs.ReplayPath = Path.Combine(folder.FullName, "a.mkv");
+            File.WriteAllText(_obs.RecordPath, "");
+            File.WriteAllText(_obs.ReplayPath, "");
+            var settings = Recording() with { Rules = [new("r1", "kill", "save_replay")], Replays = new(true) };
+            settings = settings with { Outcomes = settings.WithOutcome(new("otherwise", 4, Recording: new("delete"), Replays: new("delete"))) };
+            var steps = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            await using var sink = new ObsSink(settings, (_, e) => { if (e is not null) errors.Enqueue(e); },
+                recycle: path => { steps.Enqueue("delete " + Path.GetFileName(path)); File.Delete(path); return Task.CompletedTask; });
+
+            await sink.SendAsync(Started("m1", "redsec"), default);
+            await sink.SendAsync(Event("kill"), default);
+            _obs.Fail["StopRecord"] = 600;
+            await Assert.ThrowsAsync<ObsException>(() => sink.SendAsync(Ended("m1", "redsec"), default));
+            await sink.DisposeAsync();
+
+            // The recording still runs: the replay must not go before it.
+            Assert.Empty(steps);
+            Assert.Empty(errors); // reported once, by match_ended
+            Assert.True(File.Exists(_obs.ReplayPath));
+
+            _obs.Fail.Remove("StopRecord");
+            await sink.SendAsync(Started("m2", "redsec"), default);
+            await sink.DisposeAsync();
+
+            Assert.Empty(errors);
+            Assert.Equal(["delete a.mkv", "delete rec.mkv"], steps);
+            Assert.Equal(["StartRecord", "SaveReplayBuffer", "StopRecord", "StopRecord", "StartRecord"], _obs.Requests.Select(r => r.Type));
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Theory]
     [InlineData(false, "both", false, "multiplayer", 0)]
     [InlineData(true, "redsec", false, "multiplayer", 0)]
     [InlineData(true, "redsec", false, "redsec", 1)]
