@@ -30,7 +30,9 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     readonly MatchRecording _recording = recording ?? new();
     readonly List<Task> _fileActions = []; // under _lock
-    readonly bool _tracksReplays = settings.Highlight.Enabled || settings.Outcomes.Any(outcome => outcome.Replays.Action == "delete");
+    // Replays saved in a Match are kept under its matchId even when these settings neither build nor delete them:
+    // a settings save before the Match's end (or before the next start that supersedes it) may turn either on.
+    readonly bool _usesReplays = settings.Highlight.Enabled || settings.Outcomes.Any(outcome => outcome.Replays.Action == "delete");
 
     public async ValueTask DisposeAsync()
     {
@@ -77,7 +79,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         {
             var replay = rule.Action == "save_replay";
             var task = Later(TimeSpan.FromSeconds(rule.DelaySeconds), session => RunAsync(session, rule, gameEvent), replay);
-            if (replay && _tracksReplays && gameEvent.MatchId is { } match)
+            if (replay && gameEvent.MatchId is { } match)
                 lock (_recording.ReplayLock)
                 {
                     if (!_recording.DelayedReplays.TryGetValue(match, out var pending))
@@ -332,10 +334,16 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                     await obs.RequestAsync("StartReplayBuffer", alreadyDone: true);
                     throw new ObsException("The replay buffer was off in OBS. MatchPulse started it now: this clip is missing, the next ones are saved.", ReplayBufferOff);
                 }
-                if (rule.Param is "" && !_tracksReplays) break;
-                var saved = await obs.WaitForReplayAsync();
+                if (rule.Param is "" && e.MatchId is null) break;
+                string saved;
+                try { saved = await obs.WaitForReplayAsync(); }
+                catch (Exception x) when (rule.Param is "" && !_usesReplays && x is OperationCanceledException or ObsException or WebSocketException)
+                {
+                    // The clip was saved; it is only kept for a later settings save, so its unknown path is no error here.
+                    break;
+                }
                 if (rule.Param is not "") saved = RenameReplay(saved, ObsTemplate.Fill(rule.Param, e));
-                if (_tracksReplays && e.MatchId is { } match)
+                if (e.MatchId is { } match)
                     lock (_recording.ReplayLock)
                     {
                         if (!_recording.Replays.TryGetValue(match, out var list)) _recording.Replays[match] = list = [];

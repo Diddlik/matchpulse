@@ -291,6 +291,49 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
+    public async Task Replays_saved_while_replay_handling_was_off_are_deleted_by_a_no_end_rule_turned_on_by_a_settings_save()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-no-end-replays-off-");
+        try
+        {
+            var immediate = Path.Combine(folder.FullName, "immediate.mkv");
+            var delayed = Path.Combine(folder.FullName, "delayed.mkv");
+            foreach (var path in new[] { immediate, delayed }) File.WriteAllText(path, "");
+
+            // Before the save: no highlight video and no Outcome deletes replays, so nothing would use the clips.
+            var off = Settings("secret", new("r1", "kill", "save_replay"), new("r2", "knockdown", "save_replay", DelaySeconds: 0.1));
+            Assert.False(off.Highlight.Enabled);
+            Assert.DoesNotContain(off.Outcomes, o => o.Replays.Action == "delete");
+            var on = off with { Outcomes = off.WithOutcome(new("no_end", 5, Replays: new("delete"))) };
+
+            var recording = new MatchRecording();
+            var recycled = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            void Report(IEventSink _, Exception? error) { if (error is not null) errors.Enqueue(error); }
+            await using var before = new ObsSink(off, Report, recording: recording);
+            await using var after = new ObsSink(on, Report,
+                recycle: path => { recycled.Enqueue(Path.GetFileName(path)); File.Delete(path); return Task.CompletedTask; }, recording: recording);
+
+            await before.SendAsync(Started("m1", "multiplayer"), default);
+            _obs.ReplayPath = immediate;
+            await before.SendAsync(Event("kill") with { MatchId = "m1" }, default);
+            _obs.ReplayPath = delayed;
+            _obs.DelayMs["SaveReplayBuffer"] = 300;
+            await before.SendAsync(Event("knockdown") with { MatchId = "m1" }, default);
+
+            // The settings save happens while the delayed save of m1 still runs; m2 starts without an end of m1.
+            await after.SendAsync(Started("m2", "multiplayer"), default);
+            await after.DisposeAsync();
+            await before.DisposeAsync();
+
+            Assert.Empty(errors);
+            Assert.Equal(["delayed.mkv", "immediate.mkv"], recycled.Order());
+            Assert.Empty(folder.GetFiles());
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Fact]
     public async Task Selected_Outcome_moves_the_recording_and_deletes_its_replay_independently()
     {
         var folder = Directory.CreateTempSubdirectory("mp-outcome-media-");
@@ -1133,8 +1176,9 @@ public sealed class ObsSinkTests : IDisposable
                             },
                         },
                     });
-                    if (type == "SaveReplayBuffer" && ReplayPath is { } path)
-                        await SendAsync(ws, new JsonObject { ["op"] = 5, ["d"] = new JsonObject { ["eventType"] = "ReplayBufferSaved", ["eventData"] = new JsonObject { ["savedReplayPath"] = path } } });
+                    // Like OBS, every successful save reports its file; without a ReplayPath it is a file not on this PC.
+                    if (type == "SaveReplayBuffer" && code == 100)
+                        await SendAsync(ws, new JsonObject { ["op"] = 5, ["d"] = new JsonObject { ["eventType"] = "ReplayBufferSaved", ["eventData"] = new JsonObject { ["savedReplayPath"] = ReplayPath ?? "Z:/obs-not-on-this-pc/replay.mkv" } } });
                 }
             }
         }
