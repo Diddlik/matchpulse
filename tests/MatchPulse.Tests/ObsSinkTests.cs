@@ -705,7 +705,7 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
-    public async Task Outcome_shortcut_keeps_the_recording_and_then_deletes_the_replays()
+    public async Task Outcome_shortcut_keeps_the_recording_and_uses_the_delayed_replay_for_the_highlight_before_deleting_it()
     {
         var folder = Directory.CreateTempSubdirectory("mp-shortcut-media-");
         try
@@ -713,19 +713,28 @@ public sealed class ObsSinkTests : IDisposable
             _obs.RecordPath = Path.Combine(folder.FullName, "rec.mkv");
             _obs.ReplayPath = Path.Combine(folder.FullName, "a.mkv");
             File.WriteAllText(_obs.RecordPath, "");
-            File.WriteAllText(_obs.ReplayPath, "");
-            var settings = Recording() with { Rules = [new("r1", "kill", "save_replay")], Replays = new(true) };
-            settings = settings with { Outcomes = settings.WithOutcome(new("victory", 1, Replays: new("delete"), Shortcut: "Ctrl+Alt+F9")) };
+            await ReplayAsync(_obs.ReplayPath, valid: true);
+            var settings = Recording() with
+            {
+                Rules = [new("r1", "match_ended", "save_replay", DelaySeconds: 0.1)],
+                Replays = new(true),
+                Highlight = new(true),
+            };
+            settings = settings with
+            {
+                Outcomes = settings.WithOutcome(new("victory", 1, Replays: new("delete"),
+                    Highlight: new("move", "Reels"), Shortcut: "Ctrl+Alt+F9")),
+            };
             var steps = new System.Collections.Concurrent.ConcurrentQueue<string>();
-            await using var sink = new ObsSink(settings, press: key => steps.Enqueue("press " + key),
+            await using var sink = new ObsSink(settings, log: steps.Enqueue, press: key => steps.Enqueue("press " + key),
                 recycle: path => { steps.Enqueue("delete " + Path.GetFileName(path)); File.Delete(path); return Task.CompletedTask; });
 
             await sink.SendAsync(Started("m1", "redsec"), default);
-            await sink.SendAsync(Event("kill"), default);
             await sink.SendAsync(Ended("m1", "redsec", "victory"), default);
             await sink.DisposeAsync();
 
-            Assert.Equal(["press Ctrl+Alt+F9", "delete a.mkv"], steps);
+            var highlight = Assert.Single(Directory.GetFiles(Path.Combine(folder.FullName, "Reels")));
+            Assert.Equal(["press Ctrl+Alt+F9", $"Highlight video {highlight}", "delete a.mkv"], steps);
             Assert.Equal("rec.mkv", Assert.Single(folder.GetFiles()).Name);
             Assert.Equal(["StartRecord", "SaveReplayBuffer"], _obs.Requests.Select(r => r.Type));
         }

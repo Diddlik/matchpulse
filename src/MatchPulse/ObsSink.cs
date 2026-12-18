@@ -564,12 +564,12 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         if (errors.Count > 0) throw new ObsException(string.Join(" ", errors.Select(e => e.Message)));
     }
 
-    /// <summary>Whether a medium is on for the game of <paramref name="e"/>'s Match (from the event, else from its match_started).
-    /// A Match of unknown game is only in a medium for both games.</summary>
     /// <summary>What the media of the ended Match do, decided at its end with the settings of the sink that ended it.</summary>
     MediaPlan PlanMedia(GameEvent ended) =>
         new(settings, InScope(settings.Highlight, ended), InScope(settings.Replays, ended), InScope(settings.Recording, ended));
 
+    /// <summary>Whether a medium is on for the game of <paramref name="e"/>'s Match (from the event, else from its match_started).
+    /// A Match of unknown game is only in a medium for both games.</summary>
     bool InScope(ObsMedia medium, GameEvent e) => medium.Enabled && (medium.Games == "both" || GameOf(e) == medium.Games);
 
     string? GameOf(GameEvent e) => e.Data.GetValueOrDefault("game")

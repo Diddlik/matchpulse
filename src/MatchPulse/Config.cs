@@ -444,6 +444,7 @@ public sealed record ObsSettings
         }).MinBy(o => o.Priority) ?? OutcomeRule("otherwise")!;
     }
 
+    // The highlight is generated at match end, so the delete outcome skips its creation.
     internal bool BuildsHighlight(ObsOutcomeRule outcome) => Highlight.Enabled && outcome.Highlight.Action != "delete";
 
     /// <summary>Game Event types a rule can react to, plus <c>redsec_victory</c>: a <c>match_ended</c> of a won REDSEC Match.</summary>
