@@ -112,8 +112,27 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
                "lastError": { "code": "timeout | script_timeout | …", "message": "…" } } ],
   "plugins": [
     { "id": "obs", "enabled": true, "status": "connected | disconnected | error",
-      "config": { "host": "localhost", "port": 4455, "password": "…" },
-      "rules": [ { "id": "r1", "event": "kill", "action": "save_replay", "param": "" } ] },
+      "config": { "host": "localhost", "port": 4455, "password": "…",
+                  "recording": { "enabled": true, "games": "both" }, "replays": { … }, "highlight": { … },
+                  "outcomes": [ { "condition": "victory | kills | defeat | otherwise | no_end", "priority": 1,
+                                  "recording": { "action": "keep | move | delete", "folder": "" }, "replays": { … }, "highlight": { … }, "shortcut": "" } ],
+                  "replayTriggers": [ { "id": "t1", "event": "kill", "delaySeconds": 0, "fileName": "" } ], "deleteReplaysAfterExport": false,
+                  "recordMatches": true, "victory": { "handler": "matchpulse", "fileAction": "keep", … }, … },   // Legacy-Schlüssel, aus dem neuen Schema
+      "rules": [],
+      "legacyRules": [ { "id": "t1", "event": "kill", "action": "save_replay", "param": "" } ] },   // Kombinierte Liste für den bestehenden Regeleditor
+    // savePlugin "obs" akzeptiert beide Schemata. Die bestehende Weboberfläche sendet editLegacyObs: true und
+    // legacyBase: { config, rules } (das Plugin vor der Änderung). Übernommen wird nur, was sich gegenüber legacyBase geändert hat.
+    // Der Payload ist ein Patch: Fehlende Schlüssel behalten den gespeicherten Wert (z. B. { id: "obs", config: { host: "obs-pc" } }).
+    // outcomes werden über condition zusammengeführt; action und folder je Medium einzeln (eine neue action behält den Ordner).
+    // Nennt ein Payload eine condition doppelt, wird er abgelehnt ("there is more than one OBS outcome '…'").
+    // Legacy-Schlüssel (recordMatches, recordGames, highlightReel, deleteReplays) ändern nur ihren Teil (recordMatches behält recording.games).
+    // Ein Legacy-Outcome ist ebenfalls ein Patch: { config: { otherwise: { folder: "Neu" } } } ändert nur den Ordner, fileAction bleibt.
+    // Ein neues Outcome ohne priority (z. B. victory aus der Outcome-Zeile) bekommt eine freie Priorität vor otherwise/no_end.
+    // Die Checkbox "Replays nach dem Highlight-Video löschen" sendet { id: "obs", config: { deleteReplaysAfterExport: true } };
+    // bei aktivem Highlight und einem Outcome mit Replay keep/move wird das abgelehnt ("OBS outcome '…': replays are set to …").
+    // Die Aktions-Auswahl je Medium in der Outcome-Zeile sendet nur dieses Medium:
+    // { id: "obs", config: { outcomes: [ { condition: "otherwise", recording: { action: "move" } } ] } }.
+    // Nach dem Speichern sendet der Host "plugin" (das OBS-Plugin wie gespeichert), und die Oberfläche ersetzt damit ihre Kopie.
     { "id": "audio", "enabled": false, "status": "ready",
       "config": { "apps": [ { "name": "Spotify.exe", "volume": 20 } ], "restoreOnExit": true },
       "rules": [ { "id": "r4", "event": "match_started", "action": "duck", "param": "" } ] }

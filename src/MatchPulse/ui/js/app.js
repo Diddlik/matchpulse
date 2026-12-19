@@ -12,6 +12,11 @@
   // ---------- Hilfen ----------
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const clone = (o) => JSON.parse(JSON.stringify(o));
+  // OBS Outcomes: every medium has its own action and folder (config.outcomes[condition].<medium>).
+  const OBS_MEDIA = [['recording', 'obs_del_recording'], ['replays', 'obs_del_replays'], ['highlight', 'obs_del_highlight']];
+  const obsOutcomeOf = (c, cond) => (c.outcomes || []).find((x) => x.condition === cond);
+  const obsMediaOf = (c, cond, medium) => { const x = obsOutcomeOf(c, cond); return (x && x[medium]) || { action: 'keep', folder: '' }; };
+  const obsDefaultFolder = (c, cond) => ({ victory: 'Victory', kills: c.killThreshold + '+ Kills', otherwise: 'Other' }[cond] || cond);
   const lang = () => (S.settings && S.settings.uiLanguage) || 'de';
   const t = (k, vars) => {
     let s = (I18N[lang()] && I18N[lang()][k]) || I18N.de[k] || k;
@@ -360,12 +365,14 @@
                     <strong style="flex:0 0 140px">${o === 'kills' ? `<label class="row-flex" style="gap:6px;flex-wrap:nowrap">≥ <input class="input num" type="number" min="1" max="99" step="1" style="width:60px" value="${c.killThreshold}" aria-label="${esc(t('obs_rec_n'))}" data-change="obsKills"> Kills</label>` : esc(t('obs_rec_' + o))}</strong>
                     <select class="select" aria-label="${esc(t('obs_rec_handler'))}" data-change="obsOut" data-id="${o}" data-key="handler">${['matchpulse', 'obs'].map((h) => `<option value="${h}" ${x.handler === h ? 'selected' : ''}>${h === 'obs' ? 'OBS' : 'MatchPulse'}</option>`).join('')}</select>
                     ${x.handler === 'obs' ? `<input id="obs-sc-${o}" class="input mono" type="text" readonly style="width:170px;text-align:center;cursor:pointer" value="${esc(x.shortcut || t('hotkey_none'))}" aria-label="${esc(t('obs_rec_shortcut'))}" data-shortcut="${o}">` : `
-                    <select class="select" aria-label="${esc(t('obs_rec_file'))}" data-change="obsOut" data-id="${o}" data-key="fileAction">${['keep', 'move', 'delete'].map((a) => `<option value="${a}" ${x.fileAction === a ? 'selected' : ''}>${esc(t('obs_rec_' + a))}</option>`).join('')}</select>
-                    ${x.fileAction === 'move' ? `<input class="input mono" type="text" style="flex:1 1 160px" ${c.recordMatches ? '' : 'disabled'} placeholder="${esc({ victory: 'Victory', kills: c.killThreshold + '+ Kills', otherwise: 'Other' }[o])}" value="${esc(x.folder)}" aria-label="${esc(t('obs_rec_folder'))}" data-change="obsOut" data-id="${o}" data-key="folder">` : ''}
-                    ${x.fileAction === 'delete' ? `<div class="row-flex small" style="gap:12px;flex-basis:100%">
-                      ${[['deleteRecording', 'obs_del_recording'], ['deleteReplays', 'obs_del_replays'], ['deleteHighlight', 'obs_del_highlight']].map(([key, label]) => `
-                        <label class="row-flex" style="gap:6px"><input class="check" type="checkbox" ${(x[key] ?? key === 'deleteRecording') ? 'checked' : ''} data-change="obsOutTarget" data-id="${o}" data-key="${key}"><span>${esc(t(label))}</span></label>`).join('')}
-                    </div>` : ''}`}
+                    <div class="stack-s" style="gap:6px;flex-basis:100%">
+                      ${OBS_MEDIA.map(([medium, label]) => { const m = obsMediaOf(c, o, medium); return `
+                      <div class="row-flex small" style="gap:8px">
+                        <span style="flex:0 0 160px">${esc(t(label))}</span>
+                        <select class="select" aria-label="${esc(t(label))}" data-change="obsMedia" data-id="${o}" data-key="${medium}">${['keep', 'move', 'delete'].map((a) => `<option value="${a}" ${m.action === a ? 'selected' : ''}>${esc(t('obs_rec_' + a))}</option>`).join('')}</select>
+                        ${m.action === 'move' ? `<input class="input mono" type="text" style="flex:1 1 160px" placeholder="${esc(obsDefaultFolder(c, o))}" value="${esc(m.folder || '')}" aria-label="${esc(t('obs_rec_folder'))}" data-change="obsMediaFolder" data-id="${o}" data-key="${medium}">` : ''}
+                      </div>`; }).join('')}
+                    </div>`}
                   </div>`; }).join('')}
                 </div>
                 <label class="row-flex small" style="gap:8px">${esc(t('obs_rec_after'))}<input class="input num" type="number" min="0" max="120" step="1" style="width:70px" ${c.recordMatches || c.victory.handler === 'obs' ? '' : 'disabled'} value="${c.victorySeconds}" data-change="obsAfter">s</label>
@@ -376,7 +383,7 @@
                 <h3>${esc(t('obs_reel'))}</h3>
                 <div class="row-flex" style="gap:16px">
                   <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
-                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.deleteReplays ? 'checked' : ''} ${p.config.highlightReel ? '' : 'disabled'} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
+                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${(p.config.deleteReplaysAfterExport ?? p.config.deleteReplays) ? 'checked' : ''} ${p.config.highlightReel ? '' : 'disabled'} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
                   <label class="row-flex small muted" style="gap:6px">${esc(t('obs_reel_secs'))}<input class="input num" type="number" min="3" max="60" step="1" style="width:70px" value="${p.config.clipSeconds}" data-change="obsClip">s</label>
                   <label class="field" style="flex:1 1 220px"><span>${esc(t('obs_reel_folder'))}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(p.config.reelFolder || '')}" data-change="obsReelFolder"></label>
                 </div>
@@ -687,14 +694,42 @@
   const wlDev = (p) => p.devices.find((d) => d.id === S.devSel[p.id]) || p.devices[0];
   // WLED and Hue keep the rules per device: the selected device's.
   const rulesOf = (p) => (p.devices ? (wlDev(p) || { rules: [] }).rules : p.rules);
+  const pluginForEditor = (p) => p.id === 'obs' && p.legacyRules ? { ...p, rules: p.legacyRules } : p;
   // A Hue room or scene list from the bridge's last test; a saved choice the list does not know stays selectable.
   const huSelect = (chg, r, value, list, label) => `<select class="select" aria-label="${esc(t(label))}" data-change="${chg}" data-id="${esc(r.id)}">${
     (value && !list.some((x) => x.id === value) ? [{ id: value, name: value }] : !value ? [{ id: '', name: '–' }] : []).concat(list)
       .map((x) => `<option value="${esc(x.id)}" ${x.id === value ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`;
-  const savePlug = (p) => { S.plugins = S.plugins.map((x) => (x.id === p.id ? p : x)); B.send('savePlugin', p); };
+  // OBS: legacyBase is the plugin as shown before this edit, so the service applies only what this edit changed.
+  const savePlug = (p, base) => {
+    S.plugins = S.plugins.map((x) => (x.id === p.id ? p : x));
+    B.send('savePlugin', p.id === 'obs' ? { ...p, editLegacyObs: true, legacyBase: base ? { config: base.config, rules: base.rules } : undefined } : p);
+  };
   // The ffmpeg notice: asked for when the plugins page opens with the highlight video on.
   const checkFfmpeg = () => { const o = S.plugins.find((x) => x.id === 'obs'); if (S.page === 'plugins' && o && o.config.highlightReel) B.send('checkFfmpeg'); };
-  const editPlug = (fn, id) => { const p = clone(id ? S.plugins.find((x) => x.id === id) : curPlug()); fn(p); savePlug(p); };
+  // One medium of one OBS Outcome: sends only that medium's changed key (a patch), so the other media keep their action and folder.
+  const saveObsMedia = (cond, medium, change) => {
+    const p = clone(S.plugins.find((x) => x.id === 'obs'));
+    const c = p.config;
+    if (!Array.isArray(c.outcomes)) c.outcomes = [];
+    let x = obsOutcomeOf(c, cond);
+    if (!x) { x = { condition: cond }; c.outcomes.push(x); }
+    const m = { action: 'keep', folder: '', ...(x[medium] || {}) };
+    // A move needs a folder: an empty one gets the folder named after the Outcome, as before.
+    if (change.action === 'move' && !m.folder && change.folder === undefined) change = { ...change, folder: obsDefaultFolder(c, cond) };
+    x[medium] = { ...m, ...change };
+    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
+    B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, [medium]: change }] } });
+  };
+  // Export cleanup: sends only deleteReplaysAfterExport (a patch). The service rejects it while an Outcome explicitly keeps or moves
+  // replays with the highlight video on, and then sends the plugin as in force, which resets the checkbox.
+  const saveObsExportCleanup = (on) => {
+    const p = clone(S.plugins.find((x) => x.id === 'obs'));
+    p.config.deleteReplaysAfterExport = on;
+    p.config.deleteReplays = on;
+    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
+    B.send('savePlugin', { id: 'obs', config: { deleteReplaysAfterExport: on } });
+  };
+  const editPlug = (fn, id) => { const base = id ? S.plugins.find((x) => x.id === id) : curPlug(); const p = clone(base); fn(p); savePlug(p, base); };
   const saveSinks = () => B.send('saveSinks', S.sinks);
   const validate = (kind, v) => {
     v = (v || '').trim();
@@ -791,12 +826,14 @@
     obsPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'obs'),
     obsPw: (v) => editPlug((p) => { p.config.password = v; }, 'obs'),
     obsReel: (v, el) => editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'),
-    obsDeleteReplays: (v, el) => editPlug((p) => { p.config.deleteReplays = el.checked; }, 'obs'),
+    obsDeleteReplays: (v, el) => saveObsExportCleanup(el.checked),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
     obsKills: (v) => editPlug((p) => { p.config.killThreshold = isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v)))); }, 'obs'),
     obsOut: (v, el) => editPlug((p) => { p.config[el.dataset.id][el.dataset.key] = el.dataset.key === 'folder' ? v.trim() : v; }, 'obs'),
     obsOutTarget: (_, el) => editPlug((p) => { p.config[el.dataset.id][el.dataset.key] = el.checked; }, 'obs'),
+    obsMedia: (v, el) => saveObsMedia(el.dataset.id, el.dataset.key, { action: v }),
+    obsMediaFolder: (v, el) => saveObsMedia(el.dataset.id, el.dataset.key, { folder: v.trim() }),
     obsAfter: (v) => editPlug((p) => { p.config.victorySeconds = isNaN(Number(v)) || String(v).trim() === '' ? 15 : Math.min(120, Math.max(0, Math.round(Number(v)))); }, 'obs'),
     obsClip: (v) => editPlug((p) => { p.config.clipSeconds = Math.min(60, Math.max(3, Number(v) || 10)); }, 'obs'),
     mn: (v, el) => editPlug((p) => { const k = el.dataset.key; p.config[k] = k === 'monitor' ? v : k === 'opacity' ? Number(v) / 100 : Number(v); }, 'matchnote'),
@@ -880,7 +917,7 @@
   // ---------- Nachrichten vom Host ----------
   const MSG = {
     snapshot: (p) => {
-      Object.assign(S, { appState: p.appState, match: p.match, capture: p.capture || null, hostProblems: p.hostProblems || [], events: p.events || [], sinks: p.sinks || [], plugins: p.plugins || [],
+      Object.assign(S, { appState: p.appState, match: p.match, capture: p.capture || null, hostProblems: p.hostProblems || [], events: p.events || [], sinks: p.sinks || [], plugins: (p.plugins || []).map(pluginForEditor),
         settings: p.settings, draft: clone(p.settings), hexDraft: p.settings.killMarkerColor, diagnostics: p.diagnostics || [], highlights: p.highlights || [], log: p.log || [], update: p.update || null, loaded: true });
       const lastKill = S.events.slice().reverse().find((e) => e.type === 'kill'); if (lastKill) S.selEvent = evKey(lastKill);
       checkFfmpeg();
@@ -891,6 +928,8 @@
     livePreview: (p) => { if (S.livePreview) S.preview = p; },
     killHighlight: (h) => { S.highlights = S.highlights.concat([h]); S.liveIdx = -1; },
     sinks: (list) => { S.sinks = list; },
+    // The plugin's settings as saved (OBS, after each save): status and error stay as reported by pluginStatus.
+    plugin: (np) => { S.plugins = S.plugins.map((p) => (p.id === np.id ? Object.assign({}, p, { enabled: np.enabled, config: np.config, rules: pluginForEditor(np).rules }) : p)); },
     pluginStatus: ({ id, status, lastError, devices }) => { S.plugins = S.plugins.map((p) => (p.id === id ? Object.assign({}, p, { status, lastError: lastError || null },
       devices && p.devices ? { devices: p.devices.map((d) => Object.assign({}, d, devices[d.id] || {})) } : {}) : p)); if (status !== 'error' && id !== 'sound') toast(t(id === 'obs' ? 'obs_ok' : id === 'homeassistant' ? 'ha_ok' : id === 'wled' ? 'wl_ok' : id === 'hue' ? 'hu_ok' : 'mq_ok')); },
     settings: (s) => { const wasDirty = dirty(); S.settings = s; if (!wasDirty) { S.draft = clone(s); S.hexDraft = s.killMarkerColor; } },

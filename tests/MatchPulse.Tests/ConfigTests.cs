@@ -184,4 +184,242 @@ public class ConfigTests
 
         Assert.Throws<InvalidDataException>(() => Config.Load(_path));
     }
+
+    void WriteConfig(string json) =>
+        File.WriteAllText(Directory.CreateDirectory(Path.GetDirectoryName(_path)!).FullName + "/config.json", json);
+
+    const string LegacyObs = """
+        { "webhooks": [], "obs": { "enabled": true, "recordMatches": true, "recordGames": "redsec", "highlightReel": true, "deleteReplays": true, "killThreshold": 3,
+          "victory": { "handler": "obs", "fileAction": "delete", "shortcut": "Ctrl+Alt+F9" },
+          "kills": { "handler": "matchpulse", "fileAction": "move", "folder": "" },
+          "otherwise": { "fileAction": "delete", "deleteRecording": true, "deleteReplays": false, "deleteHighlight": true },
+          "rules": [
+            { "id": "r1", "event": "kill", "action": "save_replay", "param": "{kills}", "delaySeconds": 2 },
+            { "id": "r2", "event": "match_started", "action": "start_recording" },
+            { "id": "r3", "event": "kill", "action": "save_replay", "param": "{kills}", "delaySeconds": 2 },
+            { "id": "r4", "event": "death", "action": "save_replay" } ] } }
+        """;
+
+    [Fact]
+    public void Old_OBS_settings_are_loaded_and_saved_in_the_new_schema_with_the_same_meaning()
+    {
+        WriteConfig(LegacyObs);
+
+        Config.Load(_path).Save(_path);
+        var saved = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(_path))!["obs"]!.AsObject();
+        var obs = Config.Load(_path).Obs;
+
+        Assert.DoesNotContain(ObsMigration.LegacyKeys, saved.ContainsKey);
+        Assert.All(["recording", "replays", "highlight", "outcomes", "replayTriggers", "deleteReplaysAfterExport"], key => Assert.True(saved.ContainsKey(key), key));
+        Assert.DoesNotContain(saved["rules"]!.AsArray(), r => (string?)r!["action"] == "save_replay");
+
+        Assert.Equal(new ObsMedia(true, "redsec"), obs.Recording);
+        Assert.Equal((true, true, true), (obs.Highlight.Enabled, obs.DeleteReplaysAfterExport, obs.Replays.Enabled));
+        Assert.Equal([new ReplayTrigger("r1", "kill", 2, "{kills}"), new ReplayTrigger("r4", "death")], obs.ReplayTriggers);
+        Assert.Equal("r2", Assert.Single(obs.ActionRules).Id);
+        // Through the legacy view, ObsSink runs what it ran before.
+        Assert.Equal(new ObsOutcome("obs", Shortcut: "Ctrl+Alt+F9"), obs.Victory);
+        Assert.Equal(new ObsOutcome("matchpulse", "move", "3+ Kills"), obs.Kills);
+        Assert.Equal(new ObsOutcome("matchpulse", "delete", DeleteRecording: true, DeleteReplays: false, DeleteHighlight: true), obs.Otherwise);
+        Assert.Equal(["r1", "r2", "r4"], obs.Rules.Select(r => r.Id));
+        Assert.Equal((true, "redsec", true, true), (obs.RecordMatches, obs.RecordGames, obs.HighlightReel, obs.DeleteReplays));
+        // "delete replays" stays the cleanup after the highlight video: no Outcome deletes replays itself.
+        Assert.All(obs.Outcomes, o => Assert.Equal("keep", o.Replays.Action));
+    }
+
+    [Fact]
+    public void Old_rules_keep_their_order_so_the_replay_buffer_starts_before_its_replay_is_saved()
+    {
+        WriteConfig("""
+            { "webhooks": [], "obs": { "rules": [
+              { "id": "r1", "event": "kill", "action": "start_replay_buffer" },
+              { "id": "r2", "event": "kill", "action": "save_replay" },
+              { "id": "r3", "event": "kill", "action": "stop_replay_buffer" } ] } }
+            """);
+
+        Config.Load(_path).Save(_path);
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal(["r1", "r2", "r3"], obs.Rules.Select(r => r.Id));
+        Assert.Equal(["r2"], obs.ReplayTriggers.Select(t => t.Id));
+        Assert.Equal(["r1", "r2", "r3"], obs.RuleOrder);
+    }
+
+    [Fact]
+    public void Rules_in_the_default_order_need_no_rule_order()
+    {
+        WriteConfig("""{ "webhooks": [], "obs": { "rules": [{ "id": "r1", "event": "kill", "action": "save_replay" }, { "id": "r2", "event": "kill", "action": "switch_scene", "param": "S" }] } }""");
+
+        Config.Load(_path).Save(_path);
+
+        Assert.Empty(Config.Load(_path).Obs.RuleOrder);
+        Assert.Equal(["r1", "r2"], Config.Load(_path).Obs.Rules.Select(r => r.Id));
+    }
+
+    [Fact]
+    public void Reused_legacy_rule_ids_do_not_change_execution_order()
+    {
+        WriteConfig("""
+            { "webhooks": [], "obs": { "rules": [
+              { "id": "r1", "event": "kill", "action": "start_replay_buffer" },
+              { "id": "r1", "event": "kill", "action": "save_replay" }] } }
+            """);
+
+        Config.Load(_path).Save(_path);
+        var rules = Config.Load(_path).Obs.Rules;
+
+        Assert.Equal(["start_replay_buffer", "save_replay"], rules.Select(r => r.Action));
+        Assert.NotEqual(rules[0].Id, rules[1].Id);
+    }
+
+    [Fact]
+    public void Old_OBS_Outcome_without_shortcut_still_lets_OBS_end_the_recording()
+    {
+        WriteConfig("""{ "webhooks": [], "obs": { "kills": { "handler": "obs", "fileAction": "move", "folder": "X", "shortcut": "" } } }""");
+
+        Config.Load(_path).Save(_path);
+        var saved = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(_path))!["obs"]!["outcomes"]!.AsArray();
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal(new ObsOutcomeRule("kills", 2, ObsEndsRecording: true), obs.OutcomeRule("kills"));
+        Assert.Equal(new ObsOutcome("obs"), obs.Kills);
+        Assert.Equal(new ObsOutcome(), obs.Victory); // the others: MatchPulse stops the recording
+        Assert.True((bool?)saved.First(o => (string?)o!["condition"] == "kills")!["obsEndsRecording"]);
+        Assert.Single(saved, o => o!.AsObject().ContainsKey("obsEndsRecording"));
+    }
+
+    [Fact]
+    public void Outcome_with_a_shortcut_lets_OBS_end_the_recording()
+    {
+        WriteConfig($$"""{ "webhooks": [], "obs": { "outcomes": [{ "condition": "victory", "priority": 1, "shortcut": "Ctrl+Alt+F9" }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }] } }""");
+
+        var obs = Config.Load(_path).Obs;
+
+        Assert.True(obs.OutcomeRule("victory")!.HandledByObs);
+        Assert.Equal(new ObsOutcome("obs", Shortcut: "Ctrl+Alt+F9"), obs.Victory);
+        Assert.Equal(new ObsOutcome(), obs.Otherwise);
+    }
+
+    [Fact]
+    public void Explicit_deletion_takes_precedence_over_a_move_in_the_legacy_view()
+    {
+        var outcome = new ObsOutcomeRule("otherwise", 4, new("move", "Other"), new("delete"));
+
+        Assert.Equal(new ObsOutcome(FileAction: "delete", DeleteRecording: false, DeleteReplays: true), outcome.ToLegacy());
+    }
+
+    [Fact]
+    public void Old_Outcomes_become_rules_per_medium_and_defeat_and_no_end_keep_everything()
+    {
+        WriteConfig("""
+            { "webhooks": [], "obs": { "victory": { "handler": "obs", "fileAction": "move", "folder": "X", "shortcut": "Ctrl+Alt+F9" },
+              "otherwise": { "fileAction": "delete", "deleteRecording": false, "deleteReplays": true, "deleteHighlight": true } } }
+            """);
+
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal(new ObsOutcomeRule("victory", 1, Shortcut: "Ctrl+Alt+F9"), obs.OutcomeRule("victory"));
+        Assert.Equal(new ObsOutcomeRule("otherwise", 4, new("keep"), new("delete"), new("delete")), obs.OutcomeRule("otherwise"));
+        Assert.Equal(new ObsOutcomeRule("defeat", 3), obs.OutcomeRule("defeat"));
+        Assert.Equal(new ObsOutcomeRule("no_end", 5), obs.OutcomeRule("no_end"));
+        Assert.All(obs.OutcomeRule("defeat")!.Media.Concat(obs.OutcomeRule("no_end")!.Media), m => Assert.Equal("keep", m.Action.Action));
+        Assert.Equal(["victory", "kills", "defeat", "otherwise", "no_end"], obs.Outcomes.Select(o => o.Condition));
+    }
+
+    [Fact]
+    public void Old_export_cleanup_leaves_keep_outcomes_and_explicit_replay_deletes_intact()
+    {
+        WriteConfig("""
+            { "webhooks": [], "obs": { "highlightReel": true, "deleteReplays": true,
+              "victory": { "handler": "obs" },
+              "kills": { "fileAction": "delete", "deleteRecording": false, "deleteReplays": true } } }
+            """);
+
+        Config.Load(_path).Save(_path);
+        var obs = Config.Load(_path).Obs;
+
+        Assert.True(obs.DeleteReplaysAfterExport);
+        Assert.All(obs.Outcomes.Where(o => o.Condition != "kills"), o =>
+        {
+            Assert.All(o.Media, medium => Assert.Equal("keep", medium.Action.Action));
+            Assert.True(o.Replays.InheritExportCleanup);
+        });
+        Assert.Equal(new ObsOutcome("obs"), obs.Victory);
+        Assert.True(obs.Kills.DeleteReplays);
+        Assert.False(obs.OutcomeRule("kills")!.Replays.InheritExportCleanup);
+    }
+
+    const string ValidOutcomes = """[{ "condition": "victory", "priority": 1 }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""";
+
+    [Fact]
+    public void New_OBS_settings_with_a_few_outcomes_are_valid()
+    {
+        WriteConfig($$"""{ "webhooks": [], "obs": { "outcomes": {{ValidOutcomes}}, "replayTriggers": [{ "id": "t1", "event": "kill", "delaySeconds": 1 }] } }""");
+
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal(["victory", "otherwise", "no_end"], obs.Outcomes.Select(o => o.Condition));
+        Assert.Equal(new ObsRule("t1", "kill", "save_replay", DelaySeconds: 1), Assert.Single(obs.Rules));
+    }
+
+    [Theory]
+    [InlineData("""[{ "condition": "victory", "priority": 1 }, { "condition": "otherwise", "priority": 1 }, { "condition": "no_end", "priority": 3 }]""", "same priority")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 1 }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""", "more than one OBS outcome 'otherwise'")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 1 }, { "condition": "no_end", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""", "more than one OBS outcome 'no_end'")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 1 }]""", "'no_end' is missing")]
+    [InlineData("""[{ "condition": "no_end", "priority": 1 }]""", "'otherwise' is missing")]
+    [InlineData("""[{ "condition": "draw", "priority": 4 }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""", "'draw' is unknown")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 2, "replays": { "action": "copy" } }, { "condition": "no_end", "priority": 3 }]""", "replays action 'copy' is unknown")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 2, "recording": { "action": "move", "folder": " " } }, { "condition": "no_end", "priority": 3 }]""", "moving the recording")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 2, "recording": { "action": "move", "folder": "Bad?Folder" } }, { "condition": "no_end", "priority": 3 }]""", "moving the recording")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 2, "highlight": { "action": "move", "folder": "C:x" } }, { "condition": "no_end", "priority": 3 }]""", "moving the highlight")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 2, "shortcut": "Ctrl+Banana" }, { "condition": "no_end", "priority": 3 }]""", "shortcut")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 2, "shortcut": "Ctrl+Alt+F9", "recording": { "action": "delete" } }, { "condition": "no_end", "priority": 3 }]""", "OBS ends the recording")]
+    public void Invalid_OBS_outcomes_are_rejected(string outcomes, string message)
+    {
+        WriteConfig($$"""{ "webhooks": [], "obs": { "outcomes": {{outcomes}} } }""");
+
+        Assert.Contains(message, Assert.Throws<InvalidDataException>(() => Config.Load(_path)).Message);
+    }
+
+    [Theory]
+    [InlineData("""{ "recording": { "enabled": true, "games": "battlefield" } }""")]
+    [InlineData("""{ "replayTriggers": [{ "id": "t1", "event": "jump" }] }""")]
+    [InlineData("""{ "replayTriggers": [{ "id": "t1", "event": "kill", "delaySeconds": 61 }] }""")]
+    public void Invalid_new_OBS_settings_are_rejected(string settings)
+    {
+        var obs = System.Text.Json.Nodes.JsonNode.Parse(settings)!.AsObject();
+        obs["outcomes"] = System.Text.Json.Nodes.JsonNode.Parse(ValidOutcomes);
+        WriteConfig($$"""{ "webhooks": [], "obs": {{obs.ToJsonString()}} }""");
+
+        Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+    }
+
+    [Fact]
+    public void Kill_threshold_is_validated_when_the_kills_outcome_exists()
+    {
+        WriteConfig($$"""{ "webhooks": [], "obs": { "killThreshold": 100, "outcomes": {{ValidOutcomes}} } }""");
+        var config = Config.Load(_path);
+        var withKills = config with { Obs = config.Obs with { Outcomes = config.Obs.WithOutcome(new("kills", 4)) } };
+
+        Assert.Contains("1 to 99 Kills", Assert.Throws<InvalidDataException>(() => withKills.Save(_path)).Message);
+    }
+
+    [Theory]
+    [InlineData("keep")]
+    [InlineData("move")]
+    public void Outcome_that_retains_replays_deleted_after_export_is_rejected_naming_outcome_and_medium(string action)
+    {
+        WriteConfig($$"""
+            { "webhooks": [], "obs": { "highlight": { "enabled": true }, "deleteReplaysAfterExport": true, "outcomes": [
+              { "condition": "victory", "priority": 1, "replays": { "action": "delete" } },
+              { "condition": "otherwise", "priority": 2, "replays": { "action": "{{action}}", "folder": "Kept" } },
+              { "condition": "no_end", "priority": 3, "highlight": { "action": "delete" } } ] } }
+            """);
+
+        var message = Assert.Throws<InvalidDataException>(() => Config.Load(_path)).Message;
+
+        Assert.Contains($"OBS outcome 'otherwise': replays are set to {action}", message);
+        Assert.Contains("delete replays after the highlight video", message);
+    }
 }
