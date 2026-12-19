@@ -29,7 +29,7 @@
     plugins: [
       { id: 'obs', enabled: true, status: 'connected',
         config: { host: 'localhost', port: 4455, password: 'matchpulse', highlightReel: false, clipSeconds: 10, reelFolder: '', deleteReplaysAfterExport: false,
-          recordMatches: true, recordGames: 'both', killThreshold: 5, killThresholdRedsec: 5, killThresholdMultiplayer: 8, victorySeconds: 15,
+          recordMatches: true, recordGames: 'both', killThreshold: 5, killThresholdRedsec: 5, killThresholdMultiplayer: 8, victorySeconds: 15, victorySecondsRedsec: 15, victorySecondsMultiplayer: 15,
           // Every medium of an Outcome has its own action and folder; game says which game the row runs for.
           outcomes: [
             { condition: 'victory', priority: 1, game: 'both', recording: { action: 'move', folder: 'Victory' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' },
