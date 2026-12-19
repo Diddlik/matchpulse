@@ -17,6 +17,11 @@
   const obsOutcomeOf = (c, cond) => (c.outcomes || []).find((x) => x.condition === cond);
   const obsMediaOf = (c, cond, medium) => { const x = obsOutcomeOf(c, cond); return (x && x[medium]) || { action: 'keep', folder: '' }; };
   const obsDefaultFolder = (c, cond) => ({ victory: 'Victory', kills: c.killThreshold + '+ Kills', otherwise: 'Other' }[cond] || cond);
+  // The service rejects deleteReplaysAfterExport while the highlight video is built and an Outcome keeps or moves its replays.
+  const obsReelConflict = (c) => (c.highlightReel && c.deleteReplaysAfterExport)
+    ? (c.outcomes || []).find((o) => (o.highlight ? o.highlight.action : 'keep') !== 'delete'
+      && o.replays && (o.replays.action === 'keep' || o.replays.action === 'move')) || null
+    : null;
   const lang = () => (S.settings && S.settings.uiLanguage) || 'de';
   const t = (k, vars) => {
     let s = (I18N[lang()] && I18N[lang()][k]) || I18N.de[k] || k;
@@ -68,7 +73,7 @@
     selEvent: null, evFilter: 'all', copied: false,
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
-    autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', devSel: {}, newApp: '', liveIdx: -1, toast: '',
+    autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', obsConflict: '', devSel: {}, newApp: '', liveIdx: -1, toast: '',
     livePreview: false, preview: null, ffmpeg: null
   };
 
@@ -316,8 +321,8 @@
     const p = S.plugins.find((x) => x.id === S.plugSel) || S.plugins[0];
     if (!p) return `<h1>${esc(t('nav_plugins'))}</h1>`;
     const s = plugStatus(p);
-    const actions = p.id === 'wled' ? ['flash', 'preset', 'color', 'on', 'off'] : p.id === 'hue' ? ['flash', 'scene', 'color', 'on', 'off'] : p.id === 'obs' ? ['start_recording', 'stop_recording', 'pause_recording', 'resume_recording', 'split_recording', 'record_chapter', 'start_replay_buffer', 'stop_replay_buffer', 'save_replay', 'switch_scene', 'set_text', 'show_source', 'start_streaming', 'stop_streaming'] : ['duck', 'restore'];
-    const paramPh = { switch_scene: 'a_scene_ph', set_text: 'ph_source', show_source: 'ph_source', record_chapter: 'ph_chapter', save_replay: 'ph_replay_name' };
+    const actions = p.id === 'wled' ? ['flash', 'preset', 'color', 'on', 'off'] : p.id === 'hue' ? ['flash', 'scene', 'color', 'on', 'off'] : p.id === 'obs' ? ['start_recording', 'stop_recording', 'pause_recording', 'resume_recording', 'split_recording', 'record_chapter', 'start_replay_buffer', 'stop_replay_buffer', 'switch_scene', 'set_text', 'show_source', 'start_streaming', 'stop_streaming'] : ['duck', 'restore'];
+    const paramPh = { switch_scene: 'a_scene_ph', set_text: 'ph_source', show_source: 'ph_source', record_chapter: 'ph_chapter' };
     return `
       <h1>${esc(t('nav_plugins'))}</h1>
       <p class="muted" style="max-width:75ch">${esc(t('pl_intro'))}</p>
@@ -336,62 +341,87 @@
         <section class="card pane-sticky" style="flex:3 1 520px;min-width:0;gap:18px">
           <div class="row-flex"><h2 class="grow" style="font-size:18px">${esc(t('pl_' + p.id))}</h2><span class="status-text ${plugCls(s)}"><span class="dot"></span>${esc(psLabel(p.id, s))}</span></div>
           ${!p.enabled ? `<div class="notice row-flex"><span class="small" style="flex:1 1 260px">${esc(t('pl_off_note'))}</span><button type="button" class="btn s primary" data-act="plugOn" data-arg="${p.id}">${esc(t('turn_on'))}</button></div>` : ''}
-          ${p.id === 'obs' ? (() => { const c = p.config, outs = ['victory', 'kills', 'otherwise'];
-            const warn = { conn: p.enabled && p.status === 'error', rec: outs.some((o) => c[o].handler === 'obs' && !c[o].shortcut), reel: p.config.highlightReel && (!p.rules.some((r) => r.action === 'save_replay') || (S.ffmpeg && !S.ffmpeg.found)) }; return `
-            <div class="segmented" role="tablist" aria-label="${esc(t('pl_obs'))}">${['conn', 'rec', 'reel', 'rules'].map((id) => `
-              <button type="button" id="obs-tab-${id}" role="tab" aria-selected="${id === S.obsTab}" data-act="obsTab" data-arg="${id}">${esc(t('obs_tab_' + id))}${warn[id] ? `<span class="dot st-warn" role="img" aria-label="${esc(t('obs_tab_warn'))}"></span>` : ''}</button>`).join('')}</div>
-            ${S.obsTab === 'conn' ? `
+          ${p.id === 'obs' ? (() => { const c = p.config;
+            const tab = ['conn', 'media', 'rules'].indexOf(S.obsTab) >= 0 ? S.obsTab : 'conn';
+            const triggers = (p.rules || []).filter((r) => r.action === 'save_replay');
+            const outs = (c.outcomes || []).slice().sort((a, b) => (a.priority || 0) - (b.priority || 0));
+            // The banner: a live conflict, or the one a refused save just left behind (S.obsConflict).
+            const conf = obsReelConflict(c) || (S.obsConflict ? obsOutcomeOf(c, S.obsConflict) : null);
+            const warn = { conn: p.enabled && p.status === 'error', media: c.highlightReel && (!triggers.length || (S.ffmpeg && !S.ffmpeg.found)), rules: !!conf };
+            // A medium whose function is off does nothing; the row stays dimmed but editable.
+            const mediumOff = (medium) => (medium === 'recording' ? !c.recordMatches : medium === 'replays' ? !triggers.length : !c.highlightReel);
+            const offWhy = (medium) => t(medium === 'recording' ? 'obs_inaktiv_rec' : medium === 'replays' ? 'obs_inaktiv_replays' : 'obs_inaktiv_highlight');
+            const condLabel = (cond) => t(cond === 'victory' ? 'obs_rec_victory' : cond === 'defeat' ? 'obs_out_defeat' : cond === 'no_end' ? 'obs_out_no_end' : 'obs_rec_otherwise');
+            return `
+            <div class="segmented" role="tablist" aria-label="${esc(t('pl_obs'))}">${['conn', 'media', 'rules'].map((id) => `
+              <button type="button" id="obs-tab-${id}" role="tab" aria-selected="${id === tab}" data-act="obsTab" data-arg="${id}">${esc(t('obs_tab_' + id))}${warn[id] ? `<span class="dot st-warn" role="img" aria-label="${esc(t('obs_tab_warn'))}"></span>` : ''}</button>`).join('')}</div>
+            ${tab === 'conn' ? `
             <div class="stack" style="gap:12px">
               <h3>${esc(t('obs_conn'))}</h3>
               <div class="row-flex" style="align-items:flex-end">
-                <label class="field" style="flex:1 1 200px"><span>${esc(t('obs_host'))}</span><input class="input mono" type="text" value="${esc(p.config.host)}" data-change="obsHost"></label>
-                <label class="field" style="flex:0 0 100px"><span>${esc(t('obs_port'))}</span><input class="input mono" type="text" inputmode="numeric" value="${esc(p.config.port)}" data-change="obsPort"></label>
-                <label class="field" style="flex:1 1 180px"><span>${esc(t('obs_pw'))}</span><input class="input" type="password" autocomplete="off" value="${esc(p.config.password)}" data-change="obsPw"></label>
+                <label class="field" style="flex:1 1 200px"><span>${esc(t('obs_host'))}</span><input class="input mono" type="text" value="${esc(c.host)}" data-change="obsHost"></label>
+                <label class="field" style="flex:0 0 100px"><span>${esc(t('obs_port'))}</span><input class="input mono" type="text" inputmode="numeric" value="${esc(c.port)}" data-change="obsPort"></label>
+                <label class="field" style="flex:1 1 180px"><span>${esc(t('obs_pw'))}</span><input class="input" type="password" autocomplete="off" value="${esc(c.password)}" data-change="obsPw"></label>
                 <button type="button" class="btn" data-act="testPlugin" data-arg="obs">${esc(t('obs_test'))}</button>
               </div>
               ${p.enabled && (p.status === 'error' || p.status === 'ruleFailed') ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(p.lastError || t('obs_err'))}</div>` : ''}
               <span class="small muted">${esc(t('obs_hint'))}</span>
-            </div>` : S.obsTab === 'rec' ? `
-              <div class="stack" style="gap:12px">
-                <h3>${esc(t('obs_tab_rec'))}</h3>
-                <div class="row-flex" style="gap:16px">
-                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.recordMatches ? 'checked' : ''} data-change="obsRec"><span>${esc(t('obs_rec_on'))}</span></label>
-                  <span class="row-flex small muted" style="gap:8px">${esc(t('obs_rec_games'))}${seg([['redsec', 'REDSEC'], ['multiplayer', 'Multiplayer'], ['both', t('obs_rec_both')]], c.recordGames, 'obsRecGames', 'radio')}</span>
-                </div>
-                <div class="stack-s" style="gap:8px">
-                  <h3>${esc(t('obs_rec_outcomes'))}</h3>
-                  ${outs.map((o) => { const x = c[o]; return `
-                  <div class="rule">
-                    <strong style="flex:0 0 140px">${o === 'kills' ? `<label class="row-flex" style="gap:6px;flex-wrap:nowrap">≥ <input class="input num" type="number" min="1" max="99" step="1" style="width:60px" value="${c.killThreshold}" aria-label="${esc(t('obs_rec_n'))}" data-change="obsKills"> Kills</label>` : esc(t('obs_rec_' + o))}</strong>
-                    <select class="select" aria-label="${esc(t('obs_rec_handler'))}" data-change="obsOut" data-id="${o}" data-key="handler">${['matchpulse', 'obs'].map((h) => `<option value="${h}" ${x.handler === h ? 'selected' : ''}>${h === 'obs' ? 'OBS' : 'MatchPulse'}</option>`).join('')}</select>
-                    ${x.handler === 'obs' ? `<input id="obs-sc-${o}" class="input mono" type="text" readonly style="width:170px;text-align:center;cursor:pointer" value="${esc(x.shortcut || t('hotkey_none'))}" aria-label="${esc(t('obs_rec_shortcut'))}" data-shortcut="${o}">` : `
-                    <div class="stack-s" style="gap:6px;flex-basis:100%">
-                      ${OBS_MEDIA.map(([medium, label]) => { const m = obsMediaOf(c, o, medium); return `
-                      <div class="row-flex small" style="gap:8px">
-                        <span style="flex:0 0 160px">${esc(t(label))}</span>
-                        <select class="select" aria-label="${esc(t(label))}" data-change="obsMedia" data-id="${o}" data-key="${medium}">${['keep', 'move', 'delete'].map((a) => `<option value="${a}" ${m.action === a ? 'selected' : ''}>${esc(t('obs_rec_' + a))}</option>`).join('')}</select>
-                        ${m.action === 'move' ? `<input class="input mono" type="text" style="flex:1 1 160px" placeholder="${esc(obsDefaultFolder(c, o))}" value="${esc(m.folder || '')}" aria-label="${esc(t('obs_rec_folder'))}" data-change="obsMediaFolder" data-id="${o}" data-key="${medium}">` : ''}
-                      </div>`; }).join('')}
-                    </div>`}
-                  </div>`; }).join('')}
-                </div>
-                <label class="row-flex small" style="gap:8px">${esc(t('obs_rec_after'))}<input class="input num" type="number" min="0" max="120" step="1" style="width:70px" ${c.recordMatches || c.victory.handler === 'obs' ? '' : 'disabled'} value="${c.victorySeconds}" data-change="obsAfter">s</label>
-                ${warn.rec ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('obs_rec_noshortcut'))}</span></div>` : ''}
-                <span class="small muted">${esc(t('obs_rec_d'))}</span>
-              </div>` : S.obsTab === 'reel' ? `
-              <div class="stack-s" style="gap:8px">
+            </div>` : tab === 'media' ? `
+            <div class="stack" style="gap:12px">
+              <h3>${esc(t('obs_tab_media'))}</h3>
+              <div class="row-flex" style="gap:16px">
+                <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.recordMatches ? 'checked' : ''} data-change="obsRec"><span>${esc(t('obs_rec_on'))}</span></label>
+                <span class="row-flex small muted" style="gap:8px">${esc(t('obs_rec_games'))}${seg([['redsec', 'REDSEC'], ['multiplayer', 'Multiplayer'], ['both', t('obs_rec_both')]], c.recordGames, 'obsRecGames', 'radio')}</span>
+                <label class="row-flex small muted" style="gap:8px">${esc(t('obs_rec_after'))}<input class="input num" type="number" min="0" max="120" step="1" style="width:70px" ${c.recordMatches ? '' : 'disabled'} value="${c.victorySeconds}" data-change="obsAfter">s</label>
+              </div>
+              <div class="stack-s" style="gap:6px;padding-top:8px;border-top:1px solid var(--border)">
+                <div class="row-flex"><h3 class="grow">${esc(t('obs_triggers'))}</h3><button type="button" class="btn s" data-act="addReplayTrigger">${esc(t('obs_triggers_add'))}</button></div>
+                ${triggers.length ? triggers.map((r) => `
+                <div class="rule">
+                  <span class="small muted" style="width:40px">${esc(t('pl_when'))}</span>
+                  <select class="select" aria-label="${esc(t('pl_event'))}" data-change="ruleEvent" data-id="${esc(r.id)}">${['match_started', 'kill', 'knockdown', 'death', 'match_ended', 'redsec_victory'].map((e) => `<option value="${e}" ${r.event === e ? 'selected' : ''}>${esc(t('ev_' + e))}</option>`).join('')}</select>
+                  <span class="small muted">→</span>
+                  <span class="small" style="flex:0 0 auto">${esc(t('a_save_replay'))}</span>
+                  <input class="input" type="text" style="flex:1 1 140px" placeholder="${esc(t('ph_replay_name'))}" aria-label="${esc(t('ph_replay_name'))}" value="${esc(r.param)}" data-change="ruleParam" data-id="${esc(r.id)}">
+                  <label class="row-flex small muted" style="gap:6px;flex-wrap:nowrap">${esc(t('pl_after'))}<input class="input num" type="number" min="0" max="60" step="0.5" style="width:70px" value="${r.delaySeconds || 0}" data-change="ruleDelay" data-id="${esc(r.id)}">s</label>
+                  <button type="button" class="icon-btn" aria-label="${esc(t('pl_remove_rule'))}" data-act="removeRule" data-arg="${esc(r.id)}" style="margin-left:auto">${X_ICON}</button>
+                </div>`).join('') : `<p class="small muted">${esc(t('obs_triggers_none'))}</p>`}
+                ${c.highlightReel && !triggers.length ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('obs_reel_norule'))}</span></div>` : ''}
+              </div>
+              <div class="stack-s" style="gap:8px;padding-top:8px;border-top:1px solid var(--border)">
                 <h3>${esc(t('obs_reel'))}</h3>
                 <div class="row-flex" style="gap:16px">
-                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${p.config.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
-                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${(p.config.deleteReplaysAfterExport ?? p.config.deleteReplays) ? 'checked' : ''} ${p.config.highlightReel ? '' : 'disabled'} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
-                  <label class="row-flex small muted" style="gap:6px">${esc(t('obs_reel_secs'))}<input class="input num" type="number" min="3" max="60" step="1" style="width:70px" value="${p.config.clipSeconds}" data-change="obsClip">s</label>
-                  <label class="field" style="flex:1 1 220px"><span>${esc(t('obs_reel_folder'))}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(p.config.reelFolder || '')}" data-change="obsReelFolder"></label>
+                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
+                  <label class="row-flex small muted" style="gap:6px">${esc(t('obs_reel_secs'))}<input class="input num" type="number" min="3" max="60" step="1" style="width:70px" value="${c.clipSeconds}" data-change="obsClip">s</label>
+                  <label class="field" style="flex:1 1 220px"><span>${esc(t('obs_reel_folder'))}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(c.reelFolder || '')}" data-change="obsReelFolder"></label>
                 </div>
-                ${p.config.highlightReel && !p.rules.some((r) => r.action === 'save_replay') ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('obs_reel_norule'))}</span></div>` : ''}
-                ${p.config.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span><button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>${S.ffmpeg.error && !S.ffmpeg.installing
+                ${c.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span><button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>${S.ffmpeg.error && !S.ffmpeg.installing
                   ? `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>` : ''}</div>` : ''}
                 <span class="small muted">${esc(t('obs_reel_d'))}</span>
-              </div>` : ''}`; })() : p.id === 'overlay' ? `
+              </div>
+            </div>` : `
+            <div class="stack" style="gap:12px">
+              <h3>${esc(t('obs_rec_outcomes'))}</h3>
+              ${conf ? `<div class="notice error row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(t('obs_conflict', { n: condLabel(conf.condition) }))}</span></div>` : ''}
+              <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.deleteReplaysAfterExport ? 'checked' : ''} ${c.highlightReel ? '' : 'disabled'} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
+              <div class="stack-s" style="gap:8px">
+                ${outs.map((o) => `
+                <div class="rule" style="align-items:flex-start">
+                  <strong style="flex:0 0 150px;min-height:36px;display:flex;align-items:center;gap:6px">${o.condition === 'kills' ? `<label class="row-flex" style="gap:6px;flex-wrap:nowrap">≥ <input class="input num" type="number" min="1" max="99" step="1" style="width:60px" value="${c.killThreshold}" aria-label="${esc(t('obs_rec_n'))}" data-change="obsKills"> Kills</label>` : esc(condLabel(o.condition))}</strong>
+                  <input id="obs-sc-${esc(o.condition)}" class="input mono" type="text" readonly style="width:170px;min-height:36px;text-align:center;cursor:pointer" value="${esc(o.shortcut || t('hotkey_none'))}" aria-label="${esc(t('obs_rec_shortcut'))}" data-shortcut="${esc(o.condition)}">
+                  <div class="stack-s" style="gap:6px;flex-basis:100%">
+                    ${OBS_MEDIA.map(([medium, label]) => { const m = obsMediaOf(c, o.condition, medium); const off = mediumOff(medium); return `
+                    <div class="row-flex small" style="gap:8px;${off ? 'opacity:.55;' : ''}">
+                      <span style="flex:0 0 160px">${esc(t(label))}</span>
+                      <select class="select" aria-label="${esc(t(label))}" data-change="obsMedia" data-id="${esc(o.condition)}" data-key="${medium}">${['keep', 'move', 'delete'].map((a) => `<option value="${a}" ${m.action === a ? 'selected' : ''}>${esc(t('obs_rec_' + a))}</option>`).join('')}</select>
+                      ${m.action === 'move' ? `<input class="input mono" type="text" style="flex:1 1 160px" placeholder="${esc(obsDefaultFolder(c, o.condition))}" value="${esc(m.folder || '')}" aria-label="${esc(t('obs_rec_folder'))}" data-change="obsMediaFolder" data-id="${esc(o.condition)}" data-key="${medium}">` : ''}
+                      ${off ? `<span class="badge" style="font-weight:400;flex:none">${esc(t('obs_inaktiv'))}</span><span class="caption muted" style="flex:1 1 200px">${esc(offWhy(medium))}</span>` : ''}
+                    </div>`; }).join('')}
+                  </div>
+                </div>`).join('')}
+              </div>
+              <span class="small muted">${esc(t('obs_rec_d'))}</span>
+            </div>`}`; })() : p.id === 'overlay' ? `
             <div class="stack" style="gap:12px">
               <span class="small muted">${esc(t('ov_intro'))}</span>
               <div class="row-flex" style="align-items:flex-end">
@@ -493,7 +523,7 @@
             </div>`}
           ${p.id === 'obs' && S.obsTab !== 'rules' ? '' : p.id === 'mqtt' || p.id === 'homeassistant' || p.id === 'overlay' || p.id === 'matchnote' || (p.devices && !wlDev(p)) ? `<span class="small muted">${esc(t('pl_apply'))}</span>` : `<div class="stack" style="gap:10px;padding-top:16px;border-top:1px solid var(--border)">
             <div class="row-flex"><h3 class="grow">${esc(p.devices ? t('wl_rules_of', { n: wlDev(p).name || wlDev(p).host || t('pl_' + p.id) }) : t('pl_rules'))}</h3><button type="button" class="btn s" data-act="addRule">${esc(t('pl_add_rule'))}</button></div>
-            ${rulesOf(p).map((r) => `
+            ${(p.id === 'obs' ? rulesOf(p).filter((r) => r.action !== 'save_replay') : rulesOf(p)).map((r) => `
               <div class="rule">
                 <span class="small muted" style="width:40px">${esc(t('pl_when'))}</span>
                 <select class="select" aria-label="${esc(t('pl_event'))}" data-change="ruleEvent" data-id="${esc(r.id)}">${['match_started', 'kill', 'knockdown', 'death', 'match_ended', 'redsec_victory'].map((e) => `<option value="${e}" ${r.event === e ? 'selected' : ''}>${esc(t('ev_' + e))}</option>`).join('')}</select>
@@ -707,6 +737,7 @@
   // The ffmpeg notice: asked for when the plugins page opens with the highlight video on.
   const checkFfmpeg = () => { const o = S.plugins.find((x) => x.id === 'obs'); if (S.page === 'plugins' && o && o.config.highlightReel) B.send('checkFfmpeg'); };
   // One medium of one OBS Outcome: sends only that medium's changed key (a patch), so the other media keep their action and folder.
+  // Like the service, the UI refuses a change that would conflict with 'delete replays after the export': the plugin stays as it is.
   const saveObsMedia = (cond, medium, change) => {
     const p = clone(S.plugins.find((x) => x.id === 'obs'));
     const c = p.config;
@@ -717,15 +748,21 @@
     // A move needs a folder: an empty one gets the folder named after the Outcome, as before.
     if (change.action === 'move' && !m.folder && change.folder === undefined) change = { ...change, folder: obsDefaultFolder(c, cond) };
     x[medium] = { ...m, ...change };
+    const conf = obsReelConflict(c);
+    if (conf) { S.obsConflict = conf.condition; toast(t('obs_conflict_blocked')); return; }
+    S.obsConflict = '';
     S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
     B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, [medium]: change }] } });
   };
-  // Export cleanup: sends only deleteReplaysAfterExport (a patch). The service rejects it while an Outcome explicitly keeps or moves
-  // replays with the highlight video on, and then sends the plugin as in force, which resets the checkbox.
+  // Export cleanup: sends only deleteReplaysAfterExport (a patch). The service rejects it while the highlight video is built and
+  // an Outcome keeps or moves replays; the UI checks the same, shows the banner in the rules tab and leaves the checkbox as it is.
   const saveObsExportCleanup = (on) => {
     const p = clone(S.plugins.find((x) => x.id === 'obs'));
     p.config.deleteReplaysAfterExport = on;
     p.config.deleteReplays = on;
+    const conf = obsReelConflict(p.config);
+    if (conf) { S.obsConflict = conf.condition; toast(t('obs_conflict_blocked')); return; }
+    S.obsConflict = '';
     S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
     B.send('savePlugin', { id: 'obs', config: { deleteReplaysAfterExport: on } });
   };
@@ -763,7 +800,8 @@
       S.addTarget = ''; S.addError = ''; saveSinks();
     },
     plugSel: (id) => { S.plugSel = id; },
-    obsTab: (id) => { S.obsTab = id; },
+    obsTab: (id) => { S.obsTab = id; S.obsConflict = ''; },
+    addReplayTrigger: () => editPlug((p) => { p.rules.push({ id: uid('r'), event: 'kill', action: 'save_replay', param: '', text: '', delaySeconds: 0, durationSeconds: 0 }); }, 'obs'),
     obsRecGames: (v) => editPlug((p) => { p.config.recordGames = v; }, 'obs'),
     plugOn: (id) => editPlug((p) => { p.enabled = true; }, id),
     testPlugin: (id) => B.send('testPlugin', id === 'wled' || id === 'hue' ? { id, device: wlDev(curPlug()).id } : { id }),
@@ -776,7 +814,7 @@
     addRule: () => editPlug((p) => { rulesOf(p).push(p.id === 'wled' ? { id: uid('r'), event: 'kill', action: 'flash', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, preset: 1 }
       : p.id === 'hue' ? { id: uid('r'), event: 'kill', action: 'flash', group: '0', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, scene: '' }
       : p.id === 'sound' ? { id: uid('r'), event: 'kill', sound: 'ding', volume: 80 }
-      : { id: uid('r'), event: 'kill', action: p.id === 'obs' ? 'save_replay' : 'duck', param: '', text: '', delaySeconds: 0, durationSeconds: 0 }); }),
+      : { id: uid('r'), event: 'kill', action: p.id === 'obs' ? 'start_recording' : 'duck', param: '', text: '', delaySeconds: 0, durationSeconds: 0 }); }),
     testRule: (id) => B.send('testRule', { id: curPlug().id, ruleId: id }),
     removeRule: (id) => editPlug((p) => { const rules = rulesOf(p); rules.splice(rules.findIndex((r) => r.id === id), 1); }),
     liveOn: () => { S.settings.liveMonitor = true; S.draft.liveMonitor = true; S.liveIdx = -1; B.send('setLiveMonitor', { enabled: true }); },
@@ -825,13 +863,11 @@
     obsHost: (v) => editPlug((p) => { p.config.host = v.trim(); }, 'obs'),
     obsPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'obs'),
     obsPw: (v) => editPlug((p) => { p.config.password = v; }, 'obs'),
-    obsReel: (v, el) => editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'),
+    obsReel: (v, el) => { S.obsConflict = ''; editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'); },
     obsDeleteReplays: (v, el) => saveObsExportCleanup(el.checked),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
     obsKills: (v) => editPlug((p) => { p.config.killThreshold = isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v)))); }, 'obs'),
-    obsOut: (v, el) => editPlug((p) => { p.config[el.dataset.id][el.dataset.key] = el.dataset.key === 'folder' ? v.trim() : v; }, 'obs'),
-    obsOutTarget: (_, el) => editPlug((p) => { p.config[el.dataset.id][el.dataset.key] = el.checked; }, 'obs'),
     obsMedia: (v, el) => saveObsMedia(el.dataset.id, el.dataset.key, { action: v }),
     obsMediaFolder: (v, el) => saveObsMedia(el.dataset.id, el.dataset.key, { folder: v.trim() }),
     obsAfter: (v) => editPlug((p) => { p.config.victorySeconds = isNaN(Number(v)) || String(v).trim() === '' ? 15 : Math.min(120, Math.max(0, Math.round(Number(v)))); }, 'obs'),
@@ -897,7 +933,7 @@
     if (e.target.id === 'hk' || out) {
       if (e.key === 'Escape' || e.key === 'Tab') return;
       e.preventDefault();
-      const set = (v) => { if (out) editPlug((p) => { p.config[out].shortcut = v; }, 'obs'); else setDraft('toggleHotkey', v); render(); };
+      const set = (v) => { if (out) editPlug((p) => { const x = obsOutcomeOf(p.config, out); if (x) x.shortcut = v; }, 'obs'); else setDraft('toggleHotkey', v); render(); };
       if (e.key === 'Backspace' || e.key === 'Delete') { set(''); return; }
       const key = hotkeyName(e);
       const mods = [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Win'].filter(Boolean);
