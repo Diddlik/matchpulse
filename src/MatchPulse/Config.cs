@@ -171,9 +171,10 @@ public sealed record Config(
             }
             if (outcome.Shortcut is null || outcome.Shortcut != "" && Hotkey.Parse(outcome.Shortcut) is null)
                 throw new InvalidDataException($"{path}: OBS outcome '{condition}': the shortcut must be like Ctrl+Alt+F9 (or empty for none).");
-            // OBS ends such a recording itself: MatchPulse does nothing with its media.
-            if (outcome.HandledByObs && outcome.Media.FirstOrDefault(m => m.Action.Action != "keep") is { Name: { } handled } handledAction)
-                throw new InvalidDataException($"{path}: OBS outcome '{condition}': OBS ends the recording (shortcut), so the {handled} must be kept, not set to {handledAction.Action.Action}.");
+            // OBS ends such a recording itself, so MatchPulse does not know its file: the recording is kept. Replays and the
+            // highlight video are MatchPulse's and may still be moved or deleted.
+            if (outcome.HandledByObs && outcome.Recording.Action != "keep")
+                throw new InvalidDataException($"{path}: OBS outcome '{condition}': OBS ends the recording (shortcut), so the recording must be kept, not set to {outcome.Recording.Action}.");
         }
         if (obs.Outcomes.GroupBy(o => o.Priority).FirstOrDefault(g => g.Count() > 1) is { } samePriority)
             throw new InvalidDataException($"{path}: the OBS outcomes {string.Join(" and ", samePriority.Select(o => $"'{o.Condition}'"))} have the same priority {samePriority.Key}.");
@@ -443,6 +444,7 @@ public sealed record ObsSettings
         }).MinBy(o => o.Priority) ?? OutcomeRule("otherwise")!;
     }
 
+    // The highlight is generated at match end, so the delete outcome skips its creation.
     internal bool BuildsHighlight(ObsOutcomeRule outcome) => Highlight.Enabled && outcome.Highlight.Action != "delete";
 
     /// <summary>Game Event types a rule can react to, plus <c>redsec_victory</c>: a <c>match_ended</c> of a won REDSEC Match.</summary>
@@ -474,7 +476,8 @@ public sealed record ObsMediaAction(string Action = "keep", string Folder = "",
 
 /// <summary>What happens at the end of a Match that fits <see cref="Condition"/> (<see cref="Conditions"/>); of the conditions that fit,
 /// the one with the lowest <see cref="Priority"/> runs. Without <see cref="Shortcut"/>, MatchPulse stops the recording and applies the media actions.
-/// With a <see cref="Shortcut"/> (like <c>Ctrl+Alt+F9</c>), OBS ends the recording itself: MatchPulse only presses the shortcut and keeps every medium.
+/// With a <see cref="Shortcut"/> (like <c>Ctrl+Alt+F9</c>), OBS ends the recording itself: MatchPulse presses the shortcut and keeps the
+/// recording; replays and the highlight video still get their actions.
 /// <see cref="ObsEndsRecording"/>: OBS ends the recording also without a shortcut (an Outcome of before with handler <c>obs</c> and no shortcut);
 /// only written when set. <c>no_end</c> takes precedence when the Match is interrupted or a new Match starts before an end arrives.</summary>
 public sealed record ObsOutcomeRule(string Condition, int Priority, ObsMediaAction? Recording = null, ObsMediaAction? Replays = null,

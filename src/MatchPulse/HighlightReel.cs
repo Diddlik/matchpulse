@@ -46,8 +46,9 @@ public static class HighlightReel
         if (existing.Count == 0) throw new ObsException("Highlight video: the saved replays are not on this PC.");
         var ext = System.IO.Path.GetExtension(existing[0].Path);
         var directory = Directory.CreateDirectory(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(existing[0].Path)!, folder)).FullName;
-        var output = System.IO.Path.Combine(directory,
-            $"Highlights {matchEnded.ToLocalTime().ToString("yyyy-MM-dd HH-mm", CultureInfo.InvariantCulture)} {matchId[..Math.Min(8, matchId.Length)]}{ext}");
+        var name = $"Highlights {matchEnded.ToLocalTime().ToString("yyyy-MM-dd HH-mm", CultureInfo.InvariantCulture)} {matchId[..Math.Min(8, matchId.Length)]}{ext}";
+        // Stage in the destination directory so publishing can use a rename that never overwrites an existing video.
+        var staged = System.IO.Path.Combine(directory, $".matchpulse-{Guid.NewGuid():N}{ext}");
         var temp = Directory.CreateTempSubdirectory("MatchPulse-reel-").FullName;
         try
         {
@@ -68,14 +69,29 @@ public static class HighlightReel
             await File.WriteAllLinesAsync(list, parts.Select(p => $"file '{p.Replace("'", @"'\''")}'"));
             // Encode audio once for the whole reel, so AAC encoder padding stays off the cuts.
             await FfmpegAsync("-f", "concat", "-safe", "0", "-i", list, "-map", "0:v:0", "-map", "0:a?",
-                "-c:v", "copy", "-c:a", "aac", output);
-            if (!File.Exists(output) || new FileInfo(output).Length == 0) throw new ObsException("Highlight video: ffmpeg wrote no video.");
+                "-c:v", "copy", "-c:a", "aac", staged);
+            if (!File.Exists(staged) || new FileInfo(staged).Length == 0) throw new ObsException("Highlight video: ffmpeg wrote no video.");
+            var output = FreePath(System.IO.Path.Combine(directory, name));
+            File.Move(staged, output);
             return output;
         }
         finally
         {
+            try { File.Delete(staged); } catch (IOException) { }
             try { Directory.Delete(temp, true); } catch (IOException) { }
         }
+    }
+
+    /// <summary><paramref name="path"/> when no file is there, else the first free "name (2).ext", "name (3).ext", ... next to it,
+    /// so a file already in the target folder is never overwritten (moves of every medium and the highlight video).</summary>
+    public static string FreePath(string path)
+    {
+        var folder = System.IO.Path.GetDirectoryName(path)!;
+        var name = System.IO.Path.GetFileNameWithoutExtension(path);
+        var ext = System.IO.Path.GetExtension(path);
+        var target = path;
+        for (var n = 2; File.Exists(target); n++) target = System.IO.Path.Combine(folder, $"{name} ({n}){ext}");
+        return target;
     }
 
     /// <summary>Full path of <paramref name="exe"/> on the PATH as it is now in the registry (machine + user), not the
