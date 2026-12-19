@@ -244,7 +244,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     // A Victory keeps recording long enough for the first stats, unless a configured rule stops it.
     bool KeepsRecording(GameEvent e, ObsOutcomeRule outcome) =>
-        outcome.Condition == "victory" && settings.VictorySeconds > 0
+        outcome.Condition == "victory" && VictorySecondsOf(e) > 0
         && (e.MatchId == _recording.Match || _recording.Match is null && outcome.Shortcut != "")
         && !settings.Rules.Any(r => r.Action == "stop_recording" && ObsSettings.Matches(r.Event, e));
 
@@ -256,10 +256,18 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         return ending;
     }
 
+    // The seconds a Victory keeps recording, of the game of the ended Match; unknown game: VictorySeconds.
+    int VictorySecondsOf(GameEvent e) => GameOf(e) switch
+    {
+        "redsec" => settings.VictorySecondsRedsec,
+        "multiplayer" => settings.VictorySecondsMultiplayer,
+        _ => settings.VictorySeconds
+    };
+
     // Ends the Match Recording after VictorySeconds, or as soon as now completes.
     async Task<Stopped?> EndLaterAsync(GameEvent e, ObsOutcomeRule outcome, MediaPlan plan, Task now)
     {
-        await Task.WhenAny(Task.Delay(TimeSpan.FromSeconds(settings.VictorySeconds)), now);
+        await Task.WhenAny(Task.Delay(TimeSpan.FromSeconds(VictorySecondsOf(e))), now);
         await _recording.Gate.WaitAsync();
         try { return await EndLockedAsync(e, outcome, plan, CancellationToken.None); }
         // Decided under the gate, before the next Match can retry the stop.
