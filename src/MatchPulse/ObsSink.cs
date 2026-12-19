@@ -595,14 +595,24 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             var missing = replays.Where(replay => !File.Exists(replay.Path))
                 .Select(replay => $"Replay {replay.Path} is not on this PC, so its Outcome did not run.").ToArray();
             if (missing.Length > 0) throw new ObsException(string.Join(" ", missing));
-            // Only a handle that blocks the delete counts: the probe opens for reading and writing, so a program still
-            // writing the file and one that only lets others read it (a reader that blocks the delete) both fail it, while
-            // a virus scanner or Explorer handle that shares writing passes. A file another program holds would fail
-            // mid-delete after the ones before it were gone, so the whole group is checked first.
+            // The check is the real Windows delete access: renaming a file needs the same as deleting it, that every open
+            // handle shares delete. So a program still writing the file, a reader that blocks the delete and one that lets
+            // others read or write it are all caught, while a handle that shares delete (a virus scanner, Explorer) passes.
+            // A file another program holds would fail mid-delete after the ones before it were gone, so the whole group is
+            // checked first with the rename round trip, which leaves the file under its own name again.
             List<string> locked = [];
             foreach (var replay in replays)
-                try { using (File.Open(replay.Path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read | FileShare.Write | FileShare.Delete)) { } }
+            {
+                var probe = Path.Combine(Path.GetDirectoryName(replay.Path)!, $"{Path.GetFileName(replay.Path)}.{Guid.NewGuid():N}.chk");
+                try
+                {
+                    File.Move(replay.Path, probe);
+                    try { File.Move(probe, replay.Path); }
+                    // The rename back failed: the file sits under probe, so that path is what stays open in the message.
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { locked.Add(probe); }
+                }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { locked.Add(replay.Path); }
+            }
             if (locked.Count > 0)
                 throw new ObsException(string.Join(" ",
                     locked.Select(path => $"Replay {path} is still open in another program, so no replay was deleted.")));

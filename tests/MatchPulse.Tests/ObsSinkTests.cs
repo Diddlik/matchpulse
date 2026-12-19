@@ -179,10 +179,12 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Theory]
-    // b.mkv stays open while the check runs: either a program still writing it (shares nothing) or one that lets others
-    // read it but not delete it (FileShare.Read). Either way the group check must stop before the first delete.
+    // b.mkv stays open while the check runs: either a program still writing it (shares nothing), one that lets others
+    // read it but not delete it (FileShare.Read) or one that lets others read and write it but not delete it
+    // (FileShare.ReadWrite). None of them shares delete, so the group check must stop before the first delete.
     [InlineData(FileAccess.ReadWrite, FileShare.None)]
     [InlineData(FileAccess.Read, FileShare.Read)]
+    [InlineData(FileAccess.Read, FileShare.ReadWrite)]
     public async Task All_replays_stay_when_one_in_the_group_is_locked_before_the_first_delete(FileAccess access, FileShare share)
     {
         var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
