@@ -182,9 +182,8 @@ public sealed record Config(
         foreach (var required in new[] { "otherwise", "no_end" })
             if (obs.OutcomeRule(required) is null) throw new InvalidDataException($"{path}: the OBS outcome '{required}' is missing.");
 
-        // FinishReplays still builds a highlight on abort (no_end), regardless of the outcome's highlight action.
-        if (obs is { DeleteReplaysAfterExport: true, Highlight.Enabled: true }
-            && obs.Outcomes.FirstOrDefault(o => (o.Condition == "no_end" || o.Highlight.Action != "delete")
+        if (obs.DeleteReplaysAfterExport
+            && obs.Outcomes.FirstOrDefault(o => obs.BuildsHighlight(o)
                 && (o.Replays.Action == "move" || o.Replays.Action == "keep" && !o.Replays.InheritExportCleanup)) is { } conflict)
             throw new InvalidDataException($"{path}: OBS outcome '{conflict.Condition}': replays are set to {conflict.Replays.Action}, but 'delete replays after the highlight video' deletes them.");
         if (obs.RuleOrder.Any(id => id is null)) throw new InvalidDataException($"{path}: the OBS rule order has an empty id.");
@@ -213,7 +212,7 @@ public sealed record Config(
 /// <see cref="KillThreshold"/> is the least Kills of the <c>kills</c> condition.
 /// <see cref="VictorySeconds"/>: how long a Victory keeps recording after the end of its Match, before its Outcome runs.
 /// The members marked "legacy" are the settings of before (one Outcome object per condition, <c>save_replay</c> rules),
-/// computed from the new ones and written into them, for <see cref="ObsSink"/>.</summary>
+/// computed from the new ones and written into them for legacy callers.</summary>
 public sealed record ObsSettings
 {
     /// <summary>Default settings; also used by System.Text.Json, which fills the properties.</summary>
@@ -423,12 +422,28 @@ public sealed record ObsSettings
             ? [.. Outcomes.Select(o => o?.Condition == rule.Condition ? rule : o)]
             : [.. Outcomes, rule];
 
-    /// <summary>The Outcome of the Match that <paramref name="ended"/> (a <c>match_ended</c>): the first that fits of
-    /// <c>victory</c> (a won REDSEC Match, any Kills), <c>kills</c> (at least <see cref="KillThreshold"/>) and <c>otherwise</c>.</summary>
-    public (string Name, ObsOutcome Outcome) OutcomeOf(GameEvent ended) =>
-        Matches("redsec_victory", ended) ? ("victory", Victory)
-        : int.TryParse(ended.Data.GetValueOrDefault("kills"), out var kills) && kills >= KillThreshold ? ("kills", Kills)
-        : ("otherwise", Otherwise);
+    internal const string SupersededMatchReason = "next_match_started";
+
+    /// <summary>The Outcome of a <c>match_ended</c>. No end takes precedence, then the lowest priority among matching
+    /// victory, defeat and kills rules. Otherwise is the fallback.</summary>
+    public ObsOutcomeRule OutcomeOf(GameEvent ended)
+    {
+        var result = ended.Data.GetValueOrDefault("result");
+        var reason = ended.Data.GetValueOrDefault("reason");
+        if (reason is "game_exited" or "stopped" or SupersededMatchReason || reason == "hud_lost" && result == "unknown")
+            return OutcomeRule("no_end")!;
+
+        var enoughKills = int.TryParse(ended.Data.GetValueOrDefault("kills"), out var kills) && kills >= KillThreshold;
+        return Outcomes.Where(o => o.Condition switch
+        {
+            "victory" => result == "victory",
+            "defeat" => result == "defeat",
+            "kills" => enoughKills,
+            _ => false,
+        }).MinBy(o => o.Priority) ?? OutcomeRule("otherwise")!;
+    }
+
+    internal bool BuildsHighlight(ObsOutcomeRule outcome) => Highlight.Enabled && outcome.Highlight.Action != "delete";
 
     /// <summary>Game Event types a rule can react to, plus <c>redsec_victory</c>: a <c>match_ended</c> of a won REDSEC Match.</summary>
     public static readonly string[] Events = ["match_started", "kill", "knockdown", "death", "match_ended", "redsec_victory"];
@@ -461,7 +476,7 @@ public sealed record ObsMediaAction(string Action = "keep", string Folder = "",
 /// the one with the lowest <see cref="Priority"/> runs. Without <see cref="Shortcut"/>, MatchPulse stops the recording and applies the media actions.
 /// With a <see cref="Shortcut"/> (like <c>Ctrl+Alt+F9</c>), OBS ends the recording itself: MatchPulse only presses the shortcut and keeps every medium.
 /// <see cref="ObsEndsRecording"/>: OBS ends the recording also without a shortcut (an Outcome of before with handler <c>obs</c> and no shortcut);
-/// only written when set. <c>no_end</c>: the Match had no end screen (the game was closed or MatchPulse stopped).</summary>
+/// only written when set. <c>no_end</c> takes precedence when the Match is interrupted or a new Match starts before an end arrives.</summary>
 public sealed record ObsOutcomeRule(string Condition, int Priority, ObsMediaAction? Recording = null, ObsMediaAction? Replays = null,
     ObsMediaAction? Highlight = null, string Shortcut = "",
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ObsEndsRecording = false)
