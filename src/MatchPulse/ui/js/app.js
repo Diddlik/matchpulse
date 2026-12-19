@@ -344,14 +344,18 @@
           ${p.id === 'obs' ? (() => { const c = p.config;
             const tab = ['conn', 'media', 'rules'].indexOf(S.obsTab) >= 0 ? S.obsTab : 'conn';
             const triggers = (p.rules || []).filter((r) => r.action === 'save_replay');
-            const outs = (c.outcomes || []).slice().sort((a, b) => (a.priority || 0) - (b.priority || 0));
+            // Old configs may lack the full_match row: it stays selectable (a patch of the service adds it with a free priority on first change).
+            const OBS_COND_ORDER = ['victory', 'kills', 'full_match', 'defeat', 'otherwise', 'no_end'];
+            const outs = (c.outcomes || []).slice();
+            if (!outs.some((o) => o.condition === 'full_match')) outs.push({ condition: 'full_match', game: 'both' });
+            outs.sort((a, b) => (a.priority || (OBS_COND_ORDER.indexOf(a.condition) + 1)) - (b.priority || (OBS_COND_ORDER.indexOf(b.condition) + 1)));
             // The banner: a live conflict, or the one a refused save just left behind (S.obsConflict).
             const conf = obsReelConflict(c) || (S.obsConflict ? obsOutcomeOf(c, S.obsConflict) : null);
             const warn = { conn: p.enabled && p.status === 'error', media: c.highlightReel && (!triggers.length || (S.ffmpeg && !S.ffmpeg.found)), rules: !!conf };
             // A medium whose function is off does nothing; the row stays dimmed but editable.
             const mediumOff = (medium) => (medium === 'recording' ? !c.recordMatches : medium === 'replays' ? !triggers.length : !c.highlightReel);
             const offWhy = (medium) => t(medium === 'recording' ? 'obs_inaktiv_rec' : medium === 'replays' ? 'obs_inaktiv_replays' : 'obs_inaktiv_highlight');
-            const condLabel = (cond) => t(cond === 'victory' ? 'obs_rec_victory' : cond === 'defeat' ? 'obs_out_defeat' : cond === 'no_end' ? 'obs_out_no_end' : 'obs_rec_otherwise');
+            const condLabel = (cond) => t(cond === 'victory' ? 'obs_rec_victory' : cond === 'defeat' ? 'obs_out_defeat' : cond === 'no_end' ? 'obs_out_no_end' : cond === 'full_match' ? 'obs_out_full_match' : 'obs_rec_otherwise');
             return `
             <div class="segmented" role="tablist" aria-label="${esc(t('pl_obs'))}">${['conn', 'media', 'rules'].map((id) => `
               <button type="button" id="obs-tab-${id}" role="tab" aria-selected="${id === tab}" data-act="obsTab" data-arg="${id}">${esc(t('obs_tab_' + id))}${warn[id] ? `<span class="dot st-warn" role="img" aria-label="${esc(t('obs_tab_warn'))}"></span>` : ''}</button>`).join('')}</div>
@@ -407,7 +411,8 @@
               <div class="stack-s" style="gap:8px">
                 ${outs.map((o) => `
                 <div class="rule" style="align-items:flex-start">
-                  <strong style="flex:0 0 150px;min-height:36px;display:flex;align-items:center;gap:6px">${o.condition === 'kills' ? `<label class="row-flex" style="gap:6px;flex-wrap:nowrap">≥ <input class="input num" type="number" min="1" max="99" step="1" style="width:60px" value="${c.killThreshold}" aria-label="${esc(t('obs_rec_n'))}" data-change="obsKills"> Kills</label>` : esc(condLabel(o.condition))}</strong>
+                  <strong style="flex:${o.condition === 'kills' ? '0 0 auto' : '0 0 150px'};min-height:36px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">${o.condition === 'kills' ? `<label class="row-flex" style="gap:6px;flex-wrap:nowrap">≥ <input class="input num" type="number" min="1" max="99" step="1" style="width:60px" value="${c.killThresholdRedsec != null ? c.killThresholdRedsec : c.killThreshold}" aria-label="${esc(t('obs_rec_n_redsec'))}" data-change="obsKillRedsec"> REDSEC</label><label class="row-flex" style="gap:6px;flex-wrap:nowrap">≥ <input class="input num" type="number" min="1" max="99" step="1" style="width:60px" value="${c.killThresholdMultiplayer != null ? c.killThresholdMultiplayer : c.killThreshold}" aria-label="${esc(t('obs_rec_n_multiplayer'))}" data-change="obsKillMultiplayer"> Multiplayer</label>` : esc(condLabel(o.condition))}</strong>
+                  <select class="select" style="flex:0 0 auto;min-height:36px" aria-label="${esc(t('obs_rec_game'))}" data-change="obsGame" data-id="${esc(o.condition)}">${[['redsec', 'REDSEC'], ['multiplayer', 'Multiplayer'], ['both', t('obs_rec_both')]].map(([g, lbl]) => `<option value="${g}" ${(o.game || 'both') === g ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}</select>
                   <input id="obs-sc-${esc(o.condition)}" class="input mono" type="text" readonly style="width:170px;min-height:36px;text-align:center;cursor:pointer" value="${esc(o.shortcut || t('hotkey_none'))}" aria-label="${esc(t('obs_rec_shortcut'))}" data-shortcut="${esc(o.condition)}">
                   <div class="stack-s" style="gap:6px;flex-basis:100%">
                     ${OBS_MEDIA.map(([medium, label]) => { const m = obsMediaOf(c, o.condition, medium); const off = mediumOff(medium); return `
@@ -754,6 +759,20 @@
     S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
     B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, [medium]: change }] } });
   };
+  // Kill threshold of one game: always a fixed number from 1 to 99 (an empty field becomes 5, as before).
+  const obsKillN = (v) => isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v))));
+  // The game choice of one outcome row: sends only { condition, game } (a patch); a row the service does not have yet (the
+  // full_match row of an old config) is added there with a free priority.
+  const saveObsGame = (cond, game) => {
+    const p = clone(S.plugins.find((x) => x.id === 'obs'));
+    const c = p.config;
+    if (!Array.isArray(c.outcomes)) c.outcomes = [];
+    let x = obsOutcomeOf(c, cond);
+    if (!x) { x = { condition: cond }; c.outcomes.push(x); }
+    x.game = game;
+    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
+    B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, game }] } });
+  };
   // Export cleanup: sends only deleteReplaysAfterExport (a patch). The service rejects it while the highlight video is built and
   // an Outcome keeps or moves replays; the UI checks the same, shows the banner in the rules tab and leaves the checkbox as it is.
   const saveObsExportCleanup = (on) => {
@@ -867,7 +886,9 @@
     obsDeleteReplays: (v, el) => saveObsExportCleanup(el.checked),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
-    obsKills: (v) => editPlug((p) => { p.config.killThreshold = isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v)))); }, 'obs'),
+    obsKillRedsec: (v) => editPlug((p) => { p.config.killThresholdRedsec = obsKillN(v); }, 'obs'),
+    obsKillMultiplayer: (v) => editPlug((p) => { p.config.killThresholdMultiplayer = obsKillN(v); }, 'obs'),
+    obsGame: (v, el) => saveObsGame(el.dataset.id, v),
     obsMedia: (v, el) => saveObsMedia(el.dataset.id, el.dataset.key, { action: v }),
     obsMediaFolder: (v, el) => saveObsMedia(el.dataset.id, el.dataset.key, { folder: v.trim() }),
     obsAfter: (v) => editPlug((p) => { p.config.victorySeconds = isNaN(Number(v)) || String(v).trim() === '' ? 15 : Math.min(120, Math.max(0, Math.round(Number(v)))); }, 'obs'),

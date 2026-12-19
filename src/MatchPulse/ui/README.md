@@ -114,8 +114,9 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
     { "id": "obs", "enabled": true, "status": "connected | disconnected | error",
       "config": { "host": "localhost", "port": 4455, "password": "…",
                   "recording": { "enabled": true, "games": "both" }, "replays": { … }, "highlight": { … },
-                  "outcomes": [ { "condition": "victory | kills | defeat | otherwise | no_end", "priority": 1,
+                  "outcomes": [ { "condition": "victory | kills | full_match | defeat | otherwise | no_end", "priority": 1, "game": "redsec | multiplayer | both",
                                   "recording": { "action": "keep | move | delete", "folder": "" }, "replays": { … }, "highlight": { … }, "shortcut": "" } ],
+                  "killThreshold": 5, "killThresholdRedsec": 5, "killThresholdMultiplayer": 5,   // Kill-Schwelle; ohne game-Felder gilt "both", ohne die zwei Schwellen der Wert von "killThreshold"
                   "replayTriggers": [ { "id": "t1", "event": "kill", "delaySeconds": 0, "fileName": "" } ], "deleteReplaysAfterExport": false,
                   "recordMatches": true, "victory": { "handler": "matchpulse", "fileAction": "keep", … }, … },   // Legacy-Schlüssel, aus dem neuen Schema
       "rules": [],
@@ -134,6 +135,9 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
     // bei aktivem Highlight und einem Outcome mit Replay keep/move wird das abgelehnt ("OBS outcome '…': replays are set to …").
     // Die Aktions-Auswahl je Medium in der Outcome-Zeile sendet nur dieses Medium:
     // { id: "obs", config: { outcomes: [ { condition: "otherwise", recording: { action: "move" } } ] } }.
+    // Die Spiel-Auswahl je Outcome-Zeile sendet { id: "obs", config: { outcomes: [ { condition: "kills", game: "redsec" } ] } };
+    // ein fehlendes Outcome (z. B. full_match einer alten Config) wird mit freier Priorität angelegt.
+    // killThresholdRedsec/killThresholdMultiplayer (immer feste Werte 1–99) fehlen in einem Payload, wenn sie nicht geändert wurden.
     // Nach dem Speichern sendet der Host "plugin" (das OBS-Plugin wie gespeichert), und die Oberfläche ersetzt damit ihre Kopie.
     { "id": "audio", "enabled": false, "status": "ready",
       "config": { "apps": [ { "name": "Spotify.exe", "volume": 20 } ], "restoreOnExit": true },

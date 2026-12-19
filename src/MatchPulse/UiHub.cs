@@ -921,7 +921,7 @@ public sealed class UiHub : IEventSink
                 ["status"] = _plugins["obs"].Status,
                 ["lastError"] = _plugins["obs"].Error,
                 ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder,
-                    ["killThreshold"] = obs.KillThreshold, ["victorySeconds"] = obs.VictorySeconds,
+                    ["killThreshold"] = obs.KillThreshold, ["killThresholdRedsec"] = obs.KillThresholdRedsec, ["killThresholdMultiplayer"] = obs.KillThresholdMultiplayer, ["victorySeconds"] = obs.VictorySeconds,
                     ["recording"] = JsonSerializer.SerializeToNode(obs.Recording, ObsJson), ["replays"] = JsonSerializer.SerializeToNode(obs.Replays, ObsJson),
                     ["highlight"] = JsonSerializer.SerializeToNode(obs.Highlight, ObsJson), ["outcomes"] = JsonSerializer.SerializeToNode(obs.Outcomes, ObsJson),
                     ["replayTriggers"] = JsonSerializer.SerializeToNode(obs.ReplayTriggers, ObsJson), ["deleteReplaysAfterExport"] = obs.DeleteReplaysAfterExport,
@@ -970,6 +970,12 @@ public sealed class UiHub : IEventSink
                     ((string?)r["param"] ?? "").Trim(), (string?)r["text"] ?? "", (double?)r["delaySeconds"] ?? 0, (double?)r["durationSeconds"] ?? 0)).ToList(), ObsJson)
                 : JsonSerializer.SerializeToNode(current.Rules, ObsJson),
         };
+        // The per-game kill thresholds: a key the payload does not have keeps its saved value, and an unset one (a config of before,
+        // which only has "killThreshold") stays unset, so the fallback to "killThreshold" keeps working.
+        if (Has("killThresholdRedsec")) obs["killThresholdRedsec"] = (int?)c["killThresholdRedsec"] ?? current.KillThresholdRedsec;
+        else if (current.KillThresholdRedsecSet) obs["killThresholdRedsec"] = current.KillThresholdRedsec;
+        if (Has("killThresholdMultiplayer")) obs["killThresholdMultiplayer"] = (int?)c["killThresholdMultiplayer"] ?? current.KillThresholdMultiplayer;
+        else if (current.KillThresholdMultiplayerSet) obs["killThresholdMultiplayer"] = current.KillThresholdMultiplayer;
         foreach (var key in ObsKeys.Concat(ObsMigration.LegacyKeys))
             if (c[key] is { } value)
                 obs[key] = (key, saved[key], value) switch
