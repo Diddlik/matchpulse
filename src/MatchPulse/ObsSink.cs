@@ -603,6 +603,11 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             List<string> locked = [];
             foreach (var replay in replays)
             {
+                // The access ApplyAsync's delete makes before deleting it: the rename passes when a writer's handle shares
+                // delete (FileShare.ReadWrite | FileShare.Delete), but that writer still blocks this read open, whose share
+                // mode does not include write. So the same open is probed here, before the first delete of the group.
+                try { using (File.Open(replay.Path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete)) { } }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { locked.Add(replay.Path); continue; }
                 var probe = Path.Combine(Path.GetDirectoryName(replay.Path)!, $"{Path.GetFileName(replay.Path)}.{Guid.NewGuid():N}.chk");
                 try
                 {
