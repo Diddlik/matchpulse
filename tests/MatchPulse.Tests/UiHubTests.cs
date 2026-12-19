@@ -283,7 +283,7 @@ public sealed class UiHubTests : IDisposable
             "deleteReplaysAfterExport":false,
             "outcomes":[{"condition":"victory","priority":2,"recording":{"action":"move","folder":"Wins"}},
               {"condition":"defeat","priority":1,"recording":{"action":"delete"},"highlight":{"action":"delete"}},
-              {"condition":"otherwise","priority":3,"shortcut":"Ctrl+Alt+F9"},{"condition":"no_end","priority":4},{"condition":"kills","priority":5}],
+              {"condition":"otherwise","priority":4,"shortcut":"Ctrl+Alt+F9"},{"condition":"no_end","priority":5},{"condition":"kills","priority":6}],
             "replayTriggers":[{"id":"t1","event":"kill","delaySeconds":1,"fileName":"{kills}"}]},
             "rules":[{"id":"r1","event":"match_started","action":"start_recording"}]}}
             """);
@@ -296,9 +296,9 @@ public sealed class UiHubTests : IDisposable
 
         var config = ObsPlugin()["config"]!;
         // Outcomes are merged by condition into the saved ones (kills is not removed by leaving it out, so the payload moves it).
-        Assert.Equal(["victory", "kills", "defeat", "otherwise", "no_end"], config["outcomes"]!.AsArray().Select(o => (string?)o!["condition"]));
-        Assert.Equal(5, saved.OutcomeRule("kills")!.Priority);
-        Assert.Equal(("delete", "Ctrl+Alt+F9"), ((string?)config["outcomes"]![2]!["recording"]!["action"], (string?)config["outcomes"]![3]!["shortcut"]));
+        Assert.Equal(["victory", "kills", "full_match", "defeat", "otherwise", "no_end"], config["outcomes"]!.AsArray().Select(o => (string?)o!["condition"]));
+        Assert.Equal(6, saved.OutcomeRule("kills")!.Priority);
+        Assert.Equal(("delete", "Ctrl+Alt+F9"), ((string?)config["outcomes"]![3]!["recording"]!["action"], (string?)config["outcomes"]![4]!["shortcut"]));
         // A shortcut alone means OBS ends the recording: ObsSink presses it.
         Assert.Equal(new ObsOutcome("obs", Shortcut: "Ctrl+Alt+F9"), saved.Otherwise);
         Assert.Equal("obs", (string?)config["otherwise"]!["handler"]);
@@ -312,7 +312,7 @@ public sealed class UiHubTests : IDisposable
     [Fact]
     public void Old_settings_window_changing_a_legacy_key_keeps_what_only_the_new_schema_says()
     {
-        _config = _config with { Obs = new ObsSettings() with { Outcomes = new ObsSettings().WithOutcome(new("defeat", 3, new("delete"))) } };
+        _config = _config with { Obs = new ObsSettings() with { Outcomes = new ObsSettings().WithOutcome(new("defeat", 4, new("delete"))) } };
         var plugin = ObsPlugin().AsObject();
         plugin.Remove("status");
         plugin.Remove("lastError");
@@ -335,7 +335,7 @@ public sealed class UiHubTests : IDisposable
         _config = _config with { Obs = obs with
         {
             RecordMatches = true,
-            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Recordings"), new("move", "Replays"), new("move", "Highlights"))),
+            Outcomes = obs.WithOutcome(new("otherwise", 5, new("move", "Recordings"), new("move", "Replays"), new("move", "Highlights"))),
         } };
         var plugin = ObsSnapshotPayload();
         plugin["editLegacyObs"] = editLegacyObs;
@@ -355,7 +355,7 @@ public sealed class UiHubTests : IDisposable
         var obs = new ObsSettings();
         _config = _config with { Obs = obs with
         {
-            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Recordings"), new("delete"), new("delete"))),
+            Outcomes = obs.WithOutcome(new("otherwise", 5, new("move", "Recordings"), new("delete"), new("delete"))),
         } };
         var plugin = ObsSnapshotPayload();
         plugin["editLegacyObs"] = true;
@@ -396,7 +396,7 @@ public sealed class UiHubTests : IDisposable
         _config = _config with { Obs = obs with
         {
             // The replay folder is not shown by the old window: unchecking the delete must not lose it.
-            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"), new("delete", "Replay-Archiv"))),
+            Outcomes = obs.WithOutcome(new("otherwise", 5, new("move", "Aufnahmen"), new("delete", "Replay-Archiv"))),
         } };
         var shown = ObsSnapshotPayload();
 
@@ -422,7 +422,7 @@ public sealed class UiHubTests : IDisposable
     public void Web_switching_the_recording_to_delete_and_back_to_move_keeps_its_folder()
     {
         var obs = new ObsSettings();
-        _config = _config with { Obs = obs with { Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"))) } };
+        _config = _config with { Obs = obs with { Outcomes = obs.WithOutcome(new("otherwise", 5, new("move", "Aufnahmen"))) } };
         var shown = WithoutWebKeys(ObsSnapshotPayload());
 
         foreach (var edit in new Action<JsonNode>[] { c => c["otherwise"]!["fileAction"] = "delete", c => c["otherwise"]!["fileAction"] = "move" })
@@ -518,7 +518,7 @@ public sealed class UiHubTests : IDisposable
         var obs = new ObsSettings();
         _config = _config with { Obs = obs with
         {
-            Outcomes = obs.WithOutcome(new("otherwise", 4, new("keep", "Aufnahmen"), new("delete", "Replay-Archiv"), new("keep", "Highlights"))),
+            Outcomes = obs.WithOutcome(new("otherwise", 5, new("keep", "Aufnahmen"), new("delete", "Replay-Archiv"), new("keep", "Highlights"))),
         } };
 
         // What the web outcome row sends for its Full Recording select (app.js saveObsMedia): that medium's action only.
@@ -564,7 +564,7 @@ public sealed class UiHubTests : IDisposable
         _config = _config with { Obs = obs with
         {
             Host = "obs-pc",
-            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"), new("delete", "Replay-Archiv"), new("keep", "Highlights"))),
+            Outcomes = obs.WithOutcome(new("otherwise", 5, new("move", "Aufnahmen"), new("delete", "Replay-Archiv"), new("keep", "Highlights"))),
         } };
 
         SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"otherwise":{"folder":"Neu"}}""") });
@@ -673,7 +673,7 @@ public sealed class UiHubTests : IDisposable
         var obs = new ObsSettings();
         _config = _config with { Obs = obs with
         {
-            Outcomes = obs.WithOutcome(new("otherwise", 4, new("move", "Aufnahmen"), new("delete"), new("move", "Highlights"))),
+            Outcomes = obs.WithOutcome(new("otherwise", 5, new("move", "Aufnahmen"), new("delete"), new("move", "Highlights"))),
         } };
         // The window never takes the echo: each edit starts from its own previous copy.
         var shown = WithoutWebKeys(ObsSnapshotPayload());

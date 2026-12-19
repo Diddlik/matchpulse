@@ -19,8 +19,11 @@ public sealed class ObsSinkTests : IDisposable
 
     // 127.0.0.1, not localhost: the fake listens on IPv4 only, and a client trying ::1 first could lose time.
     // save_replay rules turn the replay medium on, as a legacy config file with them is read (ObsMigration).
+    // The tests configure the Outcomes of before: the new full_match outcome of the defaults (which keeps everything)
+    // would run instead of the outcome under test, so it is left out here.
     ObsSettings Settings(string password = "secret", params ObsRule[] rules) =>
-        new ObsSettings(true, "127.0.0.1", _obs.Port, password, rules) with { Replays = new(rules.Any(r => r.Action == "save_replay")) };
+        (new ObsSettings(true, "127.0.0.1", _obs.Port, password, rules) with { Replays = new(rules.Any(r => r.Action == "save_replay")) })
+            with { Outcomes = [.. new ObsSettings().Outcomes.Where(o => o?.Condition != "full_match")] };
 
     static GameEvent Event(string type, int sequence = 1) =>
         new(type, "m1", sequence, Start, type == "kill" ? new Dictionary<string, string> { ["kills"] = (sequence - 1).ToString() } : new Dictionary<string, string>());
