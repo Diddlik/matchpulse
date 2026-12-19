@@ -18,7 +18,7 @@ Kein Framework, kein Build-Schritt, keine Netzwerkzugriffe.
 
 Seiten: Übersicht, Ereignisse, Live-Monitor, Ziele, Plugins (OBS-Steuerung, Audio-Steuerung), Einstellungen, Diagnose, Protokoll.
 
-In MatchPulse ist die Seite Plugins noch ausgeblendet (nur in der Browser-Vorschau sichtbar). Bilder kommen von `https://matchpulse.local/diagnostics/…` und `https://matchpulse.local/kills/…` (Ordner `%APPDATA%\MatchPulse`).
+Die Plugin-Seite zeigt OBS in drei Tabs: *Verbindung* (Host, Port, Passwort, Test), *Aufnahme & Medien* (Aufnahme pro Spiel, Replay-Trigger, Highlight-Video) und *Regeln* (Outcomes mit Priorität, Aktionsauswahl je Medium, Tastenkürzel, „Replays nach erfolgreichem Export löschen“); Tabs mit Problemen tragen einen Warmpunkt. Bilder kommen von `https://matchpulse.local/diagnostics/…` und `https://matchpulse.local/kills/…` (Ordner `%APPDATA%\MatchPulse`).
 
 ## Einbinden in WinForms (WebView2)
 
@@ -125,6 +125,8 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
     // Der Payload ist ein Patch: Fehlende Schlüssel behalten den gespeicherten Wert (z. B. { id: "obs", config: { host: "obs-pc" } }).
     // outcomes werden über condition zusammengeführt; action und folder je Medium einzeln (eine neue action behält den Ordner).
     // Nennt ein Payload eine condition doppelt, wird er abgelehnt ("there is more than one OBS outcome '…'").
+    // Genauso abgelehnt: unbekannte condition/action, doppelte Priorität, ein fehlendes Pflicht-Outcome otherwise oder no_end,
+    // und ein Outcome mit shortcut, das die Aufnahme nicht auf keep lässt ("the recording must be kept, not set to …").
     // Legacy-Schlüssel (recordMatches, recordGames, highlightReel, deleteReplays) ändern nur ihren Teil (recordMatches behält recording.games).
     // Ein Legacy-Outcome ist ebenfalls ein Patch: { config: { otherwise: { folder: "Neu" } } } ändert nur den Ordner, fileAction bleibt.
     // Ein neues Outcome ohne priority (z. B. victory aus der Outcome-Zeile) bekommt eine freie Priorität vor otherwise/no_end.

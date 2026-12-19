@@ -8,6 +8,10 @@ MatchPulse watches the screen while Battlefield 6 runs, recognises what happens 
 A fact about the game that MatchPulse announces, such as a match starting or a kill.
 _Avoid_: signal, trigger, notification
 
+**Highlight Video**:
+One video built at the end of a Match from the Replays saved in it: the last few seconds of each Replay, joined in order (needs ffmpeg). Its Outcome says where it goes and whether it is built at all.
+_Avoid_: reel, highlight reel, montage
+
 **Match**:
 One game the player takes part in, from the moment the match start is recognised on screen until its end is recognised. In REDSEC that is the whole battle royale; in regular multiplayer it is one round, from the score bar appearing to the SIEG or NIEDERLAGE banner.
 _Avoid_: round, session, game
@@ -31,6 +35,14 @@ _Avoid_: result (that is victory or defeat), rule
 **Player**:
 The person running MatchPulse. Game Events are only about what the Player does or experiences.
 _Avoid_: user, me, self
+
+**Replay**:
+A short OBS clip taken from the replay buffer by a Replay Trigger, for example one per Kill. A Match collects several Replays, which the Highlight Video is built from and whose handling its Outcome decides.
+_Avoid_: clip (ambiguous with the Match Recording), video, snippet
+
+**Replay Trigger**:
+The rule that saves a Replay when a Game Event happens: the event, an optional delay in seconds and an optional file name.
+_Avoid_: save rule, OBS action rule (those are the "when event, do action" rules)
 
 **Squad**:
 The Player's teammates in a Match. Their actions are not reported as the Player's Game Events.
