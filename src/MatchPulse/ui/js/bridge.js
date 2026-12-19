@@ -43,10 +43,38 @@
       });
       emitCopy({ type: 'sinks', payload: db.sinks });
     }, 400),
+    // The UI sends patches (only the changed keys), like the host does: merge them into the saved plugin.
+    // Outcomes merge by condition, and in each outcome every medium's action and folder separately.
+    mergePlugin: (base, p) => {
+      const out = Object.assign({}, base);
+      if (p.enabled !== undefined) out.enabled = p.enabled;
+      if (p.rules !== undefined) out.rules = p.rules;
+      if (p.config) {
+        const config = Object.assign({}, base.config);
+        Object.keys(p.config).forEach((k) => {
+          if (k === 'outcomes' && Array.isArray(base.config.outcomes)) {
+            const merged = base.config.outcomes.map((o) => {
+              const n = p.config.outcomes.find((x) => x.condition === o.condition);
+              if (!n) return o;
+              const m = Object.assign({}, o, n);
+              ['recording', 'replays', 'highlight'].forEach((medium) => { if (n[medium]) m[medium] = Object.assign({}, o[medium], n[medium]); });
+              return m;
+            });
+            p.config.outcomes.forEach((n) => { if (!base.config.outcomes.some((o) => o.condition === n.condition)) merged.push(n); });
+            config.outcomes = merged;
+          } else config[k] = p.config[k];
+        });
+        out.config = config;
+      }
+      return out;
+    },
     savePlugin: (p) => {
       const was = db.plugins.find((x) => x.id === p.id);
-      db.plugins = db.plugins.map((x) => (x.id === p.id ? p : x));
-      if (p.id === 'obs' && p.config.highlightReel && !(was && was.config.highlightReel)) handlers.checkFfmpeg();
+      const patch = { id: p.id };
+      ['enabled', 'rules', 'config'].forEach((k) => { if (p[k] !== undefined) patch[k] = p[k]; }); // editLegacyObs/legacyBase stay on the host side
+      db.plugins = db.plugins.map((x) => (x.id === p.id ? (was ? handlers.mergePlugin(was, patch) : patch) : x));
+      const now = db.plugins.find((x) => x.id === p.id);
+      if (p.id === 'obs' && now && now.config.highlightReel && !(was && was.config.highlightReel)) handlers.checkFfmpeg();
     },
     // Demo: ffmpeg is missing until "Install ffmpeg" was clicked.
     checkFfmpeg: () => later(() => emitCopy({ type: 'ffmpeg', payload: { found: !!db.ffmpegFound, winget: true, installing: !!db.ffInstalling, error: null } })),

@@ -28,12 +28,9 @@
     ],
     plugins: [
       { id: 'obs', enabled: true, status: 'connected',
-        config: { host: 'localhost', port: 4455, password: 'matchpulse', highlightReel: false, clipSeconds: 10, reelFolder: '', deleteReplays: false,
+        config: { host: 'localhost', port: 4455, password: 'matchpulse', highlightReel: false, clipSeconds: 10, reelFolder: '', deleteReplaysAfterExport: false,
           recordMatches: true, recordGames: 'both', killThreshold: 5, victorySeconds: 15,
-          victory: { handler: 'matchpulse', fileAction: 'move', folder: '', shortcut: '' },
-          kills: { handler: 'obs', fileAction: 'keep', folder: '', shortcut: '' },
-          otherwise: { handler: 'matchpulse', fileAction: 'delete', folder: '', shortcut: '', deleteRecording: true, deleteReplays: false, deleteHighlight: false },
-          // New schema: every medium of an Outcome has its own action and folder.
+          // Every medium of an Outcome has its own action and folder.
           outcomes: [
             { condition: 'victory', priority: 1, recording: { action: 'move', folder: 'Victory' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' },
             { condition: 'kills', priority: 2, recording: { action: 'keep', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '', obsEndsRecording: true },
