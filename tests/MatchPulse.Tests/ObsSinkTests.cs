@@ -179,6 +179,41 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
+    public async Task All_replays_stay_when_one_in_the_group_is_locked_before_the_first_delete()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
+        try
+        {
+            var later = new List<Exception?>();
+            // Stands in for the Recycle Bin, so the test does not fill the real one.
+            var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay")) with
+                { Otherwise = new ObsOutcome(FileAction: "delete", DeleteRecording: false, DeleteReplays: true) },
+                (_, e) => { lock (later) later.Add(e); }, recycle: path => { File.Delete(path); return Task.CompletedTask; });
+            var sequence = 1;
+            foreach (var name in new[] { "a.mkv", "b.mkv" })
+            {
+                _obs.ReplayPath = Path.Combine(folder, name);
+                File.WriteAllText(_obs.ReplayPath, "");
+                await sink.SendAsync(Event("kill", ++sequence), default);
+            }
+
+            // b.mkv stays open like a program still writing it: the group check must stop before the first delete.
+            using (new FileStream(Path.Combine(folder, "b.mkv"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                await sink.SendAsync(Event("match_ended", ++sequence), default);
+                await sink.DisposeAsync();
+            }
+
+            Assert.Contains(Path.Combine(folder, "b.mkv"), Assert.IsType<ObsException>(later.SingleOrDefault()).Message);
+            Assert.Equal(["a.mkv", "b.mkv"], Directory.GetFiles(folder).Select(f => Path.GetFileName(f)!).Order());
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
     public async Task Replays_stay_when_the_highlight_video_fails()
     {
         var (error, files) = await HighlightVideoAsync(deleteReplays: true, validReplays: false);

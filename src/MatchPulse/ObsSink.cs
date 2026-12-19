@@ -586,7 +586,8 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     bool StopRetried(GameEvent ended) => ended.MatchId is { } id && _recording.FailedStop?.Ended.MatchId == id;
 
-    // Check the whole group before deleting anything. Moves still try each replay independently.
+    // Check the whole group before deleting anything: a missing or locked replay keeps every replay of the group in place.
+    // Moves still try each replay independently.
     async Task ApplyReplaysAsync(ObsMediaAction action, List<HighlightReel.Replay> replays, GameEvent ended, string defaultFolder)
     {
         if (action.Action == "delete")
@@ -594,6 +595,15 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             var missing = replays.Where(replay => !File.Exists(replay.Path))
                 .Select(replay => $"Replay {replay.Path} is not on this PC, so its Outcome did not run.").ToArray();
             if (missing.Length > 0) throw new ObsException(string.Join(" ", missing));
+            // Only a writer counts: readers (a virus scanner, Explorer) do not. A file another program still writes
+            // would fail mid-delete after the ones before it were gone, so the whole group is checked first.
+            List<string> locked = [];
+            foreach (var replay in replays)
+                try { using (File.Open(replay.Path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete)) { } }
+                catch (IOException) { locked.Add(replay.Path); }
+            if (locked.Count > 0)
+                throw new ObsException(string.Join(" ",
+                    locked.Select(path => $"Replay {path} is still open in another program, so no replay was deleted.")));
         }
 
         List<Exception> errors = [];
