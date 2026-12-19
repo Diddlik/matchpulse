@@ -1055,6 +1055,41 @@ public sealed class ObsSinkTests : IDisposable
         Assert.Equal(recorded ? ["StartRecord", "StopRecord"] : [], _obs.Requests.Select(r => r.Type));
     }
 
+    [Fact]
+    public async Task A_full_match_Outcome_of_one_game_moves_its_recording_only_for_that_game()
+    {
+        var settings = Recording() with
+        {
+            Outcomes =
+            [
+                new ObsOutcomeRule("full_match", 1, Recording: new("move", "Full")) { Game = "redsec" },
+                new("otherwise", 4),
+                new("no_end", 5),
+            ],
+        };
+
+        var (redsec, _) = await RecordedMatchAsync(settings, Ended("m1", "redsec"));
+        var (multiplayer, _) = await RecordedMatchAsync(settings, Ended("m2", "multiplayer"));
+
+        Assert.Equal(["Full/2026-11-23 20-00-00.mkv"], redsec);
+        Assert.Equal(["2026-11-23 20-00-00.mkv"], multiplayer);
+    }
+
+    [Theory]
+    [InlineData("redsec", 5, true)]
+    [InlineData("redsec", 4, false)]
+    [InlineData("multiplayer", 9, true)]
+    [InlineData("multiplayer", 8, false)]
+    public async Task The_kills_Outcome_uses_the_kill_threshold_of_its_game(string game, int kills, bool moved)
+    {
+        var settings = Recording() with { KillThresholdRedsec = 5, KillThresholdMultiplayer = 9 };
+        settings = settings with { Outcomes = [new("kills", 2, Recording: new("move", "Kills")), new("otherwise", 4), new("no_end", 5)] };
+
+        var (files, _) = await RecordedMatchAsync(settings, Ended("m1", game, kills: kills));
+
+        Assert.Equal(moved ? ["Kills/2026-11-23 20-00-00.mkv"] : ["2026-11-23 20-00-00.mkv"], files);
+    }
+
     // Records one Match in a temporary folder with the Outcome settings; returns the files left there (relative paths) and the log.
     async Task<(string[] Files, List<string> Log)> RecordedMatchAsync(ObsSettings settings, GameEvent ended, Func<string, Task>? recycle = null, params string[] existing)
     {
