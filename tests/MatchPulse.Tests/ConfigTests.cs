@@ -172,6 +172,10 @@ public class ConfigTests
     [Theory]
     [InlineData("""{ "recordGames": "battlefield" }""")]
     [InlineData("""{ "killThreshold": 0 }""")]
+    [InlineData("""{ "killThresholdRedsec": 0 }""")]
+    [InlineData("""{ "killThresholdRedsec": 100 }""")]
+    [InlineData("""{ "killThresholdMultiplayer": 0 }""")]
+    [InlineData("""{ "killThresholdMultiplayer": 100 }""")]
     [InlineData("""{ "victorySeconds": 121 }""")]
     [InlineData("""{ "victory": { "handler": "script" } }""")]
     [InlineData("""{ "kills": { "fileAction": "copy" } }""")]
@@ -319,11 +323,11 @@ public class ConfigTests
         var obs = Config.Load(_path).Obs;
 
         Assert.Equal(new ObsOutcomeRule("victory", 1, Shortcut: "Ctrl+Alt+F9"), obs.OutcomeRule("victory"));
-        Assert.Equal(new ObsOutcomeRule("otherwise", 4, new("keep"), new("delete"), new("delete")), obs.OutcomeRule("otherwise"));
-        Assert.Equal(new ObsOutcomeRule("defeat", 3), obs.OutcomeRule("defeat"));
-        Assert.Equal(new ObsOutcomeRule("no_end", 5), obs.OutcomeRule("no_end"));
+        Assert.Equal(new ObsOutcomeRule("otherwise", 5, new("keep"), new("delete"), new("delete")), obs.OutcomeRule("otherwise"));
+        Assert.Equal(new ObsOutcomeRule("defeat", 4), obs.OutcomeRule("defeat"));
+        Assert.Equal(new ObsOutcomeRule("no_end", 6), obs.OutcomeRule("no_end"));
         Assert.All(obs.OutcomeRule("defeat")!.Media.Concat(obs.OutcomeRule("no_end")!.Media), m => Assert.Equal("keep", m.Action.Action));
-        Assert.Equal(["victory", "kills", "defeat", "otherwise", "no_end"], obs.Outcomes.Select(o => o.Condition));
+        Assert.Equal(["victory", "kills", "full_match", "defeat", "otherwise", "no_end"], obs.Outcomes.Select(o => o.Condition));
     }
 
     [Fact]
@@ -369,6 +373,7 @@ public class ConfigTests
     [InlineData("""[{ "condition": "otherwise", "priority": 1 }]""", "'no_end' is missing")]
     [InlineData("""[{ "condition": "no_end", "priority": 1 }]""", "'otherwise' is missing")]
     [InlineData("""[{ "condition": "draw", "priority": 4 }, { "condition": "otherwise", "priority": 2 }, { "condition": "no_end", "priority": 3 }]""", "'draw' is unknown")]
+    [InlineData("""[{ "condition": "otherwise", "priority": 2, "game": "battlefield" }, { "condition": "no_end", "priority": 3 }]""", "games must be redsec, multiplayer or both")]
     [InlineData("""[{ "condition": "otherwise", "priority": 2, "replays": { "action": "copy" } }, { "condition": "no_end", "priority": 3 }]""", "replays action 'copy' is unknown")]
     [InlineData("""[{ "condition": "otherwise", "priority": 2, "recording": { "action": "move", "folder": " " } }, { "condition": "no_end", "priority": 3 }]""", "moving the recording")]
     [InlineData("""[{ "condition": "otherwise", "priority": 2, "recording": { "action": "move", "folder": "Bad?Folder" } }, { "condition": "no_end", "priority": 3 }]""", "moving the recording")]
@@ -403,6 +408,97 @@ public class ConfigTests
         var withKills = config with { Obs = config.Obs with { Outcomes = config.Obs.WithOutcome(new("kills", 4)) } };
 
         Assert.Contains("1 to 99 Kills", Assert.Throws<InvalidDataException>(() => withKills.Save(_path)).Message);
+    }
+
+    [Fact]
+    public void A_config_of_before_with_only_killThreshold_gives_both_games_its_value()
+    {
+        WriteConfig("""{ "webhooks": [], "obs": { "killThreshold": 7 } }""");
+
+        Config.Load(_path).Save(_path);
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal((7, 7, 7), (obs.KillThreshold, obs.KillThresholdRedsec, obs.KillThresholdMultiplayer));
+        Assert.All(obs.Outcomes, o => Assert.Equal("both", o.Game));
+    }
+
+    [Fact]
+    public void Per_game_kill_thresholds_are_saved_and_loaded_back()
+    {
+        var saved = new Config([], Obs: new ObsSettings { KillThreshold = 5, KillThresholdRedsec = 8, KillThresholdMultiplayer = 3 });
+
+        saved.Save(_path);
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal((5, 8, 3), (obs.KillThreshold, obs.KillThresholdRedsec, obs.KillThresholdMultiplayer));
+    }
+
+    [Theory]
+    [InlineData("redsec", "multiplayer")]
+    [InlineData("multiplayer", "redsec")]
+    public void An_outcome_of_one_game_does_not_run_for_the_other(string game, string otherGame)
+    {
+        var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
+            new Dictionary<string, string> { ["game"] = game, ["result"] = "victory", ["reason"] = "end_screen", ["kills"] = "0" });
+        var victoryOfOther = new ObsOutcomeRule("victory", 1) { Game = otherGame };
+        var settings = new ObsSettings { Outcomes = [victoryOfOther, new("otherwise", 2), new("no_end", 3)] };
+
+        Assert.Equal("otherwise", settings.OutcomeOf(ended).Condition);
+        Assert.Equal("victory", (settings with { Outcomes = [victoryOfOther with { Game = game }, new("otherwise", 2), new("no_end", 3)] }).OutcomeOf(ended).Condition);
+        Assert.Equal("victory", (settings with { Outcomes = [victoryOfOther with { Game = "both" }, new("otherwise", 2), new("no_end", 3)] }).OutcomeOf(ended).Condition);
+    }
+
+    [Fact]
+    public void An_ended_match_without_a_game_value_matches_the_rules_of_every_game()
+    {
+        var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
+            new Dictionary<string, string> { ["result"] = "victory", ["reason"] = "end_screen", ["kills"] = "0" });
+        var settings = new ObsSettings { Outcomes = [new ObsOutcomeRule("victory", 1) { Game = "redsec" }, new("otherwise", 2), new("no_end", 3)] };
+
+        Assert.Equal("victory", settings.OutcomeOf(ended).Condition);
+    }
+
+    [Theory]
+    [InlineData("victory")]
+    [InlineData("defeat")]
+    [InlineData("unknown")]
+    public void Full_match_wins_at_every_recognized_end_but_no_end_precedes_it(string result)
+    {
+        var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
+            new Dictionary<string, string> { ["game"] = "redsec", ["result"] = result, ["reason"] = "end_screen", ["kills"] = "0" });
+        var interrupted = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
+            new Dictionary<string, string> { ["game"] = "redsec", ["result"] = result, ["reason"] = "game_exited", ["kills"] = "0" });
+        var settings = new ObsSettings { Outcomes = [new("full_match", 1), new("no_end", 2), new("otherwise", 3)] };
+
+        Assert.Equal("full_match", settings.OutcomeOf(ended).Condition);
+        Assert.Equal("no_end", settings.OutcomeOf(interrupted).Condition);
+    }
+
+    [Theory]
+    [InlineData("5", "kills")]
+    [InlineData("0", "full_match")]
+    public void At_the_default_priorities_kills_comes_before_full_match_otherwise_after_it(string kills, string expected)
+    {
+        var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
+            new Dictionary<string, string> { ["game"] = "multiplayer", ["result"] = "unknown", ["reason"] = "end_screen", ["kills"] = kills });
+
+        Assert.Equal(expected, new ObsSettings().OutcomeOf(ended).Condition);
+    }
+
+    [Theory]
+    [InlineData("redsec", 9, "otherwise")]
+    [InlineData("redsec", 5, "kills")]
+    [InlineData("multiplayer", 9, "otherwise")]
+    [InlineData("multiplayer", 5, "kills")]
+    public void The_kills_condition_uses_the_kill_threshold_of_its_game(string game, int threshold, string expected)
+    {
+        var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
+            new Dictionary<string, string> { ["game"] = game, ["result"] = "unknown", ["reason"] = "end_screen", ["kills"] = "5" });
+        var settings = new ObsSettings { Outcomes = [new("kills", 1), new("otherwise", 2), new("no_end", 3)] };
+
+        settings = game == "redsec" ? settings with { KillThresholdRedsec = threshold } : settings with { KillThresholdMultiplayer = threshold };
+
+        Assert.Equal(expected, settings.OutcomeOf(ended).Condition);
     }
 
     [Theory]

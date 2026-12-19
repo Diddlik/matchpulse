@@ -154,6 +154,10 @@ public sealed record Config(
                 throw new InvalidDataException($"{path}: the OBS {name} games must be redsec, multiplayer or both.");
         if (obs.OutcomeRule("kills") is not null && obs.KillThreshold is (< 1 or > 99))
             throw new InvalidDataException($"{path}: the OBS Kills Outcome needs 1 to 99 Kills.");
+        if (obs.KillThresholdRedsecSet && obs.KillThresholdRedsec is (< 1 or > 99))
+            throw new InvalidDataException($"{path}: the OBS redsec Kills Outcome needs 1 to 99 Kills.");
+        if (obs.KillThresholdMultiplayerSet && obs.KillThresholdMultiplayer is (< 1 or > 99))
+            throw new InvalidDataException($"{path}: the OBS multiplayer Kills Outcome needs 1 to 99 Kills.");
         if (obs.VictorySeconds is < 0 or > 120) throw new InvalidDataException($"{path}: the OBS recording can go on for 0 to 120 seconds after a Victory.");
 
         if (obs.Outcomes.Any(o => o is null)) throw new InvalidDataException($"{path}: an OBS outcome is empty.");
@@ -162,6 +166,8 @@ public sealed record Config(
             var condition = outcome.Condition;
             if (!ObsOutcomeRule.Conditions.Contains(condition))
                 throw new InvalidDataException($"{path}: the OBS outcome '{condition}' is unknown; conditions are {string.Join(", ", ObsOutcomeRule.Conditions)}.");
+            if (!ObsSettings.Games.Contains(outcome.Game))
+                throw new InvalidDataException($"{path}: the OBS outcome '{condition}' games must be redsec, multiplayer or both.");
             foreach (var (medium, action) in outcome.Media)
             {
                 if (action is null || !ObsOutcomeRule.MediaActions.Contains(action.Action))
@@ -210,7 +216,8 @@ public sealed record Config(
 /// replay folder (or an absolute path), filled like a rule's text, "" for the replay folder.
 /// <see cref="DeleteReplaysAfterExport"/>: after the video is built, its replays go to the Recycle Bin.
 /// <see cref="Outcomes"/>: what happens with each medium at the end of a Match, by condition (<see cref="ObsOutcomeRule.Conditions"/>);
-/// <see cref="KillThreshold"/> is the least Kills of the <c>kills</c> condition.
+/// <see cref="KillThreshold"/> is the least Kills of the <c>kills</c> condition, <see cref="KillThresholdRedsec"/> and
+/// <see cref="KillThresholdMultiplayer"/> the least Kills of it per game (unset: <see cref="KillThreshold"/>).
 /// <see cref="VictorySeconds"/>: how long a Victory keeps recording after the end of its Match, before its Outcome runs.
 /// The members marked "legacy" are the settings of before (one Outcome object per condition, <c>save_replay</c> rules),
 /// computed from the new ones and written into them for legacy callers.</summary>
@@ -256,7 +263,32 @@ public sealed record ObsSettings
 
     public double ClipSeconds { get; init; } = 10;
     public string ReelFolder { get; init; } = "";
+
+    /// <summary>The least Kills of the <c>kills</c> condition of before, for games without their own
+    /// <see cref="KillThresholdRedsec"/>/<see cref="KillThresholdMultiplayer"/> and as the legacy default folder name.</summary>
     public int KillThreshold { get; init; } = 5;
+
+    int? killThresholdRedsec;
+    int? killThresholdMultiplayer;
+
+    /// <summary>The least Kills of the <c>kills</c> condition in a REDSEC Match. Unset (a config of before, which only has
+    /// <see cref="KillThreshold"/>): <see cref="KillThreshold"/>.</summary>
+    public int KillThresholdRedsec
+    {
+        get => killThresholdRedsec ?? KillThreshold;
+        init => killThresholdRedsec = value;
+    }
+
+    /// <summary>The least Kills of the <c>kills</c> condition in a multiplayer Match. Unset: <see cref="KillThreshold"/>.</summary>
+    public int KillThresholdMultiplayer
+    {
+        get => killThresholdMultiplayer ?? KillThreshold;
+        init => killThresholdMultiplayer = value;
+    }
+
+    internal bool KillThresholdRedsecSet => killThresholdRedsec is not null;
+    internal bool KillThresholdMultiplayerSet => killThresholdMultiplayer is not null;
+
     public int VictorySeconds { get; init; } = 15;
 
     public ObsMedia Recording { get; init => field = value ?? new(); } = new();
@@ -425,8 +457,9 @@ public sealed record ObsSettings
 
     internal const string SupersededMatchReason = "next_match_started";
 
-    /// <summary>The Outcome of a <c>match_ended</c>. No end takes precedence, then the lowest priority among matching
-    /// victory, defeat and kills rules. Otherwise is the fallback.</summary>
+    /// <summary>The Outcome of a <c>match_ended</c>. No end takes precedence, then the lowest priority among the rules of this game
+    /// (or <c>both</c>) whose condition fits: victory, defeat, kills (with the game's own threshold) or full_match (any recognized end).
+    /// Otherwise is the fallback.</summary>
     public ObsOutcomeRule OutcomeOf(GameEvent ended)
     {
         var result = ended.Data.GetValueOrDefault("result");
@@ -434,15 +467,23 @@ public sealed record ObsSettings
         if (reason is "game_exited" or "stopped" or SupersededMatchReason || reason == "hud_lost" && result == "unknown")
             return OutcomeRule("no_end")!;
 
-        var enoughKills = int.TryParse(ended.Data.GetValueOrDefault("kills"), out var kills) && kills >= KillThreshold;
-        return Outcomes.Where(o => o.Condition switch
+        var game = ended.Data.GetValueOrDefault("game");
+        var threshold = game switch { "redsec" => KillThresholdRedsec, "multiplayer" => KillThresholdMultiplayer, _ => KillThreshold };
+        var enoughKills = int.TryParse(ended.Data.GetValueOrDefault("kills"), out var kills) && kills >= threshold;
+        return Outcomes.Where(o => o is not null && AppliesToGame(o.Game, game) && o.Condition switch
         {
             "victory" => result == "victory",
             "defeat" => result == "defeat",
             "kills" => enoughKills,
+            "full_match" => true,
             _ => false,
         }).MinBy(o => o.Priority) ?? OutcomeRule("otherwise")!;
     }
+
+    /// <summary>A rule of game <paramref name="ruleGame"/> runs for a Match of <paramref name="matchGame"/> when either game is
+    /// <c>both</c> (or missing) or they are the same game.</summary>
+    static bool AppliesToGame(string ruleGame, string? matchGame) =>
+        ruleGame is "both" or "" || matchGame is null or "" || ruleGame == matchGame;
 
     // The highlight is generated at match end, so the delete outcome skips its creation.
     internal bool BuildsHighlight(ObsOutcomeRule outcome) => Highlight.Enabled && outcome.Highlight.Action != "delete";
@@ -479,13 +520,18 @@ public sealed record ObsMediaAction(string Action = "keep", string Folder = "",
 /// With a <see cref="Shortcut"/> (like <c>Ctrl+Alt+F9</c>), OBS ends the recording itself: MatchPulse presses the shortcut and keeps the
 /// recording; replays and the highlight video still get their actions.
 /// <see cref="ObsEndsRecording"/>: OBS ends the recording also without a shortcut (an Outcome of before with handler <c>obs</c> and no shortcut);
-/// only written when set. <c>no_end</c> takes precedence when the Match is interrupted or a new Match starts before an end arrives.</summary>
+/// only written when set. <c>no_end</c> takes precedence when the Match is interrupted or a new Match starts before an end arrives.
+/// <see cref="Game"/>: the games (REDSEC, multiplayer or both) this rule runs for. <c>full_match</c> fits every recognized end of its games.</summary>
 public sealed record ObsOutcomeRule(string Condition, int Priority, ObsMediaAction? Recording = null, ObsMediaAction? Replays = null,
     ObsMediaAction? Highlight = null, string Shortcut = "",
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ObsEndsRecording = false)
 {
-    public static readonly string[] Conditions = ["victory", "kills", "defeat", "otherwise", "no_end"];
+    public static readonly string[] Conditions = ["victory", "kills", "full_match", "defeat", "otherwise", "no_end"];
     public static readonly string[] MediaActions = ["keep", "move", "delete"];
+
+    /// <summary>The games this rule runs for: <c>redsec</c>, <c>multiplayer</c> or <c>both</c> (the default, also for a rule of before
+    /// without this key). A rule of one game never runs for the other.</summary>
+    public string Game { get; init => field = string.IsNullOrWhiteSpace(value) ? "both" : value; } = "both";
 
     /// <summary>All conditions in their default order, keeping every medium.</summary>
     public static readonly IReadOnlyList<ObsOutcomeRule> Defaults = [.. Conditions.Select(c => new ObsOutcomeRule(c, DefaultPriority(c)))];
