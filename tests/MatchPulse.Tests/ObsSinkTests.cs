@@ -178,8 +178,12 @@ public sealed class ObsSinkTests : IDisposable
         Assert.Equal(["a.mkv", "b.mkv"], files.Where(f => !f.StartsWith("Highlights")));
     }
 
-    [Fact]
-    public async Task All_replays_stay_when_one_in_the_group_is_locked_before_the_first_delete()
+    [Theory]
+    // b.mkv stays open while the check runs: either a program still writing it (shares nothing) or one that lets others
+    // read it but not delete it (FileShare.Read). Either way the group check must stop before the first delete.
+    [InlineData(FileAccess.ReadWrite, FileShare.None)]
+    [InlineData(FileAccess.Read, FileShare.Read)]
+    public async Task All_replays_stay_when_one_in_the_group_is_locked_before_the_first_delete(FileAccess access, FileShare share)
     {
         var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
         try
@@ -197,8 +201,7 @@ public sealed class ObsSinkTests : IDisposable
                 await sink.SendAsync(Event("kill", ++sequence), default);
             }
 
-            // b.mkv stays open like a program still writing it: the group check must stop before the first delete.
-            using (new FileStream(Path.Combine(folder, "b.mkv"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            using (new FileStream(Path.Combine(folder, "b.mkv"), FileMode.Open, access, share))
             {
                 await sink.SendAsync(Event("match_ended", ++sequence), default);
                 await sink.DisposeAsync();
