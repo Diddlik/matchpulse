@@ -310,6 +310,41 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Game_choice_and_per_game_kill_thresholds_go_to_the_UI_and_are_saved_from_it()
+    {
+        // A UI patch: the two kill thresholds and the game of one outcome row (a row the saved config does not have is added with a
+        // free priority, a row it has is patched by condition).
+        _hub.Receive("""
+            {"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"host":"localhost","port":4455,"password":"",
+            "killThresholdRedsec":7,"killThresholdMultiplayer":9,
+            "outcomes":[{"condition":"full_match","game":"redsec"}]},"rules":[]}}
+            """);
+
+        var saved = _config.Obs;
+        Assert.Equal((7, 9), (saved.KillThresholdRedsec, saved.KillThresholdMultiplayer));
+        Assert.Equal("redsec", saved.OutcomeRule("full_match")!.Game);
+
+        var config = ObsPlugin()["config"]!;
+        Assert.Equal((7, 9), ((int?)config["killThresholdRedsec"], (int?)config["killThresholdMultiplayer"]));
+        Assert.Equal("redsec", (string?)config["outcomes"]!.AsArray().First(o => (string?)o!["condition"] == "full_match")!["game"]);
+
+        // The rules-tab save of the kills row sends the whole plugin (editLegacyObs with legacyBase) including both thresholds: they stay.
+        var plugin = ObsPlugin().AsObject();
+        plugin.Remove("status");
+        plugin.Remove("lastError");
+        plugin["config"]!["killThresholdRedsec"] = 8;
+        _hub.Receive(new JsonObject { ["type"] = "savePlugin", ["payload"] = plugin.DeepClone(), ["editLegacyObs"] = true,
+            ["legacyBase"] = new JsonObject { ["config"] = new JsonObject { ["host"] = "localhost" } } }.ToJsonString());
+        Assert.Equal((8, 9), (_config.Obs.KillThresholdRedsec, _config.Obs.KillThresholdMultiplayer));
+
+        // A patch without the two keys keeps them, like every other key a patch leaves out.
+        _hub.Receive("""{"type":"savePlugin","payload":{"id":"obs","enabled":true,"config":{"killThreshold":6},"rules":[]}}""");
+        config = ObsPlugin()["config"]!;
+        Assert.Equal((6, 8, 9), ((int?)config["killThreshold"], (int?)config["killThresholdRedsec"], (int?)config["killThresholdMultiplayer"]));
+        Assert.Equal("redsec", (string?)config["outcomes"]!.AsArray().First(o => (string?)o!["condition"] == "full_match")!["game"]);
+    }
+
+    [Fact]
     public void Old_settings_window_changing_a_legacy_key_keeps_what_only_the_new_schema_says()
     {
         _config = _config with { Obs = new ObsSettings() with { Outcomes = new ObsSettings().WithOutcome(new("defeat", 4, new("delete"))) } };
