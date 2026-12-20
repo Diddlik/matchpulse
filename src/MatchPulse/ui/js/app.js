@@ -25,8 +25,11 @@
   // Outcome-Matrix: label of a condition, priority sort key (rows without a priority go last) and the conflict banner.
   const obsCondKey = (cond) => ({ victory: 'obs_rec_victory', kills: 'obs_rec_kills', otherwise: 'obs_rec_otherwise', defeat: 'obs_out_defeat', full_match: 'obs_out_full_match', no_end: 'obs_out_no_end' }[cond] || cond);
   const obsPri = (c, cond) => { const o = obsOutcomeOf(c, cond); return o && o.priority != null ? o.priority : 99; };
+  // Conflict banner: short text in the list, the full explanation as a tooltip.
   const obsConflictBanner = () => S.obsConflict ? `
-    <div class="notice warn row-flex" role="alert">${WARN_ICON}<span class="small">${esc(t('obs_conflict', { n: t(obsCondKey(S.obsConflict)) }))}</span></div>` : '';
+    <div class="notice warn row-flex" role="alert" title="${esc(t('obs_conflict', { n: t(obsCondKey(S.obsConflict)) }))}">${WARN_ICON}<span class="small">${esc(t('obs_conflict_short', { n: t(obsCondKey(S.obsConflict)) }))}</span></div>` : '';
+  // Small (i) icon whose tooltip (title) carries the long help text of a setting.
+  const infoTip = (key) => `<span role="img" title="${esc(t(key))}" aria-label="${esc(t(key))}" style="display:inline-flex;color:var(--muted);cursor:help"><svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 11v5.5M12 7.6v.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>`;
   // One of the three action buttons of a medium; a click saves only that medium (ACT.obsMediaAction → saveObsMedia).
   const obsActionSeg = (cond, medium, action) => `<div class="segmented" role="group" aria-label="${esc(t(obsCondKey(cond)) + ' · ' + t(OBS_MEDIA.find((m) => m[0] === medium)[1]))}">${['keep', 'move', 'delete'].map((a) =>
     `<button type="button" aria-pressed="${a === action}" data-act="obsMediaAction" data-arg="${cond}|${medium}|${a}">${esc(t('obs_rec_' + a))}</button>`).join('')}</div>`;
@@ -45,7 +48,18 @@
         ${killN != null ? `<label class="row-flex small muted" style="gap:6px;flex-wrap:nowrap">${esc(t(game === 'redsec' ? 'obs_rec_n_redsec' : 'obs_rec_n_multiplayer'))}
           <input class="input num" type="number" min="1" max="99" step="1" style="width:70px" value="${killN}" data-change="${game === 'redsec' ? 'obsKillRedsec' : 'obsKillMultiplayer'}"></label>` : ''}
         ${x.shortcut ? `<span class="small muted">${esc(t('obs_rec_shortcut'))}: <span class="mono">${esc(x.shortcut)}</span></span>` : ''}
+        <button type="button" class="icon-btn" style="width:30px;height:30px" aria-expanded="${S.obsShortcutCond === cond}" aria-label="${esc(t('obs_shortcut_edit'))} – ${esc(t(obsCondKey(cond)))}" data-act="obsShortcutOpen" data-arg="${cond}">${icon('gear', 15)}</button>
       </div>
+      ${S.obsShortcutCond === cond ? `
+      <div class="stack-s" data-obs-pop style="gap:6px;padding:8px 10px;border:1px dashed var(--border);border-radius:8px;background:var(--surface2)">
+        <div class="row-flex" style="gap:8px;flex-wrap:wrap">
+          <input id="sc-${cond}" class="input mono" type="text" readonly style="width:170px;text-align:center" placeholder="–" aria-label="${esc(t('obs_rec_shortcut'))}" value="${esc(x.shortcut || '')}" data-shortcut="${cond}">
+          <span class="small muted">${esc(t('obs_shortcut_hint'))}</span>
+          <span style="flex:1"></span>
+          <button type="button" class="icon-btn" style="width:30px;height:30px" aria-label="${esc(t('cancel'))}" data-act="obsShortcutOpen" data-arg="${cond}">${X_ICON}</button>
+        </div>
+        ${obsMediaOf(c, cond, 'recording').action !== 'keep' ? `<span class="small" style="color:var(--warn)">${esc(t('obs_shortcut_keep'))}</span>` : ''}
+      </div>` : ''}
       <div class="stack-s" style="gap:6px">
         ${OBS_MEDIA.map(([m, key]) => { const med = obsMediaOf(c, cond, m); return `
         <div class="row-flex" style="gap:10px;flex-wrap:wrap">
@@ -55,6 +69,17 @@
         </div>`; }).join('')}
       </div>
     </div>`;
+  };
+  // Aborted Match (no_end): a simple Keep/Delete choice under a game's outcome matrix. Its state mirrors the no_end
+  // row's three media (all 'delete' → Delete, otherwise Keep); a click patches all three at once (ACT.obsNoEnd).
+  const obsNoEndRow = (c) => {
+    const cur = OBS_MEDIA.every(([m]) => obsMediaOf(c, 'no_end', m).action === 'delete') ? 'delete' : 'keep';
+    return `
+      <div class="row-flex" style="gap:10px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--border)">
+        <strong style="flex:1 1 220px">${esc(t('obs_no_end_label'))}</strong>
+        <div class="segmented" role="group" aria-label="${esc(t('obs_no_end_label'))}">${['keep', 'delete'].map((a) =>
+          `<button type="button" aria-pressed="${a === cur}" data-act="obsNoEnd" data-arg="${a}">${esc(t('obs_rec_' + a))}</button>`).join('')}</div>
+      </div>`;
   };
   const lang = () => (S.settings && S.settings.uiLanguage) || 'de';
   const t = (k, vars) => {
@@ -90,7 +115,8 @@
     hue: 'M12 2v2M4.9 4.9l1.4 1.4M2 12h2M19.1 4.9l-1.4 1.4M22 12h-2M9 20h6M10 23h4M12 7a5 5 0 0 0-3 9c.6.5 1 1 1 2h4c0-1 .4-1.5 1-2a5 5 0 0 0-3-9z',
     sound: 'M4 9h4l5-4v14l-5-4H4zM16.5 9a4 4 0 0 1 0 6',
     overlay: 'M3 5h18v14H3zM6 8h5v3H6zM14 15h4',
-    matchnote: 'M2 4h20v13H2zM8 21h8M12 17v4M13 7h6v4h-6z'
+    matchnote: 'M2 4h20v13H2zM8 21h8M12 17v4M13 7h6v4h-6z',
+    gear: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1'
   };
   const icon = (name, size) => `<svg width="${size || 18}" height="${size || 18}" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   const X_ICON = '<svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1.4"/></svg>';
@@ -108,7 +134,7 @@
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
     autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'redsec', obsConflict: '', devSel: {}, newApp: '', liveIdx: -1, toast: '',
-    livePreview: false, preview: null, ffmpeg: null
+    livePreview: false, preview: null, ffmpeg: null, obsShortcutCond: null, obsAdvancedOpen: null
   };
 
   // ---------- Abgeleitete Werte ----------
@@ -398,6 +424,7 @@
               <div class="stack-s" style="gap:10px;padding-top:8px;border-top:1px solid var(--border)">
                 <div class="row-flex" style="gap:10px;flex-wrap:wrap"><h3 class="grow">${esc(t('obs_rec_outcomes'))}</h3><span class="small muted">${esc(t('obs_matrix_hint'))}</span></div>
                 ${conds.map((cond, i) => obsMatrixRow(c, cond, i + 1, game)).join('')}
+                ${obsNoEndRow(c)}
               </div>
             </div>`; };
             return `
@@ -414,7 +441,16 @@
               </div>
               ${p.enabled && (p.status === 'error' || p.status === 'ruleFailed') ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(p.lastError || t('obs_err'))}</div>` : ''}
               <span class="small muted">${esc(t('obs_hint'))}</span>
-              <div class="stack-s" style="gap:6px;padding-top:8px;border-top:1px solid var(--border)">
+              ${(() => {
+                // Collapsible 'Advanced' block: replay triggers and highlight-video options stay out of the main
+                // flow. Closed by default, but open on its own while the tab's warning applies (reel on without
+                // trigger or ffmpeg); an explicit toggle of the user wins.
+                const reelWarn = c.highlightReel && (!triggers.length || (S.ffmpeg && !S.ffmpeg.found));
+                const advOpen = S.obsAdvancedOpen != null ? S.obsAdvancedOpen : reelWarn;
+                return `
+              <div class="stack-s" style="gap:8px;padding-top:8px;border-top:1px solid var(--border)">
+                <button type="button" class="btn s" style="align-self:flex-start" aria-expanded="${advOpen}" data-act="obsAdvancedToggle"><span aria-hidden="true">${advOpen ? '▾' : '▸'}</span> ${esc(t('obs_adv_toggle'))}${reelWarn && !advOpen ? `<span class="dot st-warn" role="img" aria-label="${esc(t('obs_tab_warn'))}"></span>` : ''}</button>
+                ${advOpen ? `
                 <div class="row-flex"><h3 class="grow">${esc(t('obs_triggers'))}</h3><button type="button" class="btn s" data-act="addReplayTrigger">${esc(t('obs_triggers_add'))}</button></div>
                 ${triggers.length ? triggers.map((r) => `
                 <div class="rule">
@@ -427,22 +463,22 @@
                   <button type="button" class="icon-btn" aria-label="${esc(t('pl_remove_rule'))}" data-act="removeRule" data-arg="${esc(r.id)}" style="margin-left:auto">${X_ICON}</button>
                 </div>`).join('') : `<p class="small muted">${esc(t('obs_triggers_none'))}</p>`}
                 ${c.highlightReel && !triggers.length ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('obs_reel_norule'))}</span></div>` : ''}
-              </div>
-              <div class="stack-s" style="gap:8px;padding-top:8px;border-top:1px solid var(--border)">
-                <h3>${esc(t('obs_reel'))}</h3>
-                <div class="row-flex" style="gap:16px">
-                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
-                  <label class="row-flex small muted" style="gap:6px">${esc(t('obs_reel_secs'))}<input class="input num" type="number" min="3" max="60" step="1" style="width:70px" value="${c.clipSeconds}" data-change="obsClip">s</label>
-                  <label class="field" style="flex:1 1 220px"><span>${esc(t('obs_reel_folder'))}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(c.reelFolder || '')}" data-change="obsReelFolder"></label>
-                </div>
-                ${c.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span><button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>${S.ffmpeg.error && !S.ffmpeg.installing
-                  ? `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>` : ''}</div>` : ''}
-                <span class="small muted">${esc(t('obs_reel_d'))}</span>
-              </div>
+                <div class="stack-s" style="gap:8px;padding-top:8px;border-top:1px solid var(--border)">
+                  <div class="row-flex" style="gap:6px"><h3>${esc(t('obs_reel'))}</h3>${infoTip('obs_reel_d')}</div>
+                  <div class="row-flex" style="gap:16px;flex-wrap:wrap">
+                    <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.highlightReel ? 'checked' : ''} data-change="obsReel"><span>${esc(t('obs_reel_on'))}</span></label>
+                    <label class="row-flex small muted" style="gap:6px">${esc(t('obs_reel_secs'))}<input class="input num" type="number" min="3" max="60" step="1" style="width:70px" value="${c.clipSeconds}" data-change="obsClip">s</label>
+                    <label class="field" style="flex:1 1 220px"><span class="row-flex" style="gap:4px">${esc(t('obs_reel_folder_l'))}${infoTip('obs_reel_folder')}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(c.reelFolder || '')}" data-change="obsReelFolder"></label>
+                  </div>
+                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.deleteReplaysAfterExport ? 'checked' : ''} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
+                  ${c.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span><button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>${S.ffmpeg.error && !S.ffmpeg.installing
+                    ? `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>` : ''}</div>` : ''}
+                </div>` : ''}
+              </div>`; })()}
               <div class="stack-s" style="gap:10px;padding-top:8px;border-top:1px solid var(--border)">
                 <div class="row-flex" style="gap:10px;flex-wrap:wrap"><h3 class="grow">${esc(t('obs_matrix_advanced'))}</h3><span class="small muted">${esc(t('obs_matrix_hint'))}</span></div>
                 ${obsConflictBanner()}
-                ${['defeat', 'full_match', 'no_end'].map((cond, i) => obsMatrixRow(c, cond, i + 1, null)).join('')}
+                ${['defeat', 'full_match'].map((cond, i) => obsMatrixRow(c, cond, i + 1, null)).join('')}
               </div>
             </div>` : gamePanel(tab)}`; })() : p.id === 'overlay' ? `
             <div class="stack" style="gap:12px">
@@ -777,6 +813,35 @@
     S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
     B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, [medium]: change }] } });
   };
+  // Aborted Match (no_end): one patch sets the action of all three media of the no_end row. The same conflict check
+  // as saveObsMedia runs first; on a conflict a toast is shown and the plugin stays as it is.
+  const saveObsNoEnd = (action) => {
+    const p = clone(S.plugins.find((x) => x.id === 'obs'));
+    const c = p.config;
+    if (!Array.isArray(c.outcomes)) c.outcomes = [];
+    let x = obsOutcomeOf(c, 'no_end');
+    if (!x) { x = { condition: 'no_end' }; c.outcomes.push(x); }
+    const next = { ...x };
+    OBS_MEDIA.forEach(([m]) => { next[m] = { action: 'keep', folder: '', ...(x[m] || {}), action }; });
+    const conf = obsReelConflict(Object.assign({}, c, { outcomes: c.outcomes.map((o) => (o === x ? next : o)) }));
+    if (conf) { S.obsConflict = conf.condition; toast(t('obs_conflict_blocked')); return; }
+    S.obsConflict = '';
+    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
+    B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: 'no_end', recording: { action }, replays: { action }, highlight: { action } }] } });
+  };
+  // Shortcut of one outcome row: a patch { condition, shortcut }. The service rejects a shortcut whose recording is
+  // not kept, so a new combination is refused there (clearing with '' stays allowed) and only a hint is shown.
+  const saveObsShortcut = (cond, value) => {
+    const p = clone(S.plugins.find((x) => x.id === 'obs'));
+    const c = p.config;
+    if (!Array.isArray(c.outcomes)) c.outcomes = [];
+    let x = obsOutcomeOf(c, cond);
+    if (!x) { x = { condition: cond }; c.outcomes.push(x); }
+    if (value && obsMediaOf(c, cond, 'recording').action !== 'keep') { toast(t('obs_shortcut_keep')); return; }
+    x.shortcut = value;
+    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
+    B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, shortcut: value }] } });
+  };
   // Kill threshold of one game: always a fixed number from 1 to 99 (an empty field becomes 5, as before).
   const obsKillN = (v) => isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v))));
   // Post-roll seconds of one game: 0-120, an empty field becomes 15 (as before).
@@ -840,6 +905,22 @@
     },
     plugSel: (id) => { S.plugSel = id; },
     obsTab: (id) => { S.obsTab = id; S.obsConflict = ''; },
+    // Keep/Delete choice for aborted matches (no_end) under a game's matrix: one patch for all three media.
+    obsNoEnd: (action) => {
+      const c0 = S.plugins.find((x) => x.id === 'obs').config;
+      const cur = OBS_MEDIA.every(([m]) => obsMediaOf(c0, 'no_end', m).action === 'delete') ? 'delete' : 'keep';
+      if (action === cur) return;
+      saveObsNoEnd(action);
+    },
+    // ⚙️ popover of one outcome row: the button toggles the row's shortcut editor (one row open at a time).
+    obsShortcutOpen: (cond) => { S.obsShortcutCond = S.obsShortcutCond === cond ? null : cond; },
+    // Collapsible 'Advanced' block of the connection tab; its default follows the tab's warning until the user toggles.
+    obsAdvancedToggle: () => {
+      const p = S.plugins.find((x) => x.id === 'obs'); if (!p) return;
+      const c = p.config;
+      const reelWarn = c.highlightReel && (!((p.rules || []).some((r) => r.action === 'save_replay')) || (S.ffmpeg && !S.ffmpeg.found));
+      S.obsAdvancedOpen = !((S.obsAdvancedOpen != null) ? S.obsAdvancedOpen : reelWarn);
+    },
     // Three-state action button of one outcome medium (arg "condition|medium|action"): saves only that medium via
     // saveObsMedia (conflict check and patch as before); a click on the already-set action changes nothing.
     obsMediaAction: (arg) => {
@@ -971,7 +1052,11 @@
   };
 
   document.addEventListener('click', (e) => {
-    const el = e.target.closest('[data-act]'); if (!el || el.disabled) return;
+    const el = e.target.closest('[data-act]');
+    // A click outside the ⚙️ shortcut editor closes it (the ⚙️ buttons toggle it themselves; clicks inside
+    // the editor, e.g. on its input, keep it open).
+    if (S.obsShortcutCond && !(el && el.dataset.act === 'obsShortcutOpen') && !e.target.closest('[data-obs-pop]')) S.obsShortcutCond = null;
+    if (!el || el.disabled) return;
     const fn = ACT[el.dataset.act]; if (!fn) return;
     fn(el.dataset.arg, el); render();
   });
@@ -994,10 +1079,12 @@
   };
   document.addEventListener('keydown', (e) => {
     const out = e.target.dataset && e.target.dataset.shortcut;
+    if (e.key === 'Escape' && S.obsShortcutCond) { S.obsShortcutCond = null; render(); return; }
     if (e.target.id === 'hk' || out) {
       if (e.key === 'Escape' || e.key === 'Tab') return;
       e.preventDefault();
-      const set = (v) => { if (out) editPlug((p) => { const x = obsOutcomeOf(p.config, out); if (x) x.shortcut = v; }, 'obs'); else setDraft('toggleHotkey', v); render(); };
+      // Outcome rows save their shortcut as a patch (saveObsShortcut); the main hotkey field stays a draft value.
+      const set = (v) => { if (out) saveObsShortcut(out, v); else setDraft('toggleHotkey', v); render(); };
       if (e.key === 'Backspace' || e.key === 'Delete') { set(''); return; }
       const key = hotkeyName(e);
       const mods = [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Win'].filter(Boolean);
