@@ -103,7 +103,7 @@ static class Program
             .. config.Webhooks.Select(url => new WebhookSink(http, url)),
             .. config.Scripts.Select(command => new ScriptSink(command, TimeSpan.FromSeconds(10))),
             .. config.Obs is { Enabled: true } obs && (recording is not null || obs.Rules.Count > 0 || obs.Recording.Enabled
-                || obs.Outcomes.Any(o => o.Shortcut != "")) ? [new ObsSink(obs, later, log, recording: recording)] : Array.Empty<IEventSink>(),
+                || obs.Outcomes.Concat(obs.ModeOutcomes).Any(o => o.Shortcut != "")) ? [new ObsSink(obs, later, log, recording: recording)] : Array.Empty<IEventSink>(),
             .. config.Mqtt.Enabled ? [new MqttSink(config.Mqtt, config.HomeAssistant, later)] : Array.Empty<IEventSink>(),
             .. config.Wled.Enabled ? config.Wled.Devices.Where(d => d.Rules.Count > 0 && d.Host.Trim() != "").Select(d => new WledSink(http, d, later)) : [],
             .. config.Hue.Enabled ? config.Hue.Bridges.Where(b => b.Rules.Count > 0 && b.Host.Trim() != "" && b.AppKey != "").Select(b => new HueSink(http, b, later)) : [],

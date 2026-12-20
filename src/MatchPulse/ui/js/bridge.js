@@ -52,15 +52,16 @@
       if (p.config) {
         const config = Object.assign({}, base.config);
         Object.keys(p.config).forEach((k) => {
-          if (k === 'outcomes' && Array.isArray(base.config.outcomes)) {
-            const merged = base.config.outcomes.map((o) => {
-              const n = p.config.outcomes.find((x) => x.condition === o.condition);
+          if ((k === 'outcomes' || k === 'modeOutcomes') && Array.isArray(base.config[k])) {
+            const same = (a, b) => a.condition === b.condition && (k === 'outcomes' || a.game === b.game);
+            const merged = base.config[k].map((o) => {
+              const n = p.config[k].find((x) => same(x, o));
               if (!n) return o;
               const m = Object.assign({}, o, n);
               ['recording', 'replays', 'highlight'].forEach((medium) => { if (n[medium]) m[medium] = Object.assign({}, o[medium], n[medium]); });
               return m;
             });
-            p.config.outcomes.forEach((n) => { if (!base.config.outcomes.some((o) => o.condition === n.condition)) merged.push(n); });
+            p.config[k].forEach((n) => { if (!base.config[k].some((o) => same(o, n))) merged.push(n); });
             config.outcomes = merged;
           } else config[k] = p.config[k];
         });

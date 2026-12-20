@@ -30,14 +30,14 @@
       { id: 'obs', enabled: true, status: 'connected',
         config: { host: 'localhost', port: 4455, password: 'matchpulse', highlightReel: false, clipSeconds: 10, reelFolder: '', deleteReplaysAfterExport: false,
           recordMatches: true, recordGames: 'both', killThreshold: 5, killThresholdRedsec: 5, killThresholdMultiplayer: 8, victorySeconds: 15, victorySecondsRedsec: 15, victorySecondsMultiplayer: 15,
-          // Every medium of an Outcome has its own action and folder; game says which game the row runs for.
-          outcomes: [
-            { condition: 'victory', priority: 1, game: 'both', recording: { action: 'move', folder: 'Victory' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' },
-            { condition: 'kills', priority: 2, game: 'both', recording: { action: 'keep', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '', obsEndsRecording: true },
-            { condition: 'full_match', priority: 3, game: 'both', recording: { action: 'keep', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' },
-            { condition: 'defeat', priority: 4, game: 'both', recording: { action: 'keep', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' },
-            { condition: 'otherwise', priority: 5, game: 'both', recording: { action: 'delete', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' },
-            { condition: 'no_end', priority: 6, game: 'both', recording: { action: 'keep', folder: '' }, replays: { action: 'keep', folder: '' }, highlight: { action: 'keep', folder: '' }, shortcut: '' }] },
+          modeOutcomes: [
+            { condition: 'victory', game: 'redsec', recording: { action: 'move', folder: 'Victory' } },
+            { condition: 'kills', game: 'redsec' },
+            { condition: 'otherwise', game: 'redsec', recording: { action: 'delete' } },
+            { condition: 'no_end', game: 'redsec' },
+            { condition: 'kills', game: 'multiplayer' },
+            { condition: 'otherwise', game: 'multiplayer' },
+            { condition: 'no_end', game: 'multiplayer' }] },
         rules: [
           { id: 'r1', event: 'match_started', action: 'start_recording', param: '' },
           { id: 'r2', event: 'kill', action: 'save_replay', param: '' },

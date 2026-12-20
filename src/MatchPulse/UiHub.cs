@@ -922,9 +922,14 @@ public sealed class UiHub : IEventSink
                 ["lastError"] = _plugins["obs"].Error,
                 ["config"] = new JsonObject { ["host"] = obs.Host, ["port"] = obs.Port, ["password"] = obs.Password, ["clipSeconds"] = obs.ClipSeconds, ["reelFolder"] = obs.ReelFolder,
                     ["killThreshold"] = obs.KillThreshold, ["killThresholdRedsec"] = obs.KillThresholdRedsec, ["killThresholdMultiplayer"] = obs.KillThresholdMultiplayer, ["victorySeconds"] = obs.VictorySeconds,
+                    ["victorySecondsRedsec"] = obs.VictorySecondsRedsec, ["victorySecondsMultiplayer"] = obs.VictorySecondsMultiplayer,
                     ["recording"] = JsonSerializer.SerializeToNode(obs.Recording, ObsJson), ["replays"] = JsonSerializer.SerializeToNode(obs.Replays, ObsJson),
                     ["highlight"] = JsonSerializer.SerializeToNode(obs.Highlight, ObsJson), ["outcomes"] = JsonSerializer.SerializeToNode(obs.Outcomes, ObsJson),
+                    ["modeOutcomes"] = JsonSerializer.SerializeToNode(new[] { "redsec", "multiplayer" }
+                        .SelectMany(game => ObsSettings.ConditionsFor(game).Select(condition => obs.ModeOutcome(game, condition))), ObsJson),
                     ["replayTriggers"] = JsonSerializer.SerializeToNode(obs.ReplayTriggers, ObsJson), ["deleteReplaysAfterExport"] = obs.DeleteReplaysAfterExport,
+                    ["deleteReplaysAfterExportRedsec"] = obs.CleansUpExport("redsec"),
+                    ["deleteReplaysAfterExportMultiplayer"] = obs.CleansUpExport("multiplayer"),
                     ["ruleOrder"] = JsonSerializer.SerializeToNode(obs.RuleOrder, ObsJson),
                     // Legacy controls still edit these values in the settings window.
                     ["highlightReel"] = obs.HighlightReel, ["deleteReplays"] = obs.DeleteReplays, ["recordMatches"] = obs.RecordMatches, ["recordGames"] = obs.RecordGames,
@@ -976,6 +981,12 @@ public sealed class UiHub : IEventSink
         else if (current.KillThresholdRedsecSet) obs["killThresholdRedsec"] = current.KillThresholdRedsec;
         if (Has("killThresholdMultiplayer")) obs["killThresholdMultiplayer"] = (int?)c["killThresholdMultiplayer"] ?? current.KillThresholdMultiplayer;
         else if (current.KillThresholdMultiplayerSet) obs["killThresholdMultiplayer"] = current.KillThresholdMultiplayer;
+        if (Has("victorySecondsRedsec") && (bool?)p["editLegacyObs"] != true)
+            obs["victorySecondsRedsec"] = (int?)c["victorySecondsRedsec"] ?? current.VictorySecondsRedsec;
+        else if (current.VictorySecondsRedsecSet) obs["victorySecondsRedsec"] = current.VictorySecondsRedsec;
+        if (Has("victorySecondsMultiplayer") && (bool?)p["editLegacyObs"] != true)
+            obs["victorySecondsMultiplayer"] = (int?)c["victorySecondsMultiplayer"] ?? current.VictorySecondsMultiplayer;
+        else if (current.VictorySecondsMultiplayerSet) obs["victorySecondsMultiplayer"] = current.VictorySecondsMultiplayer;
         foreach (var key in ObsKeys.Concat(ObsMigration.LegacyKeys))
             if (c[key] is { } value)
                 obs[key] = (key, saved[key], value) switch
@@ -986,6 +997,23 @@ public sealed class UiHub : IEventSink
                 };
         // A rules list from the legacy editor includes the replay triggers.
         var editLegacy = (bool?)p["editLegacyObs"] == true;
+        if (!editLegacy && !Has("outcomes") && c["modeOutcomes"] is JsonArray modePatch)
+        {
+            var stored = current.ModeOutcomes.ToList();
+            foreach (var row in modePatch.OfType<JsonObject>())
+            {
+                var game = (string?)row["game"];
+                var condition = (string?)row["condition"];
+                if (game is not ("redsec" or "multiplayer") || condition is null || !ObsSettings.ConditionsFor(game).Contains(condition))
+                    throw new InvalidDataException("An OBS mode outcome has an invalid game or condition.");
+                if (!stored.Any(o => o.Game == game && o.Condition == condition))
+                    stored.Add(current.ModeOutcome(game, condition));
+            }
+            obs["modeOutcomes"] = MergeOutcomes(JsonSerializer.SerializeToNode(stored, ObsJson)!.AsArray(), modePatch, byMode: true);
+        }
+        else obs["modeOutcomes"] = saved["modeOutcomes"]?.DeepClone();
+        foreach (var key in new[] { "deleteReplaysAfterExportRedsec", "deleteReplaysAfterExportMultiplayer" })
+            obs[key] = (editLegacy || Has("outcomes") ? saved[key] : c[key] ?? saved[key])?.DeepClone();
         var legacyRules = p["rules"] is JsonArray sent && (editLegacy || ObsMigration.HasReplayRules(sent)
             || !Has("replayTriggers") && ObsMigration.LegacyKeys.Any(Has));
         foreach (var key in ObsKeys.Where(k => !obs.ContainsKey(k)))
@@ -1038,18 +1066,18 @@ public sealed class UiHub : IEventSink
 
     /// <summary>The saved outcomes with the sent ones merged in by condition (new conditions are added): scalars key by key, each medium's
     /// action and folder separately. A new action without its own <c>inheritExportCleanup</c> does not inherit the export cleanup.</summary>
-    static JsonArray MergeOutcomes(JsonArray saved, JsonArray patch)
+    static JsonArray MergeOutcomes(JsonArray saved, JsonArray patch, bool byMode = false)
     {
         static string? Condition(JsonNode? o) => o is JsonObject obj && obj["condition"] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
-        // Merging by condition would let a second entry replace the first before Validate could see both: reject it here.
-        if (patch.Select(Condition).OfType<string>().GroupBy(c => c).FirstOrDefault(g => g.Count() > 1) is { } twice)
-            throw new InvalidDataException($"there is more than one OBS outcome '{twice.Key}'.");
+        (string? Condition, string? Game) Key(JsonNode? o) => (Condition(o), byMode && o is JsonObject obj ? (string?)obj["game"] : null);
+        if (patch.Select(Key).Where(key => key.Condition is not null).GroupBy(key => key).FirstOrDefault(g => g.Count() > 1) is { } twice)
+            throw new InvalidDataException($"there is more than one OBS outcome '{twice.Key.Condition}'.");
         var merged = new JsonArray([.. saved.Select(o => o?.DeepClone())]);
         var withoutPriority = new List<(JsonObject Outcome, string Condition)>();
         foreach (var outcome in patch)
         {
             if (outcome is not JsonObject sent || Condition(sent) is not { } condition
-                || merged.FirstOrDefault(o => Condition(o) == condition) is not JsonObject target)
+                || merged.FirstOrDefault(o => Key(o) == Key(sent)) is not JsonObject target)
             {
                 var added = outcome?.DeepClone();
                 // A medium patch for an outcome not saved yet (e.g. victory) has no priority: it gets a free one.

@@ -19,14 +19,18 @@ public sealed class ObsSinkTests : IDisposable
 
     // 127.0.0.1, not localhost: the fake listens on IPv4 only, and a client trying ::1 first could lose time.
     // save_replay rules turn the replay medium on, as a legacy config file with them is read (ObsMigration).
-    // The tests configure the Outcomes of before: the new full_match outcome of the defaults (which keeps everything)
-    // would run instead of the outcome under test, so it is left out here.
+    // Legacy fixtures omit full_match unless they exercise migration from the old catch-all rule.
     ObsSettings Settings(string password = "secret", params ObsRule[] rules) =>
         (new ObsSettings(true, "127.0.0.1", _obs.Port, password, rules) with { Replays = new(rules.Any(r => r.Action == "save_replay")) })
             with { Outcomes = [.. new ObsSettings().Outcomes.Where(o => o?.Condition != "full_match")] };
 
     static GameEvent Event(string type, int sequence = 1) =>
-        new(type, "m1", sequence, Start, type == "kill" ? new Dictionary<string, string> { ["kills"] = (sequence - 1).ToString() } : new Dictionary<string, string>());
+        new(type, "m1", sequence, Start, type switch
+        {
+            "kill" => new Dictionary<string, string> { ["kills"] = (sequence - 1).ToString() },
+            "match_ended" => new Dictionary<string, string> { ["game"] = "multiplayer", ["reason"] = "end_screen" },
+            _ => new Dictionary<string, string>(),
+        });
 
     static async Task Until(Func<bool> condition)
     {
@@ -377,7 +381,7 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
-    public async Task Replays_saved_while_replay_handling_was_off_are_deleted_by_a_no_end_rule_turned_on_by_a_settings_save()
+    public async Task An_aborted_match_keeps_its_start_settings_across_a_settings_save()
     {
         var folder = Directory.CreateTempSubdirectory("mp-no-end-replays-off-");
         try
@@ -386,7 +390,7 @@ public sealed class ObsSinkTests : IDisposable
             var delayed = Path.Combine(folder.FullName, "delayed.mkv");
             foreach (var path in new[] { immediate, delayed }) File.WriteAllText(path, "");
 
-            // Before the save: no highlight video and no Outcome deletes replays, so nothing would use the clips.
+            // Both replay actions belong to the first match, whose initial outcome keeps them.
             var off = Settings("secret", new("r1", "kill", "save_replay"), new("r2", "knockdown", "save_replay", DelaySeconds: 0.1));
             Assert.False(off.Highlight.Enabled);
             Assert.DoesNotContain(off.Outcomes, o => o.Replays.Action == "delete");
@@ -413,8 +417,8 @@ public sealed class ObsSinkTests : IDisposable
             await before.DisposeAsync();
 
             Assert.Empty(errors);
-            Assert.Equal(["delayed.mkv", "immediate.mkv"], recycled.Order());
-            Assert.Empty(folder.GetFiles());
+            Assert.Empty(recycled);
+            Assert.Equal(["delayed.mkv", "immediate.mkv"], folder.GetFiles().Select(f => f.Name).Order());
         }
         finally { folder.Delete(true); }
     }
@@ -431,7 +435,7 @@ public sealed class ObsSinkTests : IDisposable
             File.WriteAllText(_obs.ReplayPath, "");
 
             var settings = Recording() with { Rules = [new("r1", "kill", "save_replay")], Replays = new(true) };
-            settings = settings with { Outcomes = settings.WithOutcome(new("defeat", 3, Recording: new("move", "Defeats"), Replays: new("delete"))) };
+            settings = settings with { Outcomes = settings.WithOutcome(new("otherwise", 4, Recording: new("move", "Defeats"), Replays: new("delete"))) };
             await using var sink = new ObsSink(settings, recycle: path => { File.Delete(path); return Task.CompletedTask; });
 
             await sink.SendAsync(Started("m1", "multiplayer"), default);
@@ -460,7 +464,7 @@ public sealed class ObsSinkTests : IDisposable
             var settings = Recording() with { Rules = [new("r1", "kill", "save_replay")], Replays = new(true), Highlight = new(true) };
             settings = settings with
             {
-                Outcomes = settings.WithOutcome(new("defeat", 3, Recording: new("move", "Rec"), Replays: new("move", "Clips"), Highlight: new("move", "Reels"))),
+                Outcomes = settings.WithOutcome(new("otherwise", 4, Recording: new("move", "Rec"), Replays: new("move", "Clips"), Highlight: new("move", "Reels"))),
             };
             var steps = new System.Collections.Concurrent.ConcurrentQueue<string>();
             var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
@@ -539,6 +543,43 @@ public sealed class ObsSinkTests : IDisposable
             Assert.Equal(deleted, recycled.Count);
             Assert.Equal(1 - deleted, folder.GetFiles("a.mkv").Length);
             Assert.Single(folder.GetFiles("Highlights*"));
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true, true, "")]
+    [InlineData(false, true, "Clips")]
+    [InlineData(true, false, "")]
+    public async Task The_modes_export_cleanup_overrides_move_only_after_a_successful_export(
+        bool cleanup, bool valid, string destination)
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-mode-export-");
+        try
+        {
+            var replay = _obs.ReplayPath = Path.Combine(folder.FullName, "a.mkv");
+            await ReplayAsync(replay, valid);
+            var settings = Settings("secret", new ObsRule("r1", "kill", "save_replay")) with
+            {
+                Highlight = new(true),
+                DeleteReplaysAfterExportRedsec = cleanup,
+                DeleteReplaysAfterExportMultiplayer = !cleanup,
+                ModeOutcomes = [new ObsOutcomeRule("otherwise", 4, Replays: new("move", "Clips")) { Game = "redsec" }],
+            };
+            var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            var recycled = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            await using var sink = new ObsSink(settings, (_, e) => { if (e is not null) errors.Enqueue(e); },
+                recycle: path => { recycled.Enqueue(path); File.Delete(path); return Task.CompletedTask; });
+
+            await sink.SendAsync(Started("m1", "redsec"), default);
+            await sink.SendAsync(Event("kill"), default);
+            await sink.SendAsync(Ended("m1", "redsec"), default);
+            await sink.DisposeAsync();
+
+            Assert.Equal(valid && cleanup ? [replay] : [], recycled);
+            Assert.Equal(!valid, File.Exists(replay));
+            Assert.Equal(destination.Length > 0, File.Exists(Path.Combine(folder.FullName, "Clips", "a.mkv")));
+            Assert.Equal(valid ? 0 : 1, errors.Count);
         }
         finally { folder.Delete(true); }
     }
@@ -1056,31 +1097,30 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
-    public async Task A_full_match_Outcome_of_one_game_moves_its_recording_only_for_that_game()
+    public async Task The_same_outcome_can_move_one_modes_recording_and_keep_the_other()
     {
         var settings = Recording() with
         {
-            Outcomes =
+            ModeOutcomes =
             [
-                new ObsOutcomeRule("full_match", 1, Recording: new("move", "Full")) { Game = "redsec" },
-                new("otherwise", 4),
-                new("no_end", 5),
+                new ObsOutcomeRule("otherwise", 4, Recording: new("move", "REDSEC")) { Game = "redsec" },
+                new ObsOutcomeRule("otherwise", 4) { Game = "multiplayer" },
             ],
         };
 
         var (redsec, _) = await RecordedMatchAsync(settings, Ended("m1", "redsec"));
         var (multiplayer, _) = await RecordedMatchAsync(settings, Ended("m2", "multiplayer"));
 
-        Assert.Equal(["Full/2026-11-23 20-00-00.mkv"], redsec);
+        Assert.Equal(["REDSEC/2026-11-23 20-00-00.mkv"], redsec);
         Assert.Equal(["2026-11-23 20-00-00.mkv"], multiplayer);
     }
 
     [Theory]
-    [InlineData("redsec", 5, false)]
+    [InlineData("redsec", 5, true)]
     [InlineData("redsec", 4, false)]
     [InlineData("multiplayer", 9, true)]
     [InlineData("multiplayer", 8, false)]
-    public async Task The_kills_Outcome_moves_multiplayer_recordings_that_meet_the_threshold(string game, int kills, bool moved)
+    public async Task The_kills_Outcome_moves_recordings_that_meet_the_modes_threshold(string game, int kills, bool moved)
     {
         var settings = Recording() with { KillThresholdRedsec = 5, KillThresholdMultiplayer = 9 };
         settings = settings with { Outcomes = [new("kills", 2, Recording: new("move", "Kills")), new("otherwise", 4), new("no_end", 5)] };

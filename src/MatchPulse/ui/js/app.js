@@ -12,23 +12,15 @@
   // ---------- Hilfen ----------
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const clone = (o) => JSON.parse(JSON.stringify(o));
-  // OBS Outcomes: every medium has its own action and folder (config.outcomes[condition].<medium>).
+  // Every mode outcome has an action and folder for each medium.
   const OBS_MEDIA = [['recording', 'obs_del_recording'], ['replays', 'obs_del_replays'], ['highlight', 'obs_del_highlight']];
-  const obsOutcomeOf = (c, cond) => (c.outcomes || []).find((x) => x.condition === cond);
+  const obsOutcomeOf = (c, cond) => (c.modeOutcomes || []).find((x) => x.game === S.obsTab && x.condition === cond);
   const obsMediaOf = (c, cond, medium) => { const x = obsOutcomeOf(c, cond); return (x && x[medium]) || { action: 'keep', folder: '' }; };
-  const obsMultiplayerKills = (c) => c.killThresholdMultiplayer ?? c.killThreshold;
-  const obsDefaultFolder = (c, cond) => ({ victory: 'Victory', kills: c.killThreshold + '+ Kills', otherwise: 'Other' }[cond] || cond);
-  // The service rejects deleteReplaysAfterExport while the highlight video is built and an Outcome keeps or moves its replays.
-  const obsReelConflict = (c) => (c.highlightReel && c.deleteReplaysAfterExport)
-    ? (c.outcomes || []).find((o) => (o.highlight ? o.highlight.action : 'keep') !== 'delete'
-      && o.replays && (o.replays.action === 'keep' || o.replays.action === 'move')) || null
-    : null;
-  // Outcome-Matrix: label of a condition, priority sort key (rows without a priority go last) and the conflict banner.
-  const obsCondKey = (cond) => ({ victory: 'obs_rec_victory', kills: 'obs_rec_kills', otherwise: 'obs_rec_otherwise', defeat: 'obs_out_defeat', full_match: 'obs_out_full_match', no_end: 'obs_out_no_end' }[cond] || cond);
-  const obsPri = (c, cond) => { const o = obsOutcomeOf(c, cond); return o && o.priority != null ? o.priority : 99; };
-  // Conflict banner: short text in the list, the full explanation as a tooltip.
-  const obsConflictBanner = () => S.obsConflict ? `
-    <div class="notice warn row-flex" role="alert" title="${esc(t('obs_conflict', { n: t(obsCondKey(S.obsConflict)) }))}">${WARN_ICON}<span class="small">${esc(t('obs_conflict_short', { n: t(obsCondKey(S.obsConflict)) }))}</span></div>` : '';
+  const obsKillKey = (game) => game === 'redsec' ? 'killThresholdRedsec' : 'killThresholdMultiplayer';
+  const obsCleanupKey = (game) => game === 'redsec' ? 'deleteReplaysAfterExportRedsec' : 'deleteReplaysAfterExportMultiplayer';
+  const obsKills = (c) => c[obsKillKey(S.obsTab)] ?? c.killThreshold;
+  const obsDefaultFolder = (c, cond) => ({ victory: 'Victory', kills: obsKills(c) + '+ Kills', otherwise: 'Other' }[cond] || cond);
+  const obsCondKey = (cond) => ({ victory: 'obs_rec_victory', kills: 'obs_rec_kills', otherwise: 'obs_rec_otherwise', no_end: 'obs_out_no_end' }[cond] || cond);
   // Small (i) icon whose tooltip (title) carries the long help text of a setting.
   const infoTip = (key) => `<span role="img" title="${esc(t(key))}" aria-label="${esc(t(key))}" style="display:inline-flex;color:var(--muted);cursor:help"><svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 11v5.5M12 7.6v.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>`;
   // One of the three action buttons of a medium; a click saves only that medium (ACT.obsMediaAction → saveObsMedia).
@@ -41,9 +33,8 @@
       <th scope="row">
         <div class="stack-s">
           <strong>${esc(t(obsCondKey(cond)))}</strong>
-          ${x.game === 'both' && cond !== 'kills' && cond !== 'victory' ? `<span class="small muted">${esc(t('obs_matrix_both'))}</span>` : ''}
           ${cond === 'kills' ? `<label class="row-flex small muted" style="gap:6px;flex-wrap:nowrap">${esc(t('obs_rec_n'))}
-            <input class="input num" type="number" min="1" max="99" step="1" style="width:64px" value="${obsMultiplayerKills(c)}" data-change="obsKillMultiplayer"></label>` : ''}
+            <input class="input num" type="number" min="1" max="99" step="1" style="width:64px" value="${obsKills(c)}" data-change="obsKillThreshold" data-id="${S.obsTab}"></label>` : ''}
           ${x.shortcut ? `<span class="small muted">${esc(t('obs_rec_shortcut'))}: <span class="mono">${esc(x.shortcut)}</span></span>` : ''}
         </div>
       </th>
@@ -132,7 +123,7 @@
     selEvent: null, evFilter: 'all', copied: false,
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
-    autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', obsConflict: '', devSel: {}, newApp: '', liveIdx: -1, toast: '',
+    autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', devSel: {}, newApp: '', liveIdx: -1, toast: '',
     livePreview: false, preview: null, ffmpeg: null, obsShortcutCond: null, obsReplayOpen: null
   };
 
@@ -412,22 +403,19 @@
             const reelWarn = c.highlightReel && (!triggers.length || (S.ffmpeg && !S.ffmpeg.found));
             const replayOpen = S.obsReplayOpen ?? reelWarn;
             const gamePanel = (game) => {
-              const conds = (game === 'redsec' ? ['victory', 'defeat', 'full_match'] : ['kills', 'defeat', 'full_match'])
-                .filter((cond) => { const o = obsOutcomeOf(c, cond); return !o || !o.game || o.game === game || o.game === 'both'; })
-                .sort((a, b) => obsPri(c, a) - obsPri(c, b));
+              const conds = game === 'redsec' ? ['victory', 'kills', 'otherwise'] : ['kills', 'otherwise'];
               return `
             <div class="stack" style="gap:12px">
               <div class="obs-mode-settings">
                 <label class="row-flex" style="gap:10px"><input class="check" type="checkbox" role="switch" ${gameOn(game) ? 'checked' : ''} data-change="obsToggleGame" data-id="${game}"><span>${esc(t('obs_rec_toggle'))}</span></label>
                 <label class="row-flex small muted" style="gap:8px">${esc(t(game === 'redsec' ? 'obs_after_redsec' : 'obs_after_multiplayer'))}<input class="input num" type="number" min="0" max="120" step="1" style="width:70px" ${gameOn(game) ? '' : 'disabled'} value="${afterOf(game)}" data-change="${game === 'redsec' ? 'obsAfterRedsec' : 'obsAfterMultiplayer'}">s</label>
               </div>
-              ${obsConflictBanner()}
               <div class="obs-outcomes">
                 <div class="obs-mode-settings"><h3>${esc(t('obs_rec_outcomes'))}</h3><span class="small muted">${esc(t('obs_matrix_hint'))}</span></div>
                 <div class="obs-matrix-scroll" tabindex="0" role="region" aria-label="${esc(t('obs_rec_outcomes'))}">
                   <table class="obs-matrix">
                     <thead><tr><th scope="col">${esc(t('obs_rec_condition'))}</th>${OBS_MEDIA.map(([, key]) => `<th scope="col">${esc(t(key))}</th>`).join('')}<th scope="col" aria-label="${esc(t('obs_shortcut_edit'))}"></th></tr></thead>
-                    <tbody>${[...conds, 'otherwise'].map((cond) => obsMatrixRow(c, cond)).join('')}</tbody>
+                    <tbody>${conds.map((cond) => obsMatrixRow(c, cond)).join('')}</tbody>
                   </table>
                 </div>
                 ${obsNoEndRow(c)}
@@ -473,7 +461,8 @@
                     <label class="row-flex small muted" style="gap:6px">${esc(t('obs_reel_secs'))}<input class="input num" type="number" min="3" max="60" step="1" style="width:70px" value="${c.clipSeconds}" data-change="obsClip">s</label>
                     <label class="field" style="flex:1 1 220px"><span class="row-flex" style="gap:4px">${esc(t('obs_reel_folder_l'))}${infoTip('obs_reel_folder')}</span><input class="input mono" type="text" placeholder="Highlights/{date}" value="${esc(c.reelFolder || '')}" data-change="obsReelFolder"></label>
                   </div>
-                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.deleteReplaysAfterExport ? 'checked' : ''} data-change="obsDeleteReplays"><span>${esc(t('obs_reel_delete'))}</span></label>
+                  <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${(c[obsCleanupKey(tab)] ?? c.deleteReplaysAfterExport) ? 'checked' : ''} data-change="obsDeleteReplays" data-id="${tab}"><span>${esc(t('obs_reel_delete'))}</span></label>
+                  <p class="small muted">${esc(t('obs_reel_delete_override'))}</p>
                   ${c.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span><button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>${S.ffmpeg.error && !S.ffmpeg.installing
                     ? `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>` : ''}</div>` : ''}
                 </div>` : ''}
@@ -793,83 +782,38 @@
   };
   // The ffmpeg notice: asked for when the plugins page opens with the highlight video on.
   const checkFfmpeg = () => { const o = S.plugins.find((x) => x.id === 'obs'); if (S.page === 'plugins' && o && o.config.highlightReel) B.send('checkFfmpeg'); };
-  // One medium of one OBS Outcome: sends only that medium's changed key (a patch), so the other media keep their action and folder.
-  // Like the service, the UI refuses a change that would conflict with 'delete replays after the export': the plugin stays as it is.
+  const saveObsModeOutcome = (condition, patch) => {
+    const p = clone(S.plugins.find((x) => x.id === 'obs'));
+    const c = p.config;
+    const game = S.obsTab;
+    const before = obsOutcomeOf(c, condition);
+    const next = { ...before, condition, game, ...patch };
+    for (const [medium] of OBS_MEDIA)
+      if (patch[medium]) next[medium] = { ...obsMediaOf(c, condition, medium), ...patch[medium] };
+    c.modeOutcomes = (c.modeOutcomes || []).filter((row) => row !== before).concat(next);
+    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
+    B.send('savePlugin', { id: 'obs', config: { modeOutcomes: [{ condition, game, ...patch }] } });
+  };
   const saveObsMedia = (cond, medium, change) => {
-    const p = clone(S.plugins.find((x) => x.id === 'obs'));
-    const c = p.config;
-    if (!Array.isArray(c.outcomes)) c.outcomes = [];
-    let x = obsOutcomeOf(c, cond);
-    if (!x) { x = { condition: cond }; c.outcomes.push(x); }
-    const m = { action: 'keep', folder: '', ...(x[medium] || {}) };
-    // A move needs a folder: an empty one gets the folder named after the Outcome, as before.
+    const c = S.plugins.find((x) => x.id === 'obs').config;
+    const m = obsMediaOf(c, cond, medium);
     if (change.action === 'move' && !m.folder && change.folder === undefined) change = { ...change, folder: obsDefaultFolder(c, cond) };
-    x[medium] = { ...m, ...change };
-    const conf = obsReelConflict(c);
-    if (conf) { S.obsConflict = conf.condition; toast(t('obs_conflict_blocked')); return; }
-    S.obsConflict = '';
-    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
-    B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, [medium]: change }] } });
+    saveObsModeOutcome(cond, { [medium]: change });
   };
-  // Aborted Match (no_end): one patch sets the action of all three media of the no_end row. The same conflict check
-  // as saveObsMedia runs first; on a conflict a toast is shown and the plugin stays as it is.
-  const saveObsNoEnd = (action) => {
-    const p = clone(S.plugins.find((x) => x.id === 'obs'));
-    const c = p.config;
-    if (!Array.isArray(c.outcomes)) c.outcomes = [];
-    let x = obsOutcomeOf(c, 'no_end');
-    if (!x) { x = { condition: 'no_end' }; c.outcomes.push(x); }
-    const next = { ...x };
-    OBS_MEDIA.forEach(([m]) => { next[m] = { action: 'keep', folder: '', ...(x[m] || {}), action }; });
-    // The new row goes into the saved config itself, so the local plugin mirror shows the choice right away
-    // (the mock does not send a plugin update back).
-    c.outcomes[c.outcomes.indexOf(x)] = next;
-    const conf = obsReelConflict(c);
-    if (conf) { S.obsConflict = conf.condition; toast(t('obs_conflict_blocked')); return; }
-    S.obsConflict = '';
-    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
-    B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: 'no_end', recording: { action }, replays: { action }, highlight: { action } }] } });
-  };
-  // Shortcut of one outcome row: a patch { condition, shortcut }. The service rejects a shortcut whose recording is
-  // not kept, so a new combination is refused there (clearing with '' stays allowed) and only a hint is shown.
   const saveObsShortcut = (cond, value) => {
-    const p = clone(S.plugins.find((x) => x.id === 'obs'));
-    const c = p.config;
-    if (!Array.isArray(c.outcomes)) c.outcomes = [];
-    let x = obsOutcomeOf(c, cond);
-    if (!x) { x = { condition: cond }; c.outcomes.push(x); }
+    const c = S.plugins.find((x) => x.id === 'obs').config;
     if (value && obsMediaOf(c, cond, 'recording').action !== 'keep') { toast(t('obs_shortcut_keep')); return; }
-    x.shortcut = value;
-    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
-    B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, shortcut: value }] } });
+    saveObsModeOutcome(cond, { shortcut: value });
   };
   // Kill threshold of one game: always a fixed number from 1 to 99 (an empty field becomes 5, as before).
   const obsKillN = (v) => isNaN(Number(v)) || String(v).trim() === '' ? 5 : Math.min(99, Math.max(1, Math.round(Number(v))));
   // Post-roll seconds of one game: 0-120, an empty field becomes 15 (as before).
   const obsAfterN = (v) => isNaN(Number(v)) || String(v).trim() === '' ? 15 : Math.min(120, Math.max(0, Math.round(Number(v))));
-  // The game choice of one outcome row: sends only { condition, game } (a patch); a row the service does not have yet (the
-  // full_match row of an old config) is added there with a free priority.
-  const saveObsGame = (cond, game) => {
+  const saveObsSetting = (key, value) => {
     const p = clone(S.plugins.find((x) => x.id === 'obs'));
-    const c = p.config;
-    if (!Array.isArray(c.outcomes)) c.outcomes = [];
-    let x = obsOutcomeOf(c, cond);
-    if (!x) { x = { condition: cond }; c.outcomes.push(x); }
-    x.game = game;
+    p.config[key] = value;
     S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
-    B.send('savePlugin', { id: 'obs', config: { outcomes: [{ condition: cond, game }] } });
-  };
-  // Export cleanup: sends only deleteReplaysAfterExport (a patch). The service rejects it while the highlight video is built and
-  // an Outcome keeps or moves replays; the UI checks the same, shows the banner in the rules tab and leaves the checkbox as it is.
-  const saveObsExportCleanup = (on) => {
-    const p = clone(S.plugins.find((x) => x.id === 'obs'));
-    p.config.deleteReplaysAfterExport = on;
-    p.config.deleteReplays = on;
-    const conf = obsReelConflict(p.config);
-    if (conf) { S.obsConflict = conf.condition; toast(t('obs_conflict_blocked')); return; }
-    S.obsConflict = '';
-    S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
-    B.send('savePlugin', { id: 'obs', config: { deleteReplaysAfterExport: on } });
+    B.send('savePlugin', { id: 'obs', config: { [key]: value } });
   };
   const editPlug = (fn, id) => { const base = id ? S.plugins.find((x) => x.id === id) : curPlug(); const p = clone(base); fn(p); savePlug(p, base); };
   const saveSinks = () => B.send('saveSinks', S.sinks);
@@ -905,19 +849,19 @@
       S.addTarget = ''; S.addError = ''; saveSinks();
     },
     plugSel: (id) => { S.plugSel = id; },
-    obsTab: (id) => { S.obsTab = id; S.obsConflict = ''; S.obsShortcutCond = null; },
+    obsTab: (id) => { S.obsTab = id; S.obsShortcutCond = null; },
     // Keep/Delete choice for aborted matches (no_end) under a game's matrix: one patch for all three media.
     obsNoEnd: (action) => {
       const c0 = S.plugins.find((x) => x.id === 'obs').config;
       const cur = OBS_MEDIA.every(([m]) => obsMediaOf(c0, 'no_end', m).action === 'delete') ? 'delete' : 'keep';
       if (action === cur) return;
-      saveObsNoEnd(action);
+      saveObsModeOutcome('no_end', Object.fromEntries(OBS_MEDIA.map(([medium]) => [medium, { action }])));
     },
     // ⚙️ popover of one outcome row: the button toggles the row's shortcut editor (one row open at a time).
     obsShortcutOpen: (cond) => { S.obsShortcutCond = S.obsShortcutCond === cond ? null : cond; },
     obsReplayToggle: (_, el) => { S.obsReplayOpen = el.getAttribute('aria-expanded') !== 'true'; },
     // Three-state action button of one outcome medium (arg "condition|medium|action"): saves only that medium via
-    // saveObsMedia (conflict check and patch as before); a click on the already-set action changes nothing.
+    // saveObsMedia; a click on the already-set action changes nothing.
     obsMediaAction: (arg) => {
       const parts = String(arg || '').split('|');
       const c0 = S.plugins.find((x) => x.id === 'obs').config;
@@ -986,12 +930,11 @@
     obsHost: (v) => editPlug((p) => { p.config.host = v.trim(); }, 'obs'),
     obsPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'obs'),
     obsPw: (v) => editPlug((p) => { p.config.password = v; }, 'obs'),
-    obsReel: (v, el) => { S.obsConflict = ''; editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'); },
-    obsDeleteReplays: (v, el) => saveObsExportCleanup(el.checked),
+    obsReel: (v, el) => editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'),
+    obsDeleteReplays: (v, el) => saveObsSetting(obsCleanupKey(el.dataset.id), el.checked),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
-    obsKillMultiplayer: (v) => editPlug((p) => { p.config.killThresholdMultiplayer = obsKillN(v); }, 'obs'),
-    obsGame: (v, el) => saveObsGame(el.dataset.id, v),
+    obsKillThreshold: (v, el) => saveObsSetting(obsKillKey(el.dataset.id), obsKillN(v)),
     obsMedia: (v, el) => saveObsMedia(el.dataset.id, el.dataset.key, { action: v }),
     obsMediaFolder: (v, el) => saveObsMedia(el.dataset.id, el.dataset.key, { folder: v.trim() }),
     obsAfter: (v) => editPlug((p) => { p.config.victorySeconds = isNaN(Number(v)) || String(v).trim() === '' ? 15 : Math.min(120, Math.max(0, Math.round(Number(v)))); }, 'obs'),
@@ -1008,8 +951,8 @@
       }, 'obs');
     },
     // Post-roll time of one game (0-120 s, empty becomes 15) on its own field; the other game keeps its value.
-    obsAfterRedsec: (v) => editPlug((p) => { p.config.victorySecondsRedsec = obsAfterN(v); }, 'obs'),
-    obsAfterMultiplayer: (v) => editPlug((p) => { p.config.victorySecondsMultiplayer = obsAfterN(v); }, 'obs'),
+    obsAfterRedsec: (v) => saveObsSetting('victorySecondsRedsec', obsAfterN(v)),
+    obsAfterMultiplayer: (v) => saveObsSetting('victorySecondsMultiplayer', obsAfterN(v)),
     obsClip: (v) => editPlug((p) => { p.config.clipSeconds = Math.min(60, Math.max(3, Number(v) || 10)); }, 'obs'),
     mn: (v, el) => editPlug((p) => { const k = el.dataset.key; p.config[k] = k === 'monitor' ? v : k === 'opacity' ? Number(v) / 100 : Number(v); }, 'matchnote'),
     ovPort: (v) => editPlug((p) => { p.config.port = Number(String(v).replace(/[^0-9]/g, '')) || 0; p.config.url = 'http://localhost:' + p.config.port + '/'; }, 'overlay'),

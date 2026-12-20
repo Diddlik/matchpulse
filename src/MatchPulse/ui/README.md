@@ -116,8 +116,11 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
                   "recording": { "enabled": true, "games": "both" }, "replays": { … }, "highlight": { … },
                   "outcomes": [ { "condition": "victory | kills | full_match | defeat | otherwise | no_end", "priority": 1, "game": "redsec | multiplayer | both",
                                   "recording": { "action": "keep | move | delete", "folder": "" }, "replays": { … }, "highlight": { … }, "shortcut": "" } ],
-                  "killThreshold": 5, "killThresholdRedsec": 5, "killThresholdMultiplayer": 5,   // Kill-Schwelle; ohne game-Felder gilt "both", ohne die zwei Schwellen der Wert von "killThreshold"
+                  "modeOutcomes": [ { "game": "redsec | multiplayer", "condition": "victory | kills | otherwise | no_end",
+                                      "recording": { "action": "keep | move | delete", "folder": "" }, "replays": { … }, "highlight": { … }, "shortcut": "" } ],
+                  "killThreshold": 5, "killThresholdRedsec": 5, "killThresholdMultiplayer": 5,
                   "replayTriggers": [ { "id": "t1", "event": "kill", "delaySeconds": 0, "fileName": "" } ], "deleteReplaysAfterExport": false,
+                  "deleteReplaysAfterExportRedsec": false, "deleteReplaysAfterExportMultiplayer": false,
                   "recordMatches": true, "victory": { "handler": "matchpulse", "fileAction": "keep", … }, … },   // Legacy-Schlüssel, aus dem neuen Schema
       "rules": [],
       "legacyRules": [ { "id": "t1", "event": "kill", "action": "save_replay", "param": "" } ] },   // Kombinierte Liste für den bestehenden Regeleditor
@@ -131,12 +134,11 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
     // Legacy-Schlüssel (recordMatches, recordGames, highlightReel, deleteReplays) ändern nur ihren Teil (recordMatches behält recording.games).
     // Ein Legacy-Outcome ist ebenfalls ein Patch: { config: { otherwise: { folder: "Neu" } } } ändert nur den Ordner, fileAction bleibt.
     // Ein neues Outcome ohne priority (z. B. victory aus der Outcome-Zeile) bekommt eine freie Priorität vor otherwise/no_end.
-    // Die Checkbox "Replays nach dem Highlight-Video löschen" sendet { id: "obs", config: { deleteReplaysAfterExport: true } };
-    // bei aktivem Highlight und einem Outcome mit Replay keep/move wird das abgelehnt ("OBS outcome '…': replays are set to …").
-    // Die Aktions-Auswahl je Medium in der Outcome-Zeile sendet nur dieses Medium:
-    // { id: "obs", config: { outcomes: [ { condition: "otherwise", recording: { action: "move" } } ] } }.
-    // Die Spiel-Auswahl je Outcome-Zeile sendet { id: "obs", config: { outcomes: [ { condition: "kills", game: "redsec" } ] } };
-    // ein fehlendes Outcome (z. B. full_match einer alten Config) wird mit freier Priorität angelegt.
+    // Die Checkbox sendet nur den Schlüssel für ihren Modus, z. B. config: { deleteReplaysAfterExportRedsec: true }.
+    // Nach erfolgreichem Highlight-Export hat diese Einstellung Vorrang vor der Replay-Aktion der Regelmatrix.
+    // Ein Matrix-Patch enthält nur das geänderte Medium:
+    // { id: "obs", config: { modeOutcomes: [ { game: "redsec", condition: "otherwise", recording: { action: "move", folder: "Other" } } ] } }.
+    // modeOutcomes werden anhand von game und condition zusammengeführt. Victory gibt es nur in REDSEC.
     // killThresholdRedsec/killThresholdMultiplayer (immer feste Werte 1–99) fehlen in einem Payload, wenn sie nicht geändert wurden.
     // Nach dem Speichern sendet der Host "plugin" (das OBS-Plugin wie gespeichert), und die Oberfläche ersetzt damit ihre Kopie.
     { "id": "audio", "enabled": false, "status": "ready",

@@ -513,20 +513,25 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
-    public void Partial_payload_with_a_conflict_is_rejected_and_keeps_the_saved_settings()
+    public void Mode_patches_keep_other_modes_and_the_other_media_unchanged()
     {
         var obs = new ObsSettings();
         _config = _config with { Obs = obs with
         {
             Host = "obs-pc", Highlight = new(true), DeleteReplaysAfterExport = true,
-            Outcomes = [.. obs.Outcomes.Select(o => o with { Replays = new("delete", "Replay-Archiv") })],
+            ModeOutcomes = [new ObsOutcomeRule("kills", 2, Recording: new("move", "Wins"), Replays: new("delete", "Replay-Archiv")) { Game = "redsec" }],
         } };
-        var before = _config.Obs;
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse(
+            """{"modeOutcomes":[{"game":"redsec","condition":"kills","replays":{"action":"keep"}},{"game":"multiplayer","condition":"kills","replays":{"action":"delete"}}],"deleteReplaysAfterExportRedsec":false,"victorySecondsRedsec":22}""") });
 
-        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = JsonNode.Parse("""{"outcomes":[{"condition":"kills","replays":{"action":"keep"}}]}""") });
-
-        Assert.Equal(before, _config.Obs);
-        Assert.Contains(_posted, p => p.Type == "log" && ((string?)p.Payload![0]!["message"])?.Contains("OBS outcome 'kills': replays are set to keep") == true);
+        var saved = Config.Load(Path.Combine(_data, "config.json")).Obs;
+        Assert.Equal(new ObsMediaAction("keep", "Replay-Archiv"), saved.ModeOutcome("redsec", "kills").Replays);
+        Assert.Equal(new ObsMediaAction("move", "Wins"), saved.ModeOutcome("redsec", "kills").Recording);
+        Assert.Equal("delete", saved.ModeOutcome("multiplayer", "kills").Replays.Action);
+        Assert.Null(saved.DeleteReplaysAfterExportMultiplayer);
+        Assert.False(saved.DeleteReplaysAfterExportRedsec);
+        Assert.Equal(22, saved.VictorySecondsRedsec);
+        Assert.Equal(15, saved.VictorySecondsMultiplayer);
     }
 
     [Fact]
@@ -648,7 +653,7 @@ public sealed class UiHubTests : IDisposable
     [Theory]
     [InlineData("deleteReplaysAfterExport")]
     [InlineData("deleteReplays")]
-    public void Web_export_cleanup_with_the_highlight_on_and_replays_kept_is_rejected(string key)
+    public void Web_export_cleanup_keeps_the_configured_replay_action_for_non_exports(string key)
     {
         var obs = new ObsSettings();
         _config = _config with { Obs = obs with
@@ -656,27 +661,14 @@ public sealed class UiHubTests : IDisposable
             Host = "obs-pc", Highlight = new(true), Replays = new(true),
             Outcomes = [.. obs.Outcomes.Select(o => o.Condition == "kills" ? o with { Replays = new("keep", "Replay-Archiv") } : o with { Replays = new("delete") })],
         } };
-        var before = _config.Obs;
         var path = Path.Combine(_data, "config.json");
         _config.Save(path);
-        var savedJson = File.ReadAllText(path);
 
-        // The current checkbox sends deleteReplaysAfterExport. The older alias must also honor explicit keep.
         SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { [key] = true } });
 
-        Assert.Equal(before, _config.Obs);
-        Assert.Equal(savedJson, File.ReadAllText(path));
-        Assert.False(_config.Obs.DeleteReplaysAfterExport);
-        Assert.False(_config.Obs.DeleteReplays); // The legacy alias agrees with the current setting.
-        Assert.Contains(_posted, p => p.Type == "log"
-            && ((string?)p.Payload![0]!["message"])?.Contains("OBS outcome 'kills': replays are set to keep") == true);
-        // The window gets the settings in force back, so its checkbox is reset.
-        Assert.False((bool?)_posted.Last(p => p.Type == "plugin").Payload!["config"]!["deleteReplaysAfterExport"]);
-
-        // Without an explicit keep, the same payload is saved.
-        _config = _config with { Obs = before with { Outcomes = [.. before.Outcomes.Select(o => o with { Replays = new("delete") })] } };
-        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { [key] = true } });
         Assert.True(_config.Obs.DeleteReplaysAfterExport);
+        Assert.True(Config.Load(path).Obs.DeleteReplaysAfterExport);
+        Assert.Equal(new ObsMediaAction("keep", "Replay-Archiv"), _config.Obs.OutcomeRule("kills")!.Replays);
     }
 
     [Fact]
@@ -835,7 +827,7 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
-    public void Explicitly_keeping_replays_with_migrated_export_cleanup_is_rejected()
+    public void Explicitly_keeping_replays_preserves_the_migrated_export_cleanup()
     {
         Directory.CreateDirectory(_data);
         var path = Path.Combine(_data, "config.json");
@@ -852,10 +844,8 @@ public sealed class UiHubTests : IDisposable
         SaveObs(plugin);
 
         Assert.True(_config.Obs.DeleteReplaysAfterExport);
-        Assert.Equal("delete", _config.Obs.OutcomeRule("otherwise")!.Replays.Action);
-        Assert.Equal("delete", Config.Load(path).Obs.OutcomeRule("otherwise")!.Replays.Action);
-        Assert.Contains(_posted, p => p.Type == "log"
-            && ((string?)p.Payload![0]!["message"])?.Contains("OBS outcome 'otherwise': replays are set to keep") == true);
+        Assert.Equal("keep", _config.Obs.OutcomeRule("otherwise")!.Replays.Action);
+        Assert.Equal("keep", Config.Load(path).Obs.OutcomeRule("otherwise")!.Replays.Action);
     }
 
     [Fact]

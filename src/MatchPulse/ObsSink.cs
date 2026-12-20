@@ -71,17 +71,23 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         if (gameEvent is { Type: "match_started", MatchId: { } newMatch } && gameEvent.Data.GetValueOrDefault("game") is { } startedGame)
             _recording.MatchGames[newMatch] = startedGame;
 
+        if (gameEvent.MatchId is { } matchId && _recording.MatchGames.TryGetValue(matchId, out var matchGame)
+            && gameEvent.Data.GetValueOrDefault("game") != matchGame)
+            gameEvent = gameEvent with { Data = new Dictionary<string, string>(gameEvent.Data) { ["game"] = matchGame } };
+
+        var matchSettings = _recording.OpenMatch?.MatchId == gameEvent.MatchId && gameEvent.MatchId is not null
+            ? _recording.OpenMatchSettings ?? settings : settings;
         ObsOutcomeRule? outcome = null;
         MediaPlan? plan = null;
         if (gameEvent is { Type: "match_ended", MatchId: { } ended })
         {
             _recording.CloseMatch(ended);
-            outcome = settings.OutcomeOf(gameEvent);
-            plan = PlanMedia(gameEvent);
+            outcome = matchSettings.OutcomeOf(gameEvent);
+            plan = PlanMedia(gameEvent, matchSettings);
         }
 
         // Replays are saved for the replay medium and as the clips of the highlight video: only while either is on for the game.
-        var savesReplays = InScope(settings.Replays, gameEvent) || InScope(settings.Highlight, gameEvent);
+        var savesReplays = InScope(matchSettings.Replays, gameEvent) || InScope(matchSettings.Highlight, gameEvent);
         var rules = settings.Rules.Where(r => ObsSettings.Matches(r.Event, gameEvent) && (r.Action != "save_replay" || savesReplays)).ToList();
         foreach (var rule in rules.Where(r => r.DelaySeconds > 0))
         {
@@ -142,7 +148,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             if (e is { Type: "match_started", MatchId: not null })
             {
                 var superseded = _recording.OpenMatch;
-                _recording.OpenMatch = e;
+                var previousSettings = _recording.OpenMatchSettings ?? settings;
                 if (superseded?.MatchId is { } oldMatch)
                 {
                     _recording.CloseMatch(oldMatch);
@@ -154,16 +160,17 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                             ["result"] = "unknown",
                             ["reason"] = ObsSettings.SupersededMatchReason,
                         });
-                    var noEnd = settings.OutcomeOf(ended);
-                    var noEndPlan = PlanMedia(ended);
+                    var noEnd = previousSettings.OutcomeOf(ended);
+                    var noEndPlan = PlanMedia(ended, previousSettings);
                     var stopped = NotStopped;
                     try { stopped = await EndImmediatelyLockedAsync(ended, noEnd, noEndPlan, cancellationToken); }
                     finally { if (!StopRetried(ended)) fileActions.Add(EndMedia(ended, noEnd, noEndPlan, stopped)); }
                 }
+                (_recording.OpenMatch, _recording.OpenMatchSettings) = (e, settings);
                 await StartLockedAsync(e, fileActions, errors, cancellationToken);
             }
             else if (outcome is not null)
-                return KeepsRecording(e, outcome)
+                return KeepsRecording(e, outcome, plan!.Settings)
                     ? EndLater(e, outcome, plan!)
                     : await EndImmediatelyLockedAsync(e, outcome, plan!, cancellationToken);
         }
@@ -243,8 +250,8 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             ? on : settings;
 
     // A Victory keeps recording long enough for the first stats, unless a configured rule stops it.
-    bool KeepsRecording(GameEvent e, ObsOutcomeRule outcome) =>
-        outcome.Condition == "victory" && VictorySecondsOf(e) > 0
+    bool KeepsRecording(GameEvent e, ObsOutcomeRule outcome, ObsSettings matchSettings) =>
+        outcome.Condition != "no_end" && e.Data.GetValueOrDefault("result") == "victory" && VictorySecondsOf(e, matchSettings) > 0
         && (e.MatchId == _recording.Match || _recording.Match is null && outcome.Shortcut != "")
         && !settings.Rules.Any(r => r.Action == "stop_recording" && ObsSettings.Matches(r.Event, e));
 
@@ -257,17 +264,17 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     }
 
     // The seconds a Victory keeps recording, of the game of the ended Match; unknown game: VictorySeconds.
-    int VictorySecondsOf(GameEvent e) => GameOf(e) switch
+    int VictorySecondsOf(GameEvent e, ObsSettings matchSettings) => GameOf(e) switch
     {
-        "redsec" => settings.VictorySecondsRedsec,
-        "multiplayer" => settings.VictorySecondsMultiplayer,
-        _ => settings.VictorySeconds
+        "redsec" => matchSettings.VictorySecondsRedsec,
+        "multiplayer" => matchSettings.VictorySecondsMultiplayer,
+        _ => 0
     };
 
     // Ends the Match Recording after VictorySeconds, or as soon as now completes.
     async Task<Stopped?> EndLaterAsync(GameEvent e, ObsOutcomeRule outcome, MediaPlan plan, Task now)
     {
-        await Task.WhenAny(Task.Delay(TimeSpan.FromSeconds(VictorySecondsOf(e))), now);
+        await Task.WhenAny(Task.Delay(TimeSpan.FromSeconds(VictorySecondsOf(e, plan.Settings))), now);
         await _recording.Gate.WaitAsync();
         try { return await EndLockedAsync(e, outcome, plan, CancellationToken.None); }
         // Decided under the gate, before the next Match can retry the stop.
@@ -320,7 +327,12 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     // The move's folder when the Outcome names none or it fills to "": named after the Outcome.
     static string DefaultFolder(ObsOutcomeRule outcome, ObsSettings settings) =>
-        outcome.Condition switch { "victory" => "Victory", "kills" => $"{settings.KillThreshold}+ Kills", _ => "Other" };
+        outcome.Condition switch
+        {
+            "victory" => "Victory",
+            "kills" => $"{(outcome.Game == "redsec" ? settings.KillThresholdRedsec : settings.KillThresholdMultiplayer)}+ Kills",
+            _ => "Other",
+        };
 
     /// <summary>Moves or deletes the file of one medium (label: its name in messages, like "Match Recording") at path, as the Outcome says.
     /// The same for every medium: the folder is checked and filled (<see cref="MoveFolder"/>), a file of the same name there is kept
@@ -500,14 +512,14 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
     /// (2) its delayed replay saves done, (3) the highlight video built, (4) moved, (5) the replays moved or deleted, but only once the
     /// highlight video is built when there is one to build, (6) the recording moved or deleted. A medium that is off or not for the
     /// Match's game does nothing. A failed step leaves its files where they are, the next steps still run, and all errors are thrown
-    /// at the end. The cleanup after the export (<see cref="ObsSettings.DeleteReplaysAfterExport"/>) is a replay action too: only for
-    /// replays on for the game, and only once the highlight video is where its Outcome puts it. When the recording's stop failed, nothing
+    /// at the end. Export cleanup for the Match's mode takes precedence after the finished highlight is in its destination.
+    /// When the recording's stop failed, nothing
     /// runs until the next Match stopped it (<see cref="StopRetriedException"/>). A shortcut failure without an owned recording
     /// has no retry; the lifecycle collects its pending replay saves and preserves the files.</summary>
     Func<Task> EndMedia(GameEvent ended, ObsOutcomeRule outcome, MediaPlan plan, Task<Stopped?> recordingEnd)
     {
         var matchId = ended.MatchId!;
-        // Decided at the end of the Match (plan), not now: a stop retried at the next Match keeps them across a settings save.
+        // The plan belongs to this Match even when its stop is retried by a new sink.
         var (s, highlightOn, replaysOn, recordingOn) = plan;
         return async () =>
         {
@@ -545,15 +557,14 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                     try { built = await BuildHighlightAsync(s, replays, ended, outcome, errors); }
                     catch (Exception e) { errors.Add(e); }
                 }
-                // Without the highlight video it needs, every replay stays. A medium that is off or not for the game keeps its files,
-                // also against the cleanup after the export.
-                if ((!build || built) && replaysOn)
+                // Failed exports leave their inputs available for a retry.
+                var cleanup = built && s.CleansUpExport(GameOf(ended));
+                if ((!build || built) && (replaysOn || cleanup))
                     try
                     {
-                        if (outcome.Replays.Action is "move" or "delete")
-                            await ApplyReplaysAsync(outcome.Replays, replays, ended, DefaultFolder(outcome, s));
-                        else if (built && s.DeleteReplaysAfterExport && outcome.Replays.InheritExportCleanup)
-                            await ApplyReplaysAsync(new("delete"), replays, ended, DefaultFolder(outcome, s));
+                        var action = cleanup ? new ObsMediaAction("delete") : outcome.Replays;
+                        if (action.Action is "move" or "delete")
+                            await ApplyReplaysAsync(action, replays, ended, DefaultFolder(outcome, s));
                     }
                     catch (Exception e) { errors.Add(e); }
             }
@@ -638,9 +649,9 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
         if (errors.Count > 0) throw new ObsException(string.Join(" ", errors.Select(e => e.Message)));
     }
 
-    /// <summary>What the media of the ended Match do, decided at its end with the settings of the sink that ended it.</summary>
-    MediaPlan PlanMedia(GameEvent ended) =>
-        new(settings, InScope(settings.Highlight, ended), InScope(settings.Replays, ended), InScope(settings.Recording, ended));
+    MediaPlan PlanMedia(GameEvent ended, ObsSettings matchSettings) => GameOf(ended) is "redsec" or "multiplayer"
+        ? new(matchSettings, InScope(matchSettings.Highlight, ended), InScope(matchSettings.Replays, ended), InScope(matchSettings.Recording, ended))
+        : new(matchSettings, false, false, false);
 
     /// <summary>Whether a medium is on for the event's game. The detector also emits multiplayer kills outside a Match.</summary>
     bool InScope(ObsMedia medium, GameEvent e) => medium.Enabled && (medium.Games == "both" || GameOf(e) == medium.Games);
@@ -685,12 +696,13 @@ public sealed class MatchRecording
 {
     internal SemaphoreSlim DeliveryGate { get; } = new(1, 1);
     internal GameEvent? OpenMatch { get; set; }
+    internal ObsSettings? OpenMatchSettings { get; set; }
     internal HashSet<string> ClosedMatches { get; } = [];
 
     internal void CloseMatch(string matchId)
     {
         ClosedMatches.Add(matchId);
-        if (OpenMatch?.MatchId == matchId) OpenMatch = null;
+        if (OpenMatch?.MatchId == matchId) (OpenMatch, OpenMatchSettings) = (null, null);
     }
 
     internal Lock ReplayLock { get; } = new();

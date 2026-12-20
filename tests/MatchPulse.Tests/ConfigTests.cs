@@ -486,45 +486,48 @@ public class ConfigTests
     public void An_outcome_of_one_game_does_not_run_for_the_other(string game, string otherGame)
     {
         var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
-            new Dictionary<string, string> { ["game"] = game, ["result"] = "victory", ["reason"] = "end_screen", ["kills"] = "0" });
-        var victoryOfOther = new ObsOutcomeRule("victory", 1) { Game = otherGame };
-        var settings = new ObsSettings { Outcomes = [victoryOfOther, new("otherwise", 2), new("no_end", 3)] };
+            new Dictionary<string, string> { ["game"] = game, ["result"] = "unknown", ["reason"] = "end_screen", ["kills"] = "0" });
+        var other = new ObsOutcomeRule("otherwise", 1, new("delete")) { Game = otherGame };
+        var settings = new ObsSettings { ModeOutcomes = [other] };
 
-        Assert.Equal("otherwise", settings.OutcomeOf(ended).Condition);
-        Assert.Equal("victory", (settings with { Outcomes = [victoryOfOther with { Game = game }, new("otherwise", 2), new("no_end", 3)] }).OutcomeOf(ended).Condition);
-        Assert.Equal("victory", (settings with { Outcomes = [victoryOfOther with { Game = "both" }, new("otherwise", 2), new("no_end", 3)] }).OutcomeOf(ended).Condition);
+        Assert.Equal("keep", settings.OutcomeOf(ended).Recording.Action);
+        Assert.Equal("delete", (settings with { ModeOutcomes = [other with { Game = game }] }).OutcomeOf(ended).Recording.Action);
     }
 
     [Fact]
-    public void An_ended_match_without_a_game_value_matches_the_rules_of_every_game()
+    public void An_ended_match_without_a_game_value_keeps_its_media()
     {
         var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
             new Dictionary<string, string> { ["result"] = "victory", ["reason"] = "end_screen", ["kills"] = "0" });
-        var settings = new ObsSettings { Outcomes = [new ObsOutcomeRule("victory", 1) { Game = "redsec" }, new("otherwise", 2), new("no_end", 3)] };
+        var settings = new ObsSettings { ModeOutcomes = [new ObsOutcomeRule("victory", 1, new("delete")) { Game = "redsec" }] };
 
-        Assert.Equal("victory", settings.OutcomeOf(ended).Condition);
+        Assert.Equal("keep", settings.OutcomeOf(ended).Recording.Action);
     }
 
     [Theory]
-    [InlineData("victory")]
-    [InlineData("defeat")]
-    [InlineData("unknown")]
-    public void Full_match_wins_at_every_recognized_end_but_no_end_precedes_it(string result)
+    [InlineData("victory", "victory", "move")]
+    [InlineData("defeat", "otherwise", "keep")]
+    [InlineData("unknown", "otherwise", "keep")]
+    public void Old_full_match_cannot_override_the_new_redsec_outcome(string result, string condition, string action)
     {
         var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
             new Dictionary<string, string> { ["game"] = "redsec", ["result"] = result, ["reason"] = "end_screen", ["kills"] = "0" });
         var interrupted = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
             new Dictionary<string, string> { ["game"] = "redsec", ["result"] = result, ["reason"] = "game_exited", ["kills"] = "0" });
-        var settings = new ObsSettings { Outcomes = [new("full_match", 1), new("no_end", 2), new("otherwise", 3)] };
+        var settings = new ObsSettings
+        {
+            Outcomes = [new("full_match", 1, new("delete")), new("no_end", 2), new("otherwise", 3), new("victory", 4, new("move", "Wins"))],
+        };
 
-        Assert.Equal("full_match", settings.OutcomeOf(ended).Condition);
+        Assert.Equal(condition, settings.OutcomeOf(ended).Condition);
+        Assert.Equal(action, settings.OutcomeOf(ended).Recording.Action);
         Assert.Equal("no_end", settings.OutcomeOf(interrupted).Condition);
     }
 
     [Theory]
     [InlineData("5", "kills")]
-    [InlineData("0", "full_match")]
-    public void At_the_default_priorities_kills_comes_before_full_match_otherwise_after_it(string kills, string expected)
+    [InlineData("0", "otherwise")]
+    public void Multiplayer_uses_kills_or_otherwise(string kills, string expected)
     {
         var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
             new Dictionary<string, string> { ["game"] = "multiplayer", ["result"] = "unknown", ["reason"] = "end_screen", ["kills"] = kills });
@@ -534,10 +537,10 @@ public class ConfigTests
 
     [Theory]
     [InlineData("redsec", 9, "otherwise")]
-    [InlineData("redsec", 5, "otherwise")]
+    [InlineData("redsec", 5, "kills")]
     [InlineData("multiplayer", 9, "otherwise")]
     [InlineData("multiplayer", 5, "kills")]
-    public void The_kills_condition_uses_the_multiplayer_threshold_and_never_matches_redsec(string game, int threshold, string expected)
+    public void The_kills_condition_uses_each_modes_inclusive_threshold(string game, int threshold, string expected)
     {
         var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
             new Dictionary<string, string> { ["game"] = game, ["result"] = "unknown", ["reason"] = "end_screen", ["kills"] = "5" });
@@ -579,13 +582,13 @@ public class ConfigTests
     [Theory]
     [InlineData("redsec",      "victory", "end_screen", "0",  "victory")]
     [InlineData("redsec",      "victory", "end_screen", "15", "victory")]
-    [InlineData("multiplayer", "victory", "end_screen", "15", "victory")]
-    [InlineData("redsec",      "defeat",  "end_screen", "0",  "defeat")]
-    [InlineData("multiplayer", "defeat",  "end_screen", "0",  "defeat")]
-    [InlineData("multiplayer", "defeat",  "hud_lost",   "0",  "defeat")]
+    [InlineData("multiplayer", "victory", "end_screen", "15", "kills")]
+    [InlineData("redsec",      "defeat",  "end_screen", "0",  "otherwise")]
+    [InlineData("multiplayer", "defeat",  "end_screen", "0",  "otherwise")]
+    [InlineData("multiplayer", "defeat",  "hud_lost",   "0",  "otherwise")]
     [InlineData("redsec",      "victory", "hud_lost",   "0",  "victory")]
     [InlineData("redsec",      "unknown", "end_screen", "4",  "otherwise")]
-    [InlineData("redsec",      "unknown", "end_screen", "5",  "otherwise")]
+    [InlineData("redsec",      "unknown", "end_screen", "5",  "kills")]
     [InlineData("multiplayer", "unknown", "end_screen", "",   "otherwise")]
     [InlineData("redsec",      "victory", "game_exited","15", "no_end")]
     [InlineData("multiplayer", "defeat",  "stopped",    "15", "no_end")]
@@ -598,39 +601,39 @@ public class ConfigTests
             new Dictionary<string, string> { ["game"] = game, ["result"] = result, ["reason"] = reason, ["kills"] = kills });
         var settings = new ObsSettings { Outcomes = [new("otherwise", 1), new("defeat", 4), new("kills", 3), new("victory", 2), new("no_end", 5)] };
 
-        Assert.Same(settings.OutcomeRule(expected), settings.OutcomeOf(ended));
-        Assert.Same(settings.OutcomeRule(expected), (settings with { Outcomes = [.. settings.Outcomes.Reverse()] }).OutcomeOf(ended));
-    }
-
-    [Theory]
-    [InlineData(2, 3, "defeat")]
-    [InlineData(3, 2, "kills")]
-    public void Defeat_with_fifteen_kills_uses_the_matching_rule_with_lower_priority_number(int defeatPriority, int killsPriority, string expected)
-    {
-        var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
-            new Dictionary<string, string> { ["game"] = "multiplayer", ["result"] = "defeat", ["reason"] = "end_screen", ["kills"] = "15" });
-        var settings = new ObsSettings { Outcomes = [new("kills", killsPriority), new("otherwise", 1), new("no_end", 4), new("defeat", defeatPriority)] };
-
         Assert.Equal(expected, settings.OutcomeOf(ended).Condition);
         Assert.Equal(expected, (settings with { Outcomes = [.. settings.Outcomes.Reverse()] }).OutcomeOf(ended).Condition);
     }
 
     [Theory]
-    [InlineData("victory")]
-    [InlineData("defeat")]
-    public void Missing_optional_rules_fall_through_to_otherwise(string result)
+    [InlineData(2, 3)]
+    [InlineData(3, 2)]
+    public void Defeat_with_fifteen_kills_uses_the_kills_row_regardless_of_legacy_priority(int defeatPriority, int killsPriority)
+    {
+        var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
+            new Dictionary<string, string> { ["game"] = "multiplayer", ["result"] = "defeat", ["reason"] = "end_screen", ["kills"] = "15" });
+        var settings = new ObsSettings { Outcomes = [new("kills", killsPriority), new("otherwise", 1), new("no_end", 4), new("defeat", defeatPriority)] };
+
+        Assert.Equal("kills", settings.OutcomeOf(ended).Condition);
+    }
+
+    [Theory]
+    [InlineData("victory", "victory")]
+    [InlineData("defeat", "kills")]
+    public void Missing_specific_mode_rows_default_to_keep_instead_of_falling_through(string result, string expected)
     {
         var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
             new Dictionary<string, string> { ["game"] = "redsec", ["result"] = result, ["reason"] = "end_screen", ["kills"] = "15" });
-        var settings = new ObsSettings { Outcomes = [new("otherwise", 1), new("no_end", 2)] };
+        var settings = new ObsSettings { Outcomes = [new("otherwise", 1, new("delete")), new("no_end", 2)] };
 
-        Assert.Equal("otherwise", settings.OutcomeOf(ended).Condition);
+        Assert.Equal(expected, settings.OutcomeOf(ended).Condition);
+        Assert.Equal("keep", settings.OutcomeOf(ended).Recording.Action);
     }
 
     [Theory]
     [InlineData("keep")]
     [InlineData("move")]
-    public void Outcome_that_retains_replays_deleted_after_export_is_rejected_naming_outcome_and_medium(string action)
+    public void Export_cleanup_can_coexist_with_a_replay_action_for_non_exports(string action)
     {
         WriteConfig($$"""
             { "webhooks": [], "obs": { "highlight": { "enabled": true }, "deleteReplaysAfterExport": true, "outcomes": [
@@ -639,10 +642,9 @@ public class ConfigTests
               { "condition": "no_end", "priority": 3, "highlight": { "action": "delete" } } ] } }
             """);
 
-        var message = Assert.Throws<InvalidDataException>(() => Config.Load(_path)).Message;
-
-        Assert.Contains($"OBS outcome 'otherwise': replays are set to {action}", message);
-        Assert.Contains("delete replays after the highlight video", message);
+        var obs = Config.Load(_path).Obs;
+        Assert.True(obs.DeleteReplaysAfterExport);
+        Assert.Equal(action, obs.ModeOutcome("redsec", "otherwise").Replays.Action);
     }
 
     [Theory]
@@ -656,9 +658,8 @@ public class ConfigTests
               { "condition": "no_end", "priority": 2, "highlight": { "action": "{{highlightAction}}" } } ] } }
             """);
 
-        if (highlightAction == "delete")
-            Assert.True(Config.Load(_path).Obs.DeleteReplaysAfterExport);
-        else
-            Assert.Contains("OBS outcome 'no_end': replays are set to keep", Assert.Throws<InvalidDataException>(() => Config.Load(_path)).Message);
+        var obs = Config.Load(_path).Obs;
+        Assert.True(obs.DeleteReplaysAfterExport);
+        Assert.Equal(highlightAction, obs.ModeOutcome("redsec", "no_end").Highlight.Action);
     }
 }
