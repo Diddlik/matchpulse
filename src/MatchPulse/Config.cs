@@ -159,6 +159,10 @@ public sealed record Config(
         if (obs.KillThresholdMultiplayerSet && obs.KillThresholdMultiplayer is (< 1 or > 99))
             throw new InvalidDataException($"{path}: the OBS multiplayer Kills Outcome needs 1 to 99 Kills.");
         if (obs.VictorySeconds is < 0 or > 120) throw new InvalidDataException($"{path}: the OBS recording can go on for 0 to 120 seconds after a Victory.");
+        if (obs.VictorySecondsRedsecSet && obs.VictorySecondsRedsec is < 0 or > 120)
+            throw new InvalidDataException($"{path}: the OBS redsec recording can go on for 0 to 120 seconds after a Victory.");
+        if (obs.VictorySecondsMultiplayerSet && obs.VictorySecondsMultiplayer is < 0 or > 120)
+            throw new InvalidDataException($"{path}: the OBS multiplayer recording can go on for 0 to 120 seconds after a Victory.");
 
         if (obs.Outcomes.Any(o => o is null)) throw new InvalidDataException($"{path}: an OBS outcome is empty.");
         foreach (var outcome in obs.Outcomes)
@@ -290,6 +294,27 @@ public sealed record ObsSettings
     internal bool KillThresholdMultiplayerSet => killThresholdMultiplayer is not null;
 
     public int VictorySeconds { get; init; } = 15;
+
+    int? victorySecondsRedsec;
+    int? victorySecondsMultiplayer;
+
+    /// <summary>How long a Victory keeps recording in a REDSEC Match after the end of its Match. Unset (a config of before, which
+    /// only has <see cref="VictorySeconds"/>): <see cref="VictorySeconds"/>.</summary>
+    public int VictorySecondsRedsec
+    {
+        get => victorySecondsRedsec ?? VictorySeconds;
+        init => victorySecondsRedsec = value;
+    }
+
+    /// <summary>How long a Victory keeps recording in a multiplayer Match after the end of its Match. Unset: <see cref="VictorySeconds"/>.</summary>
+    public int VictorySecondsMultiplayer
+    {
+        get => victorySecondsMultiplayer ?? VictorySeconds;
+        init => victorySecondsMultiplayer = value;
+    }
+
+    internal bool VictorySecondsRedsecSet => victorySecondsRedsec is not null;
+    internal bool VictorySecondsMultiplayerSet => victorySecondsMultiplayer is not null;
 
     public ObsMedia Recording { get; init => field = value ?? new(); } = new();
     public ObsMedia Replays { get; init => field = value ?? new(); } = new();

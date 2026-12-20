@@ -433,6 +433,53 @@ public class ConfigTests
         Assert.Equal((5, 8, 3), (obs.KillThreshold, obs.KillThresholdRedsec, obs.KillThresholdMultiplayer));
     }
 
+    [Fact]
+    public void A_config_of_before_with_only_victorySeconds_gives_both_games_its_value()
+    {
+        WriteConfig("""{ "webhooks": [], "obs": { "victorySeconds": 7 } }""");
+
+        Config.Load(_path).Save(_path);
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal((7, 7, 7), (obs.VictorySeconds, obs.VictorySecondsRedsec, obs.VictorySecondsMultiplayer));
+    }
+
+    [Fact]
+    public void Per_game_victory_seconds_are_saved_and_loaded_back()
+    {
+        var saved = new Config([], Obs: new ObsSettings { VictorySeconds = 5, VictorySecondsRedsec = 8, VictorySecondsMultiplayer = 3 });
+
+        saved.Save(_path);
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal((5, 8, 3), (obs.VictorySeconds, obs.VictorySecondsRedsec, obs.VictorySecondsMultiplayer));
+    }
+
+    [Theory]
+    [InlineData("""{ "victorySecondsRedsec": -1 }""")]
+    [InlineData("""{ "victorySecondsRedsec": 121 }""")]
+    [InlineData("""{ "victorySecondsMultiplayer": -1 }""")]
+    [InlineData("""{ "victorySecondsMultiplayer": 121 }""")]
+    public void Invalid_per_game_victory_seconds_are_rejected(string obs)
+    {
+        File.WriteAllText(Directory.CreateDirectory(Path.GetDirectoryName(_path)!).FullName + "/config.json",
+            $$"""{ "webhooks": [], "obs": {{obs}} }""");
+
+        Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(120)]
+    public void Per_game_victory_seconds_at_the_bounds_are_valid(int seconds)
+    {
+        WriteConfig($$"""{ "webhooks": [], "obs": { "victorySecondsRedsec": {{seconds}}, "victorySecondsMultiplayer": {{seconds}} } }""");
+
+        var obs = Config.Load(_path).Obs;
+
+        Assert.Equal((seconds, seconds), (obs.VictorySecondsRedsec, obs.VictorySecondsMultiplayer));
+    }
+
     [Theory]
     [InlineData("redsec", "multiplayer")]
     [InlineData("multiplayer", "redsec")]
