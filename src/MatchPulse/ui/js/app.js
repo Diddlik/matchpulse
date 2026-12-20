@@ -823,7 +823,10 @@
     if (!x) { x = { condition: 'no_end' }; c.outcomes.push(x); }
     const next = { ...x };
     OBS_MEDIA.forEach(([m]) => { next[m] = { action: 'keep', folder: '', ...(x[m] || {}), action }; });
-    const conf = obsReelConflict(Object.assign({}, c, { outcomes: c.outcomes.map((o) => (o === x ? next : o)) }));
+    // The new row goes into the saved config itself, so the local plugin mirror shows the choice right away
+    // (the mock does not send a plugin update back).
+    c.outcomes[c.outcomes.indexOf(x)] = next;
+    const conf = obsReelConflict(c);
     if (conf) { S.obsConflict = conf.condition; toast(t('obs_conflict_blocked')); return; }
     S.obsConflict = '';
     S.plugins = S.plugins.map((y) => (y.id === 'obs' ? p : y));
