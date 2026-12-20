@@ -80,6 +80,52 @@ p { margin: 0; }
 .segmented button[aria-pressed="true"], .segmented button[aria-checked="true"], .segmented button[aria-selected="true"] { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
 .segmented .dot { margin-left: 4px; box-shadow: 0 0 0 2px var(--surface); }
 
+.obs-mode-settings {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--surface2);
+}
+.obs-outcomes, .obs-replay-settings, .obs-mode-settings {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+}
+.obs-outcomes > .obs-mode-settings { border: 0; border-radius: var(--radius-m) var(--radius-m) 0 0; }
+.obs-outcomes > .row-flex, .obs-replay-settings { padding: 10px 12px; }
+.obs-mode-settings [role="switch"] {
+  appearance: none;
+  margin: 0;
+  width: 36px;
+  height: 20px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  cursor: pointer;
+}
+.obs-mode-settings [role="switch"]::before {
+  content: "";
+  display: block;
+  margin: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.obs-mode-settings [role="switch"]:checked { background: var(--accent); }
+.obs-mode-settings [role="switch"]:checked::before { transform: translateX(16px); background: var(--accent-fg); }
+.obs-matrix-scroll { overflow-x: auto; }
+.obs-matrix { border-collapse: collapse; width: 100%; text-align: left; }
+.obs-matrix :is(th, td) { border-top: 1px solid var(--border); padding: 10px 8px; vertical-align: top; }
+.obs-matrix thead { color: var(--muted); font-size: 0.9em; }
+.obs-matrix th:first-child { padding-left: 12px; min-width: 130px; }
+.obs-matrix tbody th { font-weight: normal; }
+.obs-matrix .segmented { width: max-content; }
+.obs-matrix .segmented button { min-height: 28px; padding: 0 5px; font-size: 0.85em; }
+.obs-matrix .obs-folder { min-width: 0; width: 100%; }
+
 /* Formulare */
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field > span { font-size: var(--fs-caption); color: var(--muted); }

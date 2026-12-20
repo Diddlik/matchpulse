@@ -1076,11 +1076,11 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Theory]
-    [InlineData("redsec", 5, true)]
+    [InlineData("redsec", 5, false)]
     [InlineData("redsec", 4, false)]
     [InlineData("multiplayer", 9, true)]
     [InlineData("multiplayer", 8, false)]
-    public async Task The_kills_Outcome_uses_the_kill_threshold_of_its_game(string game, int kills, bool moved)
+    public async Task The_kills_Outcome_moves_multiplayer_recordings_that_meet_the_threshold(string game, int kills, bool moved)
     {
         var settings = Recording() with { KillThresholdRedsec = 5, KillThresholdMultiplayer = 9 };
         settings = settings with { Outcomes = [new("kills", 2, Recording: new("move", "Kills")), new("otherwise", 4), new("no_end", 5)] };

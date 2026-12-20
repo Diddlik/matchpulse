@@ -194,6 +194,17 @@ public sealed class UpdateTests : IDisposable
         Assert.True((bool)updates.State()["changelogComplete"]!);
     }
 
+    [Fact]
+    public async Task Installed_update_notes_cover_the_range_from_the_previous_version_to_the_running_version()
+    {
+        _site.Notes = NotesJson;
+        var updater = Updater("0.3.0");
+
+        var notes = await updater.ReleaseNotesAsync(new Version(0, 1, 0), updater.Current, default);
+
+        Assert.Equal(new[] { "0.3.0", "0.2.0" }, notes.Notes.Select(n => n.Version.ToString()));
+    }
+
     [Theory]
     [InlineData(null)] // 404
     [InlineData("{ not json")]
@@ -551,6 +562,21 @@ public sealed class UpdateTests : IDisposable
         var updates = Service();
         updates.PromptRequested += prompts.Add;
         return updates;
+    }
+
+    [Fact]
+    public async Task Manual_check_requests_the_changelog_as_soon_as_the_notes_are_ready()
+    {
+        _site.Latest("0.3.0", Sha(Installer));
+        _site.Notes = NotesJson;
+        List<UpdatePrompt> prompts = [];
+        var updates = Prompting(prompts);
+
+        await updates.CheckAsync();
+
+        var prompt = Assert.Single(prompts);
+        Assert.True(updates.CanShow(prompt));
+        Assert.Equal("three", prompt.Notes.Notes[0].Body);
     }
 
     [Fact]

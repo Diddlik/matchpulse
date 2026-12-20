@@ -534,10 +534,10 @@ public class ConfigTests
 
     [Theory]
     [InlineData("redsec", 9, "otherwise")]
-    [InlineData("redsec", 5, "kills")]
+    [InlineData("redsec", 5, "otherwise")]
     [InlineData("multiplayer", 9, "otherwise")]
     [InlineData("multiplayer", 5, "kills")]
-    public void The_kills_condition_uses_the_kill_threshold_of_its_game(string game, int threshold, string expected)
+    public void The_kills_condition_uses_the_multiplayer_threshold_and_never_matches_redsec(string game, int threshold, string expected)
     {
         var ended = new GameEvent("match_ended", "m1", 2, DateTimeOffset.UtcNow,
             new Dictionary<string, string> { ["game"] = game, ["result"] = "unknown", ["reason"] = "end_screen", ["kills"] = "5" });
@@ -578,13 +578,14 @@ public class ConfigTests
 
     [Theory]
     [InlineData("redsec",      "victory", "end_screen", "0",  "victory")]
+    [InlineData("redsec",      "victory", "end_screen", "15", "victory")]
     [InlineData("multiplayer", "victory", "end_screen", "15", "victory")]
     [InlineData("redsec",      "defeat",  "end_screen", "0",  "defeat")]
     [InlineData("multiplayer", "defeat",  "end_screen", "0",  "defeat")]
     [InlineData("multiplayer", "defeat",  "hud_lost",   "0",  "defeat")]
     [InlineData("redsec",      "victory", "hud_lost",   "0",  "victory")]
     [InlineData("redsec",      "unknown", "end_screen", "4",  "otherwise")]
-    [InlineData("redsec",      "unknown", "end_screen", "5",  "kills")]
+    [InlineData("redsec",      "unknown", "end_screen", "5",  "otherwise")]
     [InlineData("multiplayer", "unknown", "end_screen", "",   "otherwise")]
     [InlineData("redsec",      "victory", "game_exited","15", "no_end")]
     [InlineData("multiplayer", "defeat",  "stopped",    "15", "no_end")]

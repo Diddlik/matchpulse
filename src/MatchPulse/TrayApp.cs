@@ -38,6 +38,7 @@ sealed class TrayApp : ApplicationContext
     readonly Thread _watcher;
     MainWindow? _window, _liveWindow;
     UpdateDialog? _updateDialog;
+    (Version Current, Changelog Notes, string ReleaseUrl)? _installedUpdate;
     UpdateService? _updates;
     Hotkey? _hotkey;
     string _balloonPage = "status";
@@ -79,7 +80,11 @@ sealed class TrayApp : ApplicationContext
             {
                 Status.SetGameRunning(running);
                 _hub.SetGameRunning(running);
-                if (running) _ui.Post(_ => WithdrawStaleUpdateDialog(), null); // no changelog dialog over the game
+                _ui.Post(_ =>
+                {
+                    if (running) WithdrawStaleUpdateDialog();
+                    else ShowInstalledUpdate();
+                }, null);
             },_hub.KillPicture, LearnMatchNames, _hub.Preview, _hub.SetCapture))
             { IsBackground = true, Name = "Game Watcher" };
         _watcher.Start();
@@ -162,23 +167,69 @@ sealed class TrayApp : ApplicationContext
         };
         updates.PromptRequested += prompt => _ui.Post(_ => ShowUpdateDialog(prompt), null);
         // First check shortly after start (if enabled), then once a minute for the daily check and a waiting install.
-        _updateTimer = new System.Threading.Timer(_ => _ = updates.Tick(), null, TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1));
+        _updateTimer = new System.Threading.Timer(state =>
+        {
+            _ui.Post(_ => ShowInstalledUpdate(), null);
+            _ = updates.Tick();
+        }, null, TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1));
         _pluginTimer = new System.Threading.Timer(_ => { _ = _hub.CheckWledAsync(); _ = _hub.CheckHueAsync(); _ = _hub.CheckObsAsync(); }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(30));
 
-        // "Updated to version X" once after an update.
-        var marker = Path.Combine(_hub.DataFolder, "version.txt");
+        _ = LoadInstalledUpdateAsync(updater);
+    }
+
+    string VersionMarker => Path.Combine(_hub.DataFolder, "version.txt");
+
+    async Task LoadInstalledUpdateAsync(Updater updater)
+    {
+        Version? previous;
         try
         {
-            var before = File.Exists(marker) && Version.TryParse(File.ReadAllText(marker).Trim(), out var v) ? v : null;
-            if (before is not null && before < updater.Current)
-            {
-                _balloonPage = "status";
-                _tray.ShowBalloonTip(5000, "MatchPulse", string.Format(Ui.T(Config.UiLanguage, "Updated"), updater.Current), ToolTipIcon.Info);
-            }
-            if (before != updater.Current) File.WriteAllText(marker, updater.Current.ToString());
+            previous = File.Exists(VersionMarker) && Version.TryParse(File.ReadAllText(VersionMarker).Trim(), out var v) ? v : null;
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning(e, "Could not read the previous MatchPulse version");
+            return;
+        }
+        if (previous is null || previous >= updater.Current)
+        {
+            if (previous != updater.Current) RememberVersion(updater.Current);
+            return;
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var notes = Changelog.None;
+        try { notes = await updater.ReleaseNotesAsync(previous, updater.Current, timeout.Token).ConfigureAwait(false); }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException)
+        {
+            _log.LogInformation("Could not load notes for the installed update: {Error}", e.Message);
+        }
+        if (!_stop.IsCancellationRequested)
+            _ui.Post(_ =>
+            {
+                _installedUpdate = (updater.Current, notes, updater.ReleasePage(updater.Current));
+                ShowInstalledUpdate();
+            }, null);
+    }
+
+    void RememberVersion(Version version)
+    {
+        try { File.WriteAllText(VersionMarker, version.ToString()); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning(e, "Could not remember the current MatchPulse version");
+        }
+    }
+
+    void ShowInstalledUpdate()
+    {
+        if (_installedUpdate is not { } update || _updateDialog is { IsDisposed: false } || GameRunning()) return;
+        var dialog = _updateDialog = new UpdateDialog(update.Current, update.Notes, update.ReleaseUrl, Config.UiLanguage, AppIcon);
+        dialog.FormClosed += (_, _) => { if (_updateDialog == dialog) _updateDialog = null; };
+        dialog.Show();
+        _installedUpdate = null;
+        RememberVersion(update.Current);
     }
 
     // The Game Watcher reports the game only once its window exists; the process check also sees a game still starting.
@@ -195,7 +246,7 @@ sealed class TrayApp : ApplicationContext
         // request never closes a dialog still valid.
         // Show also settles the version: once this dialog is visible, that version never opens another one in this
         // session (not after the game, not after a failed install or another manifest of the same version).
-        if (!updates.Show(prompt))
+        if (_updateDialog is { IsDisposed: false, Prompt: null } || !updates.Show(prompt))
         {
             updates.Deferred(prompt); // never shown: asks again when it fits; a newer request is not touched
             return;
@@ -207,9 +258,9 @@ sealed class TrayApp : ApplicationContext
             if (_updateDialog == dialog) _updateDialog = null;
             switch (dialog.Choice)
             {
-                case UpdateChoice.Install: _ = updates.InstallAsync(dialog.Prompt.Offer); break;
-                case UpdateChoice.Later: updates.Later(dialog.Prompt); break;
-                default: updates.Deferred(dialog.Prompt); break; // withdrawn (e.g. the game started): its version stays settled
+                case UpdateChoice.Install: _ = updates.InstallAsync(prompt.Offer); break;
+                case UpdateChoice.Later: updates.Later(prompt); break;
+                default: updates.Deferred(prompt); break; // withdrawn (e.g. the game started): its version stays settled
             }
         };
         dialog.Show();
@@ -219,7 +270,8 @@ sealed class TrayApp : ApplicationContext
     // already wanted, the game started (that version does not ask again after the game).
     void WithdrawStaleUpdateDialog()
     {
-        if (_updates is { } updates && _updateDialog is { IsDisposed: false } open && !updates.Offers(open.Prompt.Offer)) open.Withdraw();
+        if (_updateDialog is not { IsDisposed: false } open) return;
+        if (open.Prompt is { } prompt ? _updates?.Offers(prompt.Offer) == false : GameRunning()) open.Withdraw();
     }
 
     /// <summary>Adds Match Names read for the first time to the list the Player can correct in the settings.</summary>

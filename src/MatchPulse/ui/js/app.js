@@ -16,6 +16,7 @@
   const OBS_MEDIA = [['recording', 'obs_del_recording'], ['replays', 'obs_del_replays'], ['highlight', 'obs_del_highlight']];
   const obsOutcomeOf = (c, cond) => (c.outcomes || []).find((x) => x.condition === cond);
   const obsMediaOf = (c, cond, medium) => { const x = obsOutcomeOf(c, cond); return (x && x[medium]) || { action: 'keep', folder: '' }; };
+  const obsMultiplayerKills = (c) => c.killThresholdMultiplayer ?? c.killThreshold;
   const obsDefaultFolder = (c, cond) => ({ victory: 'Victory', kills: c.killThreshold + '+ Kills', otherwise: 'Other' }[cond] || cond);
   // The service rejects deleteReplaysAfterExport while the highlight video is built and an Outcome keeps or moves its replays.
   const obsReelConflict = (c) => (c.highlightReel && c.deleteReplaysAfterExport)
@@ -33,24 +34,30 @@
   // One of the three action buttons of a medium; a click saves only that medium (ACT.obsMediaAction → saveObsMedia).
   const obsActionSeg = (cond, medium, action) => `<div class="segmented" role="group" aria-label="${esc(t(obsCondKey(cond)) + ' · ' + t(OBS_MEDIA.find((m) => m[0] === medium)[1]))}">${['keep', 'move', 'delete'].map((a) =>
     `<button type="button" aria-pressed="${a === action}" data-act="obsMediaAction" data-arg="${cond}|${medium}|${a}">${esc(t('obs_rec_' + a))}</button>`).join('')}</div>`;
-  // One row of the outcome matrix: priority number, condition, 'both' mark, the inline kill threshold (only the kills row
-  // of a game tab) and one action control per medium. The folder field shows only where the action is 'move'.
-  const obsMatrixRow = (c, cond, idx, game) => {
+  // The folder field sits under its medium's actions, since each medium can move to a different folder.
+  const obsMatrixRow = (c, cond) => {
     const x = obsOutcomeOf(c, cond) || {};
-    const killN = game === 'redsec' ? (c.killThresholdRedsec != null ? c.killThresholdRedsec : c.killThreshold)
-      : game === 'multiplayer' ? (c.killThresholdMultiplayer != null ? c.killThresholdMultiplayer : c.killThreshold) : null;
-    return `<div class="stack-s" style="gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:8px">
-      <div class="row-flex" style="gap:10px;flex-wrap:wrap">
-        <span class="badge num" title="${esc(t('obs_matrix_order'))}">${idx}</span>
-        <strong>${esc(t(obsCondKey(cond)))}</strong>
-        ${x.game === 'both' ? `<span class="small muted">${esc(t('obs_matrix_both'))}</span>` : ''}
-        <span style="flex:1"></span>
-        ${killN != null ? `<label class="row-flex small muted" style="gap:6px;flex-wrap:nowrap">${esc(t(game === 'redsec' ? 'obs_rec_n_redsec' : 'obs_rec_n_multiplayer'))}
-          <input class="input num" type="number" min="1" max="99" step="1" style="width:70px" value="${killN}" data-change="${game === 'redsec' ? 'obsKillRedsec' : 'obsKillMultiplayer'}"></label>` : ''}
-        ${x.shortcut ? `<span class="small muted">${esc(t('obs_rec_shortcut'))}: <span class="mono">${esc(x.shortcut)}</span></span>` : ''}
+    return `<tr>
+      <th scope="row">
+        <div class="stack-s">
+          <strong>${esc(t(obsCondKey(cond)))}</strong>
+          ${x.game === 'both' && cond !== 'kills' && cond !== 'victory' ? `<span class="small muted">${esc(t('obs_matrix_both'))}</span>` : ''}
+          ${cond === 'kills' ? `<label class="row-flex small muted" style="gap:6px;flex-wrap:nowrap">${esc(t('obs_rec_n'))}
+            <input class="input num" type="number" min="1" max="99" step="1" style="width:64px" value="${obsMultiplayerKills(c)}" data-change="obsKillMultiplayer"></label>` : ''}
+          ${x.shortcut ? `<span class="small muted">${esc(t('obs_rec_shortcut'))}: <span class="mono">${esc(x.shortcut)}</span></span>` : ''}
+        </div>
+      </th>
+      ${OBS_MEDIA.map(([m, key]) => { const med = obsMediaOf(c, cond, m); return `
+      <td><div class="stack-s">
+        ${obsActionSeg(cond, m, med.action)}
+        ${med.action === 'move' ? `<input class="input mono obs-folder" type="text" aria-label="${esc(t('obs_rec_folder'))} – ${esc(t(key))}" placeholder="${esc(obsDefaultFolder(c, cond))}" value="${esc(med.folder || '')}" data-change="obsMediaFolder" data-id="${cond}" data-key="${m}">` : ''}
+      </div></td>`; }).join('')}
+      <td>
         <button type="button" class="icon-btn" style="width:30px;height:30px" aria-expanded="${S.obsShortcutCond === cond}" aria-label="${esc(t('obs_shortcut_edit'))} – ${esc(t(obsCondKey(cond)))}" data-act="obsShortcutOpen" data-arg="${cond}">${icon('gear', 15)}</button>
-      </div>
-      ${S.obsShortcutCond === cond ? `
+      </td>
+    </tr>
+    ${S.obsShortcutCond === cond ? `
+    <tr><td colspan="${OBS_MEDIA.length + 2}">
       <div class="stack-s" data-obs-pop style="gap:6px;padding:8px 10px;border:1px dashed var(--border);border-radius:8px;background:var(--surface2)">
         <div class="row-flex" style="gap:8px;flex-wrap:wrap">
           <input id="sc-${cond}" class="input mono" type="text" readonly style="width:170px;text-align:center" placeholder="–" aria-label="${esc(t('obs_rec_shortcut'))}" value="${esc(x.shortcut || '')}" data-shortcut="${cond}">
@@ -59,16 +66,8 @@
           <button type="button" class="icon-btn" style="width:30px;height:30px" aria-label="${esc(t('cancel'))}" data-act="obsShortcutOpen" data-arg="${cond}">${X_ICON}</button>
         </div>
         ${obsMediaOf(c, cond, 'recording').action !== 'keep' ? `<span class="small" style="color:var(--warn)">${esc(t('obs_shortcut_keep'))}</span>` : ''}
-      </div>` : ''}
-      <div class="stack-s" style="gap:6px">
-        ${OBS_MEDIA.map(([m, key]) => { const med = obsMediaOf(c, cond, m); return `
-        <div class="row-flex" style="gap:10px;flex-wrap:wrap">
-          <span class="small muted" style="flex:0 0 170px">${esc(t(key))}</span>
-          ${obsActionSeg(cond, m, med.action)}
-          ${med.action === 'move' ? `<input class="input mono" type="text" style="flex:1 1 150px;min-width:120px" aria-label="${esc(t('obs_rec_folder'))} – ${esc(t(key))}" placeholder="${esc(obsDefaultFolder(c, cond))}" value="${esc(med.folder || '')}" data-change="obsMediaFolder" data-id="${cond}" data-key="${m}">` : ''}
-        </div>`; }).join('')}
       </div>
-    </div>`;
+    </td></tr>` : ''}`;
   };
   // Aborted Match (no_end): a simple Keep/Delete choice under a game's outcome matrix. Its state mirrors the no_end
   // row's three media (all 'delete' → Delete, otherwise Keep); a click patches all three at once (ACT.obsNoEnd).
@@ -133,8 +132,8 @@
     selEvent: null, evFilter: 'all', copied: false,
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
-    autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'redsec', obsConflict: '', devSel: {}, newApp: '', liveIdx: -1, toast: '',
-    livePreview: false, preview: null, ffmpeg: null, obsShortcutCond: null, obsAdvancedOpen: null
+    autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', obsConflict: '', devSel: {}, newApp: '', liveIdx: -1, toast: '',
+    livePreview: false, preview: null, ffmpeg: null, obsShortcutCond: null, obsReplayOpen: null
   };
 
   // ---------- Abgeleitete Werte ----------
@@ -402,35 +401,43 @@
           <div class="row-flex"><h2 class="grow" style="font-size:18px">${esc(t('pl_' + p.id))}</h2><span class="status-text ${plugCls(s)}"><span class="dot"></span>${esc(psLabel(p.id, s))}</span></div>
           ${!p.enabled ? `<div class="notice row-flex"><span class="small" style="flex:1 1 260px">${esc(t('pl_off_note'))}</span><button type="button" class="btn s primary" data-act="plugOn" data-arg="${p.id}">${esc(t('turn_on'))}</button></div>` : ''}
           ${p.id === 'obs' ? (() => { const c = p.config;
-            const tab = ['redsec', 'multiplayer', 'advanced'].indexOf(S.obsTab) >= 0 ? S.obsTab : 'redsec';
+            const tab = S.obsTab;
+            const tabs = ['conn', 'redsec', 'multiplayer'];
             const triggers = (p.rules || []).filter((r) => r.action === 'save_replay');
             // Recording is on for a game when recordMatches is on and recordGames covers it ('both' covers both games).
             const gameOn = (game) => c.recordMatches && (c.recordGames === 'both' || c.recordGames === game);
             // The post-roll of a game falls back to the shared victorySeconds until its own field is set.
             const afterOf = (game) => { const v = game === 'redsec' ? c.victorySecondsRedsec : c.victorySecondsMultiplayer; return v != null ? v : c.victorySeconds; };
-            const warn = { redsec: false, multiplayer: false, advanced: (p.enabled && p.status === 'error') || (c.highlightReel && (!triggers.length || (S.ffmpeg && !S.ffmpeg.found))) };
-            // One game tab: the record toggle, its post-roll time (0-120 s) and the outcome matrix – the fixed
-            // conditions of this game, sorted by priority (rows the service does not have yet go last).
+            const connectionWarning = p.enabled && (p.status === 'error' || p.status === 'ruleFailed');
+            const reelWarn = c.highlightReel && (!triggers.length || (S.ffmpeg && !S.ffmpeg.found));
+            const replayOpen = S.obsReplayOpen ?? reelWarn;
             const gamePanel = (game) => {
-              const conds = (game === 'redsec' ? ['victory', 'kills', 'otherwise'] : ['kills', 'otherwise'])
+              const conds = (game === 'redsec' ? ['victory', 'defeat', 'full_match'] : ['kills', 'defeat', 'full_match'])
                 .filter((cond) => { const o = obsOutcomeOf(c, cond); return !o || !o.game || o.game === game || o.game === 'both'; })
                 .sort((a, b) => obsPri(c, a) - obsPri(c, b));
               return `
             <div class="stack" style="gap:12px">
-              <h3>${esc(t('obs_tab_' + game))}</h3>
-              <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${gameOn(game) ? 'checked' : ''} data-change="obsToggleGame" data-id="${game}"><span>${esc(t('obs_rec_toggle'))}</span></label>
-              <label class="row-flex small muted" style="gap:8px">${esc(t(game === 'redsec' ? 'obs_after_redsec' : 'obs_after_multiplayer'))}<input class="input num" type="number" min="0" max="120" step="1" style="width:70px" ${gameOn(game) ? '' : 'disabled'} value="${afterOf(game)}" data-change="${game === 'redsec' ? 'obsAfterRedsec' : 'obsAfterMultiplayer'}">s</label>
+              <div class="obs-mode-settings">
+                <label class="row-flex" style="gap:10px"><input class="check" type="checkbox" role="switch" ${gameOn(game) ? 'checked' : ''} data-change="obsToggleGame" data-id="${game}"><span>${esc(t('obs_rec_toggle'))}</span></label>
+                <label class="row-flex small muted" style="gap:8px">${esc(t(game === 'redsec' ? 'obs_after_redsec' : 'obs_after_multiplayer'))}<input class="input num" type="number" min="0" max="120" step="1" style="width:70px" ${gameOn(game) ? '' : 'disabled'} value="${afterOf(game)}" data-change="${game === 'redsec' ? 'obsAfterRedsec' : 'obsAfterMultiplayer'}">s</label>
+              </div>
               ${obsConflictBanner()}
-              <div class="stack-s" style="gap:10px;padding-top:8px;border-top:1px solid var(--border)">
-                <div class="row-flex" style="gap:10px;flex-wrap:wrap"><h3 class="grow">${esc(t('obs_rec_outcomes'))}</h3><span class="small muted">${esc(t('obs_matrix_hint'))}</span></div>
-                ${conds.map((cond, i) => obsMatrixRow(c, cond, i + 1, game)).join('')}
+              <div class="obs-outcomes">
+                <div class="obs-mode-settings"><h3>${esc(t('obs_rec_outcomes'))}</h3><span class="small muted">${esc(t('obs_matrix_hint'))}</span></div>
+                <div class="obs-matrix-scroll" tabindex="0" role="region" aria-label="${esc(t('obs_rec_outcomes'))}">
+                  <table class="obs-matrix">
+                    <thead><tr><th scope="col">${esc(t('obs_rec_condition'))}</th>${OBS_MEDIA.map(([, key]) => `<th scope="col">${esc(t(key))}</th>`).join('')}<th scope="col" aria-label="${esc(t('obs_shortcut_edit'))}"></th></tr></thead>
+                    <tbody>${[...conds, 'otherwise'].map((cond) => obsMatrixRow(c, cond)).join('')}</tbody>
+                  </table>
+                </div>
                 ${obsNoEndRow(c)}
               </div>
             </div>`; };
             return `
-            <div class="segmented" role="tablist" aria-label="${esc(t('pl_obs'))}">${['redsec', 'multiplayer', 'advanced'].map((id) => `
-              <button type="button" id="obs-tab-${id}" role="tab" aria-selected="${id === tab}" data-act="obsTab" data-arg="${id}">${esc(t('obs_tab_' + id))}${warn[id] ? `<span class="dot st-warn" role="img" aria-label="${esc(t('obs_tab_warn'))}"></span>` : ''}</button>`).join('')}</div>
-            ${tab === 'advanced' ? `
+            <div class="segmented" role="tablist" aria-label="${esc(t('pl_obs'))}">${tabs.map((id) => `
+              <button type="button" id="obs-tab-${id}" role="tab" aria-selected="${id === tab}" aria-controls="obs-panel" data-act="obsTab" data-arg="${id}">${esc(t('obs_tab_' + id))}${(id === 'conn' ? connectionWarning : reelWarn) ? `<span class="dot st-warn" role="img" aria-label="${esc(t('obs_tab_warn'))}"></span>` : ''}</button>`).join('')}</div>
+            <div class="stack" role="tabpanel" id="obs-panel" aria-labelledby="obs-tab-${tab}">
+            ${tab === 'conn' ? `
             <div class="stack" style="gap:12px">
               <h3>${esc(t('obs_conn'))}</h3>
               <div class="row-flex" style="align-items:flex-end">
@@ -441,16 +448,12 @@
               </div>
               ${p.enabled && (p.status === 'error' || p.status === 'ruleFailed') ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(p.lastError || t('obs_err'))}</div>` : ''}
               <span class="small muted">${esc(t('obs_hint'))}</span>
-              ${(() => {
-                // Collapsible 'Advanced' block: replay triggers and highlight-video options stay out of the main
-                // flow. Closed by default, but open on its own while the tab's warning applies (reel on without
-                // trigger or ffmpeg); an explicit toggle of the user wins.
-                const reelWarn = c.highlightReel && (!triggers.length || (S.ffmpeg && !S.ffmpeg.found));
-                const advOpen = S.obsAdvancedOpen != null ? S.obsAdvancedOpen : reelWarn;
-                return `
-              <div class="stack-s" style="gap:8px;padding-top:8px;border-top:1px solid var(--border)">
-                <button type="button" class="btn s" style="align-self:flex-start" aria-expanded="${advOpen}" data-act="obsAdvancedToggle"><span aria-hidden="true">${advOpen ? '▾' : '▸'}</span> ${esc(t('obs_adv_toggle'))}${reelWarn && !advOpen ? `<span class="dot st-warn" role="img" aria-label="${esc(t('obs_tab_warn'))}"></span>` : ''}</button>
-                ${advOpen ? `
+            </div>` : `
+              ${gamePanel(tab)}
+              <div class="stack-s obs-replay-settings">
+                <button type="button" class="btn s" style="align-self:flex-start" aria-expanded="${replayOpen}" data-act="obsReplayToggle"><span aria-hidden="true">${replayOpen ? '▾' : '▸'}</span> ${esc(t('obs_replay_settings'))}</button>
+                ${replayOpen ? `
+                <p class="small muted">${esc(t('obs_replay_shared'))}</p>
                 <div class="row-flex"><h3 class="grow">${esc(t('obs_triggers'))}</h3><button type="button" class="btn s" data-act="addReplayTrigger">${esc(t('obs_triggers_add'))}</button></div>
                 ${triggers.length ? triggers.map((r) => `
                 <div class="rule">
@@ -474,13 +477,8 @@
                   ${c.highlightReel && S.ffmpeg && !S.ffmpeg.found ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(S.ffmpeg.error || t('obs_reel_noffmpeg'))}</span><button type="button" class="btn s" data-act="installFfmpeg" ${S.ffmpeg.installing ? 'disabled' : ''}>${esc(t(S.ffmpeg.installing ? 'obs_reel_installing' : 'obs_reel_install'))}</button>${S.ffmpeg.error && !S.ffmpeg.installing
                     ? `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>` : ''}</div>` : ''}
                 </div>` : ''}
-              </div>`; })()}
-              <div class="stack-s" style="gap:10px;padding-top:8px;border-top:1px solid var(--border)">
-                <div class="row-flex" style="gap:10px;flex-wrap:wrap"><h3 class="grow">${esc(t('obs_matrix_advanced'))}</h3><span class="small muted">${esc(t('obs_matrix_hint'))}</span></div>
-                ${obsConflictBanner()}
-                ${['defeat', 'full_match'].map((cond, i) => obsMatrixRow(c, cond, i + 1, null)).join('')}
-              </div>
-            </div>` : gamePanel(tab)}`; })() : p.id === 'overlay' ? `
+              </div>`}
+            </div>`; })() : p.id === 'overlay' ? `
             <div class="stack" style="gap:12px">
               <span class="small muted">${esc(t('ov_intro'))}</span>
               <div class="row-flex" style="align-items:flex-end">
@@ -907,7 +905,7 @@
       S.addTarget = ''; S.addError = ''; saveSinks();
     },
     plugSel: (id) => { S.plugSel = id; },
-    obsTab: (id) => { S.obsTab = id; S.obsConflict = ''; },
+    obsTab: (id) => { S.obsTab = id; S.obsConflict = ''; S.obsShortcutCond = null; },
     // Keep/Delete choice for aborted matches (no_end) under a game's matrix: one patch for all three media.
     obsNoEnd: (action) => {
       const c0 = S.plugins.find((x) => x.id === 'obs').config;
@@ -917,13 +915,7 @@
     },
     // ⚙️ popover of one outcome row: the button toggles the row's shortcut editor (one row open at a time).
     obsShortcutOpen: (cond) => { S.obsShortcutCond = S.obsShortcutCond === cond ? null : cond; },
-    // Collapsible 'Advanced' block of the connection tab; its default follows the tab's warning until the user toggles.
-    obsAdvancedToggle: () => {
-      const p = S.plugins.find((x) => x.id === 'obs'); if (!p) return;
-      const c = p.config;
-      const reelWarn = c.highlightReel && (!((p.rules || []).some((r) => r.action === 'save_replay')) || (S.ffmpeg && !S.ffmpeg.found));
-      S.obsAdvancedOpen = !((S.obsAdvancedOpen != null) ? S.obsAdvancedOpen : reelWarn);
-    },
+    obsReplayToggle: (_, el) => { S.obsReplayOpen = el.getAttribute('aria-expanded') !== 'true'; },
     // Three-state action button of one outcome medium (arg "condition|medium|action"): saves only that medium via
     // saveObsMedia (conflict check and patch as before); a click on the already-set action changes nothing.
     obsMediaAction: (arg) => {
@@ -998,7 +990,6 @@
     obsDeleteReplays: (v, el) => saveObsExportCleanup(el.checked),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
-    obsKillRedsec: (v) => editPlug((p) => { p.config.killThresholdRedsec = obsKillN(v); }, 'obs'),
     obsKillMultiplayer: (v) => editPlug((p) => { p.config.killThresholdMultiplayer = obsKillN(v); }, 'obs'),
     obsGame: (v, el) => saveObsGame(el.dataset.id, v),
     obsMedia: (v, el) => saveObsMedia(el.dataset.id, el.dataset.key, { action: v }),

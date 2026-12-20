@@ -21,7 +21,7 @@ public sealed record UpdatePrompt(long Id, long Offer, Version Current, Version 
 /// was made for: a check that finds another manifest (or none) drops it, so an installer the Player has not seen is
 /// never installed, and a click for an older offer is ignored.
 /// Without Silent, an installed copy shows at most one dialog per version and session with <see cref="PromptRequested"/>
-/// (the changelog dialog), at the first tick while the game is not running and the release notes no longer load
+/// (the changelog dialog), after a check or tick while the game is not running and the release notes no longer load
 /// (limited by the notes timeout). The tray opens it only through <see cref="Show"/>, which marks its version as asked:
 /// from then on that version never asks again in this session, whatever happens to the dialog (withdrawn because the
 /// game started, another installer or SHA-256 of the same version found, Install failed, Later). Kept per version, so
@@ -61,7 +61,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
     /// <summary>The state changed; read it with <see cref="State"/>.</summary>
     public event Action? Changed;
 
-    /// <summary>Ask the Player whether to install the update now; raised once per version, on the timer thread.</summary>
+    /// <summary>Ask the Player whether to install after a check or timer tick. Subscribers dispatch to their UI thread.</summary>
     public event Action<UpdatePrompt>? PromptRequested;
 
     public JsonObject State()
@@ -143,6 +143,7 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
         {
             await notes; // never throws
         }
+        PromptIfDue();
     }
 
     /// <summary>The Player asked to install the update of <paramref name="offer"/> (the offer number the settings read
@@ -231,8 +232,12 @@ public sealed class UpdateService(Updater updater, Func<Config> config, Func<boo
     {
         bool due;
         lock (_lock) due = config().CheckForUpdates && !_busy && (_checkedAt is null || DateTimeOffset.Now - _checkedAt >= Every);
-        if (due) await CheckAsync(cancellationToken);
-        else await InstallIfWantedAsync(cancellationToken);
+        if (due)
+        {
+            await CheckAsync(cancellationToken);
+            return;
+        }
+        await InstallIfWantedAsync(cancellationToken);
         PromptIfDue();
     }
 

@@ -220,8 +220,8 @@ public sealed record Config(
 /// replay folder (or an absolute path), filled like a rule's text, "" for the replay folder.
 /// <see cref="DeleteReplaysAfterExport"/>: after the video is built, its replays go to the Recycle Bin.
 /// <see cref="Outcomes"/>: what happens with each medium at the end of a Match, by condition (<see cref="ObsOutcomeRule.Conditions"/>);
-/// <see cref="KillThreshold"/> is the least Kills of the <c>kills</c> condition, <see cref="KillThresholdRedsec"/> and
-/// <see cref="KillThresholdMultiplayer"/> the least Kills of it per game (unset: <see cref="KillThreshold"/>).
+/// <see cref="KillThresholdMultiplayer"/> is the least Kills of the <c>kills</c> condition for multiplayer
+/// (unset: <see cref="KillThreshold"/>).
 /// <see cref="VictorySeconds"/>: how long a Victory keeps recording after the end of its Match, before its Outcome runs.
 /// The members marked "legacy" are the settings of before (one Outcome object per condition, <c>save_replay</c> rules),
 /// computed from the new ones and written into them for legacy callers.</summary>
@@ -268,15 +268,13 @@ public sealed record ObsSettings
     public double ClipSeconds { get; init; } = 10;
     public string ReelFolder { get; init; } = "";
 
-    /// <summary>The least Kills of the <c>kills</c> condition of before, for games without their own
-    /// <see cref="KillThresholdRedsec"/>/<see cref="KillThresholdMultiplayer"/> and as the legacy default folder name.</summary>
+    /// <summary>The fallback for <see cref="KillThresholdMultiplayer"/> and part of the legacy default folder name.</summary>
     public int KillThreshold { get; init; } = 5;
 
     int? killThresholdRedsec;
     int? killThresholdMultiplayer;
 
-    /// <summary>The least Kills of the <c>kills</c> condition in a REDSEC Match. Unset (a config of before, which only has
-    /// <see cref="KillThreshold"/>): <see cref="KillThreshold"/>.</summary>
+    /// <summary>Legacy REDSEC kill threshold, retained for settings compatibility.</summary>
     public int KillThresholdRedsec
     {
         get => killThresholdRedsec ?? KillThreshold;
@@ -483,7 +481,7 @@ public sealed record ObsSettings
     internal const string SupersededMatchReason = "next_match_started";
 
     /// <summary>The Outcome of a <c>match_ended</c>. No end takes precedence, then the lowest priority among the rules of this game
-    /// (or <c>both</c>) whose condition fits: victory, defeat, kills (with the game's own threshold) or full_match (any recognized end).
+    /// (or <c>both</c>) whose condition fits: victory, defeat, kills (outside REDSEC) or full_match (any recognized end).
     /// Otherwise is the fallback.</summary>
     public ObsOutcomeRule OutcomeOf(GameEvent ended)
     {
@@ -493,8 +491,8 @@ public sealed record ObsSettings
             return OutcomeRule("no_end")!;
 
         var game = ended.Data.GetValueOrDefault("game");
-        var threshold = game switch { "redsec" => KillThresholdRedsec, "multiplayer" => KillThresholdMultiplayer, _ => KillThreshold };
-        var enoughKills = int.TryParse(ended.Data.GetValueOrDefault("kills"), out var kills) && kills >= threshold;
+        var threshold = game == "multiplayer" ? KillThresholdMultiplayer : KillThreshold;
+        var enoughKills = game != "redsec" && int.TryParse(ended.Data.GetValueOrDefault("kills"), out var kills) && kills >= threshold;
         return Outcomes.Where(o => o is not null && AppliesToGame(o.Game, game) && o.Condition switch
         {
             "victory" => result == "victory",

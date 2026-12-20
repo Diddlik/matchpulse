@@ -10,9 +10,9 @@ namespace MatchPulse;
 enum UpdateChoice { Later, Install, Withdrawn }
 
 /// <summary>
-/// The changelog dialog for an offered update (see <see cref="UpdateService.PromptRequested"/>): the versions, the release
-/// notes as plain text (they are untrusted markdown and never rendered as HTML), a link to the release page, and
-/// Install / Later. It is shown modeless (<see cref="Form.Show()"/>), where button DialogResults do not close a form, so
+/// The changelog dialog shows release notes as plain text, a link to the release page, and either Install / Later
+/// for an offer or Close for an installed update. It is shown modeless (<see cref="Form.Show()"/>),
+/// where button DialogResults do not close a form, so
 /// both buttons set <see cref="Choice"/> and call <see cref="Form.Close"/> themselves. There is no AcceptButton and the
 /// dialog opens with the focus on the release notes (read-only), so an Enter already on its way (a window that opened
 /// unexpectedly) does nothing: Install needs a click or Tab to it first. Escape clicks Later (CancelButton) and the
@@ -22,8 +22,8 @@ enum UpdateChoice { Later, Install, Withdrawn }
 /// </summary>
 sealed class UpdateDialog : Form
 {
-    /// <summary>The request this dialog shows; its answer goes back with it.</summary>
-    public UpdatePrompt Prompt { get; }
+    /// <summary>The request this dialog answers, if it shows an offer.</summary>
+    public UpdatePrompt? Prompt { get; }
 
     /// <summary>The answer, read when the dialog has closed.</summary>
     public UpdateChoice Choice { get; private set; } = UpdateChoice.Later;
@@ -37,10 +37,16 @@ sealed class UpdateDialog : Form
     }
 
     public UpdateDialog(UpdatePrompt prompt, string language, Icon icon)
+        : this(prompt.Current, prompt.Latest, prompt.Notes, prompt.ReleaseUrl, language, icon, prompt) { }
+
+    public UpdateDialog(Version current, Changelog changelog, string releaseUrl, string language, Icon icon)
+        : this(current, current, changelog, releaseUrl, language, icon, null) { }
+
+    UpdateDialog(Version previous, Version current, Changelog changelog, string releaseUrl, string language, Icon icon, UpdatePrompt? prompt)
     {
         Prompt = prompt;
         string T(string key) => Ui.T(language, key);
-        Text = T("UpdateTitle");
+        Text = T(prompt is null ? "AlreadyUpdatedTitle" : "UpdateTitle");
         Icon = icon;
         TopMost = false;
         ShowInTaskbar = true;
@@ -58,7 +64,7 @@ sealed class UpdateDialog : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             Font = new Font(Font.FontFamily, Font.Size * 1.2f, FontStyle.Bold),
-            Text = string.Format(T("UpdateVersions"), prompt.Current, prompt.Latest),
+            Text = prompt is null ? string.Format(T("Updated"), current) : string.Format(T("UpdateVersions"), previous, current),
             Padding = new Padding(0, 0, 0, 8),
         };
 
@@ -70,7 +76,7 @@ sealed class UpdateDialog : Form
             ScrollBars = ScrollBars.Vertical,
             WordWrap = true,
             BackColor = SystemColors.Window,
-            Text = NotesText(prompt.Notes, T("UpdateNoNotes")),
+            Text = NotesText(changelog, T("UpdateNoNotes")),
         };
 
         var hint = new Label
@@ -80,7 +86,7 @@ sealed class UpdateDialog : Form
             ForeColor = SystemColors.GrayText,
             Padding = new Padding(0, 6, 0, 0),
             Text = T("UpdateNotesIncomplete"),
-            Visible = prompt.Notes.Notes.Count > 0 && !prompt.Notes.Complete,
+            Visible = changelog.Notes.Count > 0 && !changelog.Complete,
         };
 
         var link = new LinkLabel
@@ -90,11 +96,9 @@ sealed class UpdateDialog : Form
             Anchor = AnchorStyles.Left,
             Margin = new Padding(0, 8, 0, 0),
         };
-        link.LinkClicked += (_, _) => OpenReleasePage(prompt.ReleaseUrl);
+        link.LinkClicked += (_, _) => OpenReleasePage(releaseUrl);
 
-        var install = new Button { Text = T("UpdateInstall"), AutoSize = true, MinimumSize = new Size(100, 0) };
-        var later = new Button { Text = T("UpdateLater"), AutoSize = true, MinimumSize = new Size(100, 0) };
-        install.Click += (_, _) => { Choice = UpdateChoice.Install; Close(); };
+        var later = new Button { Text = T(prompt is null ? "UpdateClose" : "UpdateLater"), AutoSize = true, MinimumSize = new Size(100, 0) };
         later.Click += (_, _) => { Choice = UpdateChoice.Later; Close(); };
         CancelButton = later; // no AcceptButton: Enter never installs unless Install itself has the focus
 
@@ -106,7 +110,12 @@ sealed class UpdateDialog : Form
             WrapContents = false,
         };
         buttons.Controls.Add(later);
-        buttons.Controls.Add(install);
+        if (prompt is not null)
+        {
+            var install = new Button { Text = T("UpdateInstall"), AutoSize = true, MinimumSize = new Size(100, 0), TabIndex = 1 };
+            install.Click += (_, _) => { Choice = UpdateChoice.Install; Close(); };
+            buttons.Controls.Add(install);
+        }
 
         var bottom = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 2, Padding = new Padding(0, 8, 0, 0) };
         bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -124,7 +133,6 @@ sealed class UpdateDialog : Form
         bottom.TabIndex = 1;
         buttons.TabIndex = 0;
         later.TabIndex = 0;
-        install.TabIndex = 1;
         link.TabIndex = 2;
         ActiveControl = notes;
         Shown += (_, _) =>

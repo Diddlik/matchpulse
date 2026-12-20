@@ -89,7 +89,10 @@ public sealed class Updater(HttpClient http, Version current, string baseUrl = U
     /// date, so a later maintenance release can stand before older matching ones: every <c>Link: rel="next"</c> page of
     /// the same repository is read, up to <see cref="MaxNotePages"/>. Throws when the first page fails; a later page that
     /// fails (e.g. the rate limit), the page limit or a next link elsewhere give the notes so far as incomplete.</summary>
-    public async Task<Changelog> ReleaseNotesAsync(Version latest, CancellationToken cancellationToken)
+    public Task<Changelog> ReleaseNotesAsync(Version latest, CancellationToken cancellationToken) =>
+        ReleaseNotesAsync(current, latest, cancellationToken);
+
+    internal async Task<Changelog> ReleaseNotesAsync(Version previous, Version latest, CancellationToken cancellationToken)
     {
         if (_api is null) return Changelog.None;
         var notes = new List<ReleaseNote>();
@@ -118,7 +121,7 @@ public sealed class Updater(HttpClient http, Version current, string baseUrl = U
                 if (release is not JsonObject r) continue;
                 if (Flag(r, "draft") || Flag(r, "prerelease")) continue;
                 var tag = Text(r, "tag_name");
-                if (!TryParseTag(tag, out var version) || version <= current || version > latest) continue;
+                if (!TryParseTag(tag, out var version) || version <= previous || version > latest) continue;
                 // Own link from the original tag, not the API's html_url.
                 notes.Add(new ReleaseNote(version, Text(r, "name") ?? tag!, Text(r, "body") ?? "", $"{baseUrl}/tag/{Uri.EscapeDataString(tag!)}"));
             }
