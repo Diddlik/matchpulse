@@ -18,7 +18,7 @@ Kein Framework, kein Build-Schritt, keine Netzwerkzugriffe.
 
 Seiten: Übersicht, Ereignisse, Live-Monitor, Ziele, Plugins (OBS-Steuerung, Audio-Steuerung), Einstellungen, Diagnose, Protokoll.
 
-Die Plugin-Seite zeigt OBS in drei Tabs: *Verbindung* (Host, Port, Passwort, Test), *Aufnahme & Medien* (Aufnahme pro Spiel, Replay-Trigger, Highlight-Video) und *Regeln* (Outcomes mit Priorität, Aktionsauswahl je Medium, Tastenkürzel, „Replays nach erfolgreichem Export löschen“); Tabs mit Problemen tragen einen Warmpunkt. Bilder kommen von `https://matchpulse.local/diagnostics/…` und `https://matchpulse.local/kills/…` (Ordner `%APPDATA%\MatchPulse`).
+Die Plugin-Seite zeigt OBS in drei Tabs: *REDSEC* und *Multiplayer* (Aufnahme pro Spiel, Outcomes des Spiels mit Priorität und Aktionsauswahl je Medium, Behalten/Löschen-Wahl für abgebrochene Matches, ⚙-Popover je Zeile für das Tastenkürzel) und *Verbindung & Erweitert* (Host, Port, Passwort, Test; einklappbarer Erweitert-Bereich mit Replay-Trigger, Highlight-Video und „Replays nach erfolgreichem Export löschen“; Matrix mit Niederlage und Ganzem Match); Tabs mit Problemen tragen einen Warmpunkt. Bilder kommen von `https://matchpulse.local/diagnostics/…` und `https://matchpulse.local/kills/…` (Ordner `%APPDATA%\MatchPulse`).
 
 ## Einbinden in WinForms (WebView2)
 
