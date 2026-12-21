@@ -33,8 +33,8 @@ sealed class TrayApp : ApplicationContext
     readonly MatchNote _note = new();
     MatchNoteForm? _noteForm, _notePreview;
     MatchNoteView? _noteView; // what the Match Note shows, null when hidden
-    (DateTimeOffset StartedAt, Rectangle Bounds)? _noteMonitor; // chosen once per Match and on settings changes: finding the game window is slow
-    string? _lastGameMonitor;
+    readonly NoteMonitorTracker _noteMonitors = new(Monitors, GameMonitor, GameWatcher.IsGameRunning);
+    readonly System.Windows.Forms.Timer _noteMonitorTimer = new() { Interval = 1000 }; // re-checks while the Match Note monitor is provisional
     readonly CancellationTokenSource _stop = new();
     readonly Thread _watcher;
     MainWindow? _window, _liveWindow;
@@ -54,6 +54,7 @@ sealed class TrayApp : ApplicationContext
         _hub.Monitors = Monitors;
         _hub.MatchNotePreview += open => _ui.Post(_ => ShowNotePreview(open), null);
         _note.Changed += view => _ui.Post(_ => ShowNote(view), null);
+        _noteMonitorTimer.Tick += (_, _) => RefreshProvisionalNoteMonitor();
         _hub.CopyRequested += text => _ui.Post(_ => { if (text != "") Clipboard.SetText(text); }, null); // the clipboard needs the UI (STA) thread
         file.Written += _hub.Logged;
         try
@@ -86,12 +87,12 @@ sealed class TrayApp : ApplicationContext
                     if (running)
                     {
                         WithdrawStaleUpdateDialog();
-                        var game = GameWatcher.FindGameWindow();
-                        if (game != 0) _lastGameMonitor = Screen.FromHandle(game).DeviceName;
+                        _noteMonitors.OnGameRunningChanged(true);
+                        RefreshProvisionalNoteMonitor();
                     }
                     else
                     {
-                        _lastGameMonitor = null;
+                        _noteMonitors.OnGameRunningChanged(false);
                         ShowInstalledUpdate();
                     }
                 }, null);
@@ -139,7 +140,7 @@ sealed class TrayApp : ApplicationContext
             if (before.AutoInstallUpdates != config.AutoInstallUpdates) WithdrawStaleUpdateDialog(); // Silent on: the next tick installs
             if (before.MatchNote != config.MatchNote || before.UiLanguage != config.UiLanguage || before.Theme != config.Theme)
             {
-                _noteMonitor = null;
+                _noteMonitors.Invalidate();
                 ShowNote(_noteView);
                 if (_notePreview is { IsDisposed: false }) ShowNotePreview(true);
             }
@@ -372,6 +373,7 @@ sealed class TrayApp : ApplicationContext
         _noteView = view;
         if (view is null || !Config.MatchNote.Enabled || !Config.Active)
         {
+            _noteMonitorTimer.Stop();
             _noteForm?.Close();
             return;
         }
@@ -379,10 +381,32 @@ sealed class TrayApp : ApplicationContext
         {
             _noteForm = new MatchNoteForm(preview: false);
             var form = _noteForm;
-            form.FormClosed += (_, _) => { if (_noteForm == form && _noteView?.Result is not null) _noteView = null; }; // faded out after the result
+            form.FormClosed += (_, _) =>
+            {
+                if (_noteForm == form)
+                {
+                    _noteMonitorTimer.Stop();
+                    if (_noteView?.Result is not null) _noteView = null; // faded out after the result
+                }
+            };
         }
-        if (_noteMonitor?.StartedAt != view.StartedAt) _noteMonitor = (view.StartedAt, NoteMonitor());
-        _noteForm.Show(view, Config, _noteMonitor.Value.Bounds);
+        var monitor = _noteMonitors.ForMatch(view.StartedAt, Config.MatchNote.Monitor);
+        if (_noteMonitors.IsProvisional) _noteMonitorTimer.Start();
+        else _noteMonitorTimer.Stop();
+        _noteForm.Show(view, Config, monitor);
+    }
+
+    // Re-checks for the BF6 window while the Match Note monitor was chosen without knowing it.
+    void RefreshProvisionalNoteMonitor()
+    {
+        if (_noteView is null || !Config.MatchNote.Enabled || !Config.Active || _noteForm is not { IsDisposed: false })
+        {
+            _noteMonitorTimer.Stop();
+            return;
+        }
+        var updated = _noteMonitors.TryResolveProvisional(Config.MatchNote.Monitor);
+        if (!_noteMonitors.IsProvisional) _noteMonitorTimer.Stop();
+        if (updated is { } monitor) _noteForm.Show(_noteView, Config, monitor);
     }
 
     // "Set position": a draggable Match Note with example content; "Done" in the window closes it.
@@ -398,16 +422,10 @@ sealed class TrayApp : ApplicationContext
             _notePreview = new MatchNoteForm(preview: true);
             _notePreview.Moved += _hub.MatchNoteMoved;
         }
-        _notePreview.Show(new MatchNoteView("RAPID ROYALE – TRIOS", "MIRAK-TAL: FLUSSUFER", 3, DateTimeOffset.Now.AddMinutes(-4), null), Config, NoteMonitor());
+        _notePreview.Show(new MatchNoteView("RAPID ROYALE – TRIOS", "MIRAK-TAL: FLUSSUFER", 3, DateTimeOffset.Now.AddMinutes(-4), null), Config, _noteMonitors.ForPreview(Config.MatchNote.Monitor));
     }
 
-    Rectangle NoteMonitor()
-    {
-        var game = GameWatcher.FindGameWindow();
-        if (game != 0) _lastGameMonitor = Screen.FromHandle(game).DeviceName;
-        else if (!GameWatcher.IsGameRunning()) _lastGameMonitor = null;
-        return MatchNote.Choose(Monitors(), Config.MatchNote.Monitor, _lastGameMonitor).Bounds;
-    }
+    static string? GameMonitor() => GameWatcher.FindGameWindow() is var game && game != 0 ? Screen.FromHandle(game).DeviceName : null;
 
     static NoteMonitor[] Monitors() => [.. Screen.AllScreens.Select(s => new NoteMonitor(s.DeviceName, s.Bounds, s.Primary))];
 
@@ -455,7 +473,9 @@ sealed class TrayApp : ApplicationContext
         _window?.Close();
         _liveWindow?.Close();
         _updateDialog?.Close();
+        _noteMonitorTimer.Stop();
         _noteForm?.Close();
+        _noteMonitorTimer.Dispose();
         _notePreview?.Close();
         _tray.Visible = false;
         _tray.Dispose();
@@ -495,5 +515,56 @@ sealed class TrayApp : ApplicationContext
             g.FillEllipse(brush, 1, 1, 14, 14);
         }
         return Icon.FromHandle(bitmap.GetHicon());
+    }
+}
+
+/// <summary>
+/// Chooses and caches the Match Note monitor per Match. Choices made without a known game monitor are provisional and
+/// re-evaluated until the BF6 window's monitor is detected. Never modifies saved settings.
+/// </summary>
+internal sealed class NoteMonitorTracker(Func<IReadOnlyList<NoteMonitor>> monitors, Func<string?> gameMonitor, Func<bool> isGameRunning)
+{
+    (DateTimeOffset StartedAt, Rectangle Bounds, bool Provisional)? _current;
+    string? _lastGameMonitor;
+
+    public bool IsProvisional => _current is { Provisional: true };
+
+    public void OnGameRunningChanged(bool running)
+    {
+        if (running)
+        {
+            if (gameMonitor() is { } monitor) _lastGameMonitor = monitor;
+        }
+        else _lastGameMonitor = null;
+    }
+
+    public void Invalidate() => _current = null;
+
+    public Rectangle ForPreview(string setting) => Choose(setting).Bounds;
+
+    public Rectangle ForMatch(DateTimeOffset startedAt, string setting)
+    {
+        if (_current is { } current && current.StartedAt == startedAt && !current.Provisional)
+            return current.Bounds;
+        var (bounds, provisional) = Choose(setting);
+        _current = (startedAt, bounds, provisional);
+        return bounds;
+    }
+
+    public Rectangle? TryResolveProvisional(string setting)
+    {
+        if (_current is not { Provisional: true } current)
+            return null;
+        var (bounds, provisional) = Choose(setting);
+        _current = (current.StartedAt, bounds, provisional);
+        return bounds != current.Bounds ? bounds : null;
+    }
+
+    (Rectangle Bounds, bool Provisional) Choose(string setting)
+    {
+        var game = gameMonitor();
+        if (game is not null) _lastGameMonitor = game;
+        else if (!isGameRunning()) _lastGameMonitor = null;
+        return (MatchNote.Choose(monitors(), setting, _lastGameMonitor).Bounds, _lastGameMonitor is null);
     }
 }

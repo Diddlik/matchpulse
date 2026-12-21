@@ -161,4 +161,86 @@ public sealed class MatchNoteTests
         ];
         Assert.Equal(new Point(100, 100), MatchNote.SlideFrom(center, new Rectangle(100, 100, 280, 100), surrounding));
     }
+
+    [Fact]
+    public void Provisional_choice_moves_to_another_monitor_when_the_game_window_appears()
+    {
+        string? game = null;
+        var lookups = 0;
+        var tracker = new NoteMonitorTracker(() => [Primary, Second], () => { lookups++; return game; }, () => true);
+
+        Assert.Equal(Primary.Bounds, tracker.ForMatch(Start, Primary.Id));
+        Assert.True(tracker.IsProvisional);
+        Assert.Null(tracker.TryResolveProvisional(Primary.Id));
+        Assert.True(tracker.IsProvisional);
+
+        game = Primary.Id;
+        Assert.Equal(Second.Bounds, tracker.TryResolveProvisional(Primary.Id));
+        Assert.False(tracker.IsProvisional);
+
+        var lookupsBefore = lookups;
+        Assert.Equal(Second.Bounds, tracker.ForMatch(Start, Primary.Id));
+        Assert.Equal(lookupsBefore, lookups);
+    }
+
+    [Fact]
+    public void Provisional_choice_that_already_avoids_the_game_monitor_finalizes_without_moving()
+    {
+        string? game = null;
+        var tracker = new NoteMonitorTracker(() => [Primary, Second], () => game, () => true);
+
+        Assert.Equal(Second.Bounds, tracker.ForMatch(Start, "auto"));
+        Assert.True(tracker.IsProvisional);
+
+        game = Primary.Id;
+        Assert.Null(tracker.TryResolveProvisional("auto"));
+        Assert.False(tracker.IsProvisional);
+    }
+
+    [Fact]
+    public void Provisional_choice_also_resolves_on_the_next_ForMatch_call_during_the_same_match()
+    {
+        string? game = null;
+        var tracker = new NoteMonitorTracker(() => [Primary, Second], () => game, () => true);
+
+        Assert.Equal(Second.Bounds, tracker.ForMatch(Start, "auto"));
+        Assert.True(tracker.IsProvisional);
+
+        game = Second.Id;
+        Assert.Equal(Primary.Bounds, tracker.ForMatch(Start, "auto"));
+        Assert.False(tracker.IsProvisional);
+    }
+
+    [Fact]
+    public void Remembered_game_monitor_is_reused_while_game_runs_and_cleared_when_game_exits()
+    {
+        string? game = Primary.Id;
+        var running = true;
+        var tracker = new NoteMonitorTracker(() => [Primary, Second], () => game, () => running);
+
+        tracker.OnGameRunningChanged(true);
+        game = null;
+
+        Assert.Equal(Second.Bounds, tracker.ForMatch(Start, Primary.Id));
+        Assert.False(tracker.IsProvisional);
+
+        running = false;
+        tracker.OnGameRunningChanged(false);
+
+        Assert.Equal(Primary.Bounds, tracker.ForMatch(Start.AddMinutes(10), Primary.Id));
+        Assert.True(tracker.IsProvisional);
+    }
+
+    [Fact]
+    public void Invalidate_re_evaluates_the_match_monitor_and_ForPreview_does_not_change_match_state()
+    {
+        var tracker = new NoteMonitorTracker(() => [Primary, Second, Third], () => Primary.Id, () => true);
+
+        Assert.Equal(Second.Bounds, tracker.ForMatch(Start, Second.Id));
+        Assert.Equal(Third.Bounds, tracker.ForPreview(Third.Id));
+        Assert.Equal(Second.Bounds, tracker.ForMatch(Start, Third.Id));
+
+        tracker.Invalidate();
+        Assert.Equal(Third.Bounds, tracker.ForMatch(Start, Third.Id));
+    }
 }
