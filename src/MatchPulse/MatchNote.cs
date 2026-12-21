@@ -53,10 +53,11 @@ public sealed class MatchNote : IEventSink
         Changed?.Invoke(null);
     }
 
-    /// <summary>The monitor for the note: the chosen one, else (<c>auto</c> or missing) the first monitor without the game
-    /// (<paramref name="game"/>, the monitor of the <c>bf6</c> window; unknown: the first that is not primary), else the game's.</summary>
+    /// <summary>The monitor for the note: the chosen one if connected and not the game's (<paramref name="game"/>,
+    /// the monitor of the <c>bf6</c> window), else the first other monitor (when <paramref name="game"/> is unknown:
+    /// the chosen one, else the first that is not primary), else the game's or the primary monitor.</summary>
     public static NoteMonitor Choose(IReadOnlyList<NoteMonitor> monitors, string setting, string? game) =>
-        monitors.FirstOrDefault(m => m.Id == setting)
+        monitors.FirstOrDefault(m => m.Id == setting && m.Id != game)
         ?? monitors.FirstOrDefault(m => game is null ? !m.Primary : m.Id != game)
         ?? monitors.FirstOrDefault(m => m.Id == game)
         ?? monitors.First(m => m.Primary);
@@ -72,18 +73,24 @@ public sealed class MatchNote : IEventSink
 
     static double Fraction(int offset, int free) => free <= 0 ? 0 : Math.Clamp((double)offset / free, 0, 1);
 
-    /// <summary>Where the note starts sliding in: just outside the monitor edge nearest to it.</summary>
-    public static Point SlideFrom(Rectangle monitor, Rectangle note)
+    /// <summary>Where the note starts sliding in: just outside the nearest monitor edge whose start rectangle
+    /// does not intersect any of <paramref name="otherMonitors"/>, or at <paramref name="note"/>'s location if no edge is free.</summary>
+    public static Point SlideFrom(Rectangle monitor, Rectangle note, IReadOnlyList<Rectangle>? otherMonitors = null)
     {
-        var left = note.Left - monitor.Left;
-        var right = monitor.Right - note.Right;
-        var top = note.Top - monitor.Top;
-        var bottom = monitor.Bottom - note.Bottom;
-        var nearest = Math.Min(Math.Min(left, right), Math.Min(top, bottom));
-        return nearest == left ? new(monitor.Left - note.Width, note.Top)
-            : nearest == right ? new(monitor.Right, note.Top)
-            : nearest == top ? new(note.Left, monitor.Top - note.Height)
-            : new(note.Left, monitor.Bottom);
+        (int Distance, Point Start)[] edges =
+        [
+            (note.Left - monitor.Left, new(monitor.Left - note.Width, note.Top)),
+            (monitor.Right - note.Right, new(monitor.Right, note.Top)),
+            (note.Top - monitor.Top, new(note.Left, monitor.Top - note.Height)),
+            (monitor.Bottom - note.Bottom, new(note.Left, monitor.Bottom)),
+        ];
+        foreach (var (_, start) in edges.OrderBy(e => e.Distance))
+        {
+            var startRect = new Rectangle(start, note.Size);
+            if (otherMonitors is null || !otherMonitors.Any(m => startRect.IntersectsWith(m)))
+                return start;
+        }
+        return note.Location;
     }
 
     public override string ToString() => "Match Note";

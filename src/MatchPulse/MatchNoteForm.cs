@@ -6,7 +6,7 @@ namespace MatchPulse;
 
 /// <summary>
 /// The Match Note on screen (see <see cref="MatchNote"/>): topmost, click-through, never takes the focus, no taskbar entry,
-/// like <see cref="Overlay"/>. Slides in from the nearest monitor edge, shows the result for about 10 s, then fades out.
+/// like <see cref="Overlay"/>. Slides in from the nearest free monitor edge, shows the result for about 10 s, then fades out.
 /// As a preview (<c>Set position</c>) it can be dragged instead and reports where in <see cref="Moved"/>.
 /// </summary>
 sealed class MatchNoteForm : Form
@@ -50,6 +50,7 @@ sealed class MatchNoteForm : Form
         _language = config.UiLanguage;
         _dark = config.Theme == "dark" || config.Theme == "system" && Registry.GetValue(
             @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) is 0;
+        var monitorChanged = _monitor != monitor;
         _monitor = monitor;
         _opacity = settings.Opacity;
         if (_font?.Size != settings.FontSize)
@@ -62,10 +63,10 @@ sealed class MatchNoteForm : Form
         Size = target.Size;
         BackColor = _dark ? Color.FromArgb(22, 26, 32) : Color.FromArgb(248, 249, 251);
         _fadeAt = view.Result is null || _preview ? null : _fadeAt ?? DateTime.Now + ResultShown;
-        if (!Visible || newMatch && !_preview)
+        if (!Visible || (newMatch || monitorChanged) && !_preview)
         {
-            Opacity = _opacity;
-            Location = _preview ? _target : MatchNote.SlideFrom(monitor, target);
+            if (!Visible || newMatch || _fadeAt is null) Opacity = _opacity;
+            Location = _preview ? _target : MatchNote.SlideFrom(monitor, target, [.. Screen.AllScreens.Select(s => s.Bounds).Where(b => b != monitor)]);
             if (!Visible) Show();
         }
         else if (_fadeAt is null) Opacity = _opacity; // a shown preview keeps where it was dragged

@@ -34,6 +34,7 @@ sealed class TrayApp : ApplicationContext
     MatchNoteForm? _noteForm, _notePreview;
     MatchNoteView? _noteView; // what the Match Note shows, null when hidden
     (DateTimeOffset StartedAt, Rectangle Bounds)? _noteMonitor; // chosen once per Match and on settings changes: finding the game window is slow
+    string? _lastGameMonitor;
     readonly CancellationTokenSource _stop = new();
     readonly Thread _watcher;
     MainWindow? _window, _liveWindow;
@@ -82,8 +83,17 @@ sealed class TrayApp : ApplicationContext
                 _hub.SetGameRunning(running);
                 _ui.Post(_ =>
                 {
-                    if (running) WithdrawStaleUpdateDialog();
-                    else ShowInstalledUpdate();
+                    if (running)
+                    {
+                        WithdrawStaleUpdateDialog();
+                        var game = GameWatcher.FindGameWindow();
+                        if (game != 0) _lastGameMonitor = Screen.FromHandle(game).DeviceName;
+                    }
+                    else
+                    {
+                        _lastGameMonitor = null;
+                        ShowInstalledUpdate();
+                    }
                 }, null);
             },_hub.KillPicture, LearnMatchNames, _hub.Preview, _hub.SetCapture))
             { IsBackground = true, Name = "Game Watcher" };
@@ -394,7 +404,9 @@ sealed class TrayApp : ApplicationContext
     Rectangle NoteMonitor()
     {
         var game = GameWatcher.FindGameWindow();
-        return MatchNote.Choose(Monitors(), Config.MatchNote.Monitor, game == 0 ? null : Screen.FromHandle(game).DeviceName).Bounds;
+        if (game != 0) _lastGameMonitor = Screen.FromHandle(game).DeviceName;
+        else if (!GameWatcher.IsGameRunning()) _lastGameMonitor = null;
+        return MatchNote.Choose(Monitors(), Config.MatchNote.Monitor, _lastGameMonitor).Bounds;
     }
 
     static NoteMonitor[] Monitors() => [.. Screen.AllScreens.Select(s => new NoteMonitor(s.DeviceName, s.Bounds, s.Primary))];
