@@ -228,18 +228,20 @@ public sealed class PictureWatch
 
     internal static void AppendFingerprint(IncrementalHash hash, Mat image, byte[] buffer)
     {
+        var rows = image.Rows;
+        var cols = image.Cols;
         Span<byte> header = stackalloc byte[12];
-        BinaryPrimitives.WriteInt32LittleEndian(header[0..4], image.Rows);
-        BinaryPrimitives.WriteInt32LittleEndian(header[4..8], image.Cols);
-        BinaryPrimitives.WriteInt32LittleEndian(header[8..12], image.Type());
+        BinaryPrimitives.WriteInt32LittleEndian(header[0..4], rows);
+        BinaryPrimitives.WriteInt32LittleEndian(header[4..8], cols);
+        BinaryPrimitives.WriteInt32LittleEndian(header[8..12], image.Type().Value);
         hash.AppendData(header);
 
-        var rowBytes = checked(image.Cols * image.ElemSize());
-        if (rowBytes == 0 || image.Rows == 0) return;
+        var rowBytes = checked(cols * image.ElemSize());
+        if (rowBytes == 0 || rows == 0) return;
 
         if (image.IsContinuous())
         {
-            var remaining = checked((long)image.Rows * rowBytes);
+            var remaining = checked((long)rows * rowBytes);
             var ptr = image.Data;
             while (remaining > 0)
             {
@@ -252,7 +254,7 @@ public sealed class PictureWatch
             return;
         }
 
-        for (var y = 0; y < image.Rows; y++)
+        for (var y = 0; y < rows; y++)
         {
             var remaining = rowBytes;
             var ptr = image.Ptr(y);

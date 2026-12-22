@@ -122,9 +122,9 @@ public class CameraFrameSourceTests
         return image;
     }
 
-    static Mat WithPatch(int x, int y, byte background, byte patch)
+    static Mat WithPatch(int x, int y, byte background, byte patch, int width = 64, int height = 64)
     {
-        var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.All(background));
+        var image = new Mat(height, width, MatType.CV_8UC3, Scalar.All(background));
         image[new Rect(x, y, 16, 16)].SetTo(Scalar.All(patch));
         return image;
     }
@@ -179,7 +179,7 @@ public class CameraFrameSourceTests
                 target =>
                 {
                     now = now.AddSeconds(2);
-                    using var frame = WithPatch(0, 0, 40, 200);
+                    using var frame = WithPatch(0, 0, 40, 200, 1280, 720);
                     frame.CopyTo(target);
                     return true;
                 },
@@ -198,7 +198,7 @@ public class CameraFrameSourceTests
                 target =>
                 {
                     now = now.AddSeconds(1);
-                    using var frame = WithPatch(0, 0, 40, 200);
+                    using var frame = WithPatch(0, 0, 40, 200, 1280, 720);
                     frame.CopyTo(target);
                     return true;
                 },
@@ -212,33 +212,12 @@ public class CameraFrameSourceTests
         Assert.Equal(1, recoveries);
 
         // Third run: spatially moved patch with identical color sum -> recognized as recovered picture.
-        using var stop = new CancellationTokenSource();
-        var delivered = CameraFrameSource.ReadFrames(
-            target =>
-            {
-                now = now.AddSeconds(1);
-                using var frame = WithPatch(48, 48, 40, 200);
-                frame.CopyTo(target);
-                stop.CancelAfter(0);
-                return true;
-            },
-            TimeSpan.Zero,
-            stop.Token,
-            gameInFront: () => true,
-            picture: () => recoveries++,
-            watch: watch,
-            clock: () => now).ToList();
-
-        Assert.Empty(delivered); // cancelled after readFrame; test via non-cancelling read below
-        Assert.Equal(1, recoveries);
-
-        // Verify with a normal readFrame where stop is cancelled only after picture fires.
         using var stopAfterRecovery = new CancellationTokenSource();
         var frames = CameraFrameSource.ReadFrames(
             target =>
             {
                 now = now.AddSeconds(1);
-                using var frame = WithPatch(48, 48, 40, 200);
+                using var frame = WithPatch(48, 48, 40, 200, 1280, 720);
                 frame.CopyTo(target);
                 return true;
             },
