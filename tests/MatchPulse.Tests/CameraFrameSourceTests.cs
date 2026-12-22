@@ -403,12 +403,12 @@ public class CameraFrameSourceTests
                 },
                 TimeSpan.Zero,
                 CancellationToken.None,
-                gameInFront: () => now >= Opened.AddSeconds(30),
+                gameInFront: () => now > Opened.AddSeconds(30),
                 keepReading: () => true,
                 clock: () => now).ToList());
 
         Assert.Equal("noFrames", error.State);
-        Assert.True(now > Opened.AddSeconds(40));
+        Assert.Equal(Opened.AddSeconds(41), now);
     }
 
     [Fact]
@@ -420,8 +420,8 @@ public class CameraFrameSourceTests
         var frames = CameraFrameSource.ReadFrames(
             _ =>
             {
-                now = now.AddSeconds(1);
-                if (now >= Opened.AddSeconds(12)) keepReading = false;
+                now = now.AddSeconds(12);
+                keepReading = false;
                 return false;
             },
             TimeSpan.Zero,
