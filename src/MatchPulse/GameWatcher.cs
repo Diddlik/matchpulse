@@ -68,7 +68,6 @@ public static class GameWatcher
             var protection = new CaptureProtectionLog(log);
             var paused = false;
             var blind = new BlindTracker();
-            var askedToSwitch = false; // the picture source was asked to change to the OBS Virtual Camera in this game run
             PictureWatch? cameraWatch = null; // the OBS Virtual Camera's blind clock, kept across reopenings: a camera that still shows the
                                               // same frozen picture does not end the notice with its first picture of the new run
             CompositionNudge? nudge = null; // from the first missing picture until the game exits
@@ -106,10 +105,14 @@ public static class GameWatcher
                 if (paused)
                 {
                     paused = false;
+                    cameraWatch?.Restart(DateTimeOffset.Now);
+                    blind.Reset();
+                    cameraProblem = null;
                     log.LogInformation("MatchPulse active again: capture resumed");
                 }
                 if (currentWindow == 0)
                 {
+                    cameraWatch?.Restart(DateTimeOffset.Now);
                     stop.WaitHandle.WaitOne(Poll);
                     continue;
                 }
@@ -117,6 +120,10 @@ public static class GameWatcher
                 if (source != shownSource)
                 {
                     shownSource = source;
+                    if (source == "obsVirtualCamera") cameraWatch = null;
+                    if (source == "windows") captureWindow = false;
+                    blind.Reset();
+                    cameraProblem = null;
                     log.LogInformation("Picture source: {Source}", source);
                     capture?.Invoke(source, "waiting"); // a failing source keeps showing its problem while it is retried
                 }
@@ -152,7 +159,11 @@ public static class GameWatcher
                             // The Windows capture brings a picture with its first frame; the camera only with a game picture (the callback),
                             // so a black or frozen first frame of the camera does not end the notice.
                             if (first && source != "obsVirtualCamera") ReportOk();
-                            if (!config().Active) break;
+                            if (!config().Active)
+                            {
+                                cameraWatch?.Restart(DateTimeOffset.Now);
+                                break;
+                            }
                             if (pictures.Save(frame) is { } saved) killPicture?.Invoke(saved.Kill, saved.Path);
                             preview?.Offer(frame);
                             snapshots?.Add(frame);
@@ -212,9 +223,9 @@ public static class GameWatcher
                     var failures = blind.Fail(DateTimeOffset.Now);
                     // Second failure in a row (the monitor and then the game window): with the setting on, the OBS Virtual Camera
                     // is the next source, when it is installed. The Player stays in control of OBS; MatchPulse only picks the source.
-                    if (!askedToSwitch && ShouldSwitchToObsCamera(config().AutoSwitchToObsCamera, source, failures) && CameraFrameSource.FindIndex() is { } cameraIndex)
+                    if (ShouldSwitchToObsCamera(config().AutoSwitchToObsCamera, source, failures) && CameraFrameSource.FindIndex() is { } cameraIndex)
                     {
-                        askedToSwitch = true; // asked once per game run: a second failure would ask again while the change is saved
+                        blind.Reset();
                         log.LogInformation("No picture from {Source} after {Failures} tries while bf6.exe is in front ({Reason}): switching the picture source to the OBS Virtual Camera (device {Index})",
                             source, failures, e.Message, cameraIndex);
                         autoSwitchToObs?.Invoke();
@@ -316,7 +327,7 @@ public static class GameWatcher
     internal const int ObsSwitchAfter = 2;
 
     /// <summary>Counts the captures that brought no picture in a row; a gap longer than <see cref="RestartAfter"/> starts again at 1,
-    /// and a picture that is there again starts again at 0 (<see cref="Picture"/>).</summary>
+    /// and a good picture, a pause, a source switch or a requested switch starts again at 0 (<see cref="Reset"/> / <see cref="Picture"/>).</summary>
     internal sealed class BlindTracker
     {
         public static readonly TimeSpan RestartAfter = TimeSpan.FromSeconds(30);
@@ -334,8 +345,11 @@ public static class GameWatcher
             return _failures;
         }
 
+        /// <summary>Starts the failure streak again at 0 (after a pause, a source switch, a requested switch or a good picture).</summary>
+        public void Reset() => _failures = 0;
+
         /// <summary>The picture is there again: the failures before it no longer count in a row.</summary>
-        public void Picture() => _failures = 0;
+        public void Picture() => Reset();
     }
 
     /// <summary><paramref name="e"/> with the Match Name agreed on by the recent lobby reads, each replaced by the known name nearly the same.</summary>

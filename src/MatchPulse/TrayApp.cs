@@ -136,7 +136,7 @@ sealed class TrayApp : ApplicationContext
         Config = config;
         _ui.Post(_ =>
         {
-            if (!config.Active) Overlay.CloseStaying(); // paused: nothing is captured, the notice goes away
+            if (!config.Active || config.CaptureSource != "obsVirtualCamera" || !config.NotifyOnProblems) Overlay.CloseStaying(); // paused, switched away or notices off: the notice goes away
             if (before.Active != config.Active) ShowActive();
             if (before.ToggleHotkey != config.ToggleHotkey) RegisterHotkey();
             if (before.AutoInstallUpdates != config.AutoInstallUpdates) WithdrawStaleUpdateDialog(); // Silent on: the next tick installs

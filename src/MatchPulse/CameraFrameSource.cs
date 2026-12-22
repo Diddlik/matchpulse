@@ -90,7 +90,10 @@ public static class CameraFrameSource
                 // The frames go on: a still or black picture is no game event, but the detector keeps its frames.
                 // After good pictures before it counts the same: OBS can hide, stop or freeze its game source at any time.
                 else if (CountAsBlind(watch, gameInFront?.Invoke() == true, DateTimeOffset.Now))
+                {
+                    image.Dispose();
                     throw new CameraException("noPicture", NoPictureMessage);
+                }
                 yield return new Frame(lastPicture, image) { Full = true };
             }
             var wait = next - DateTimeOffset.Now;
@@ -207,4 +210,8 @@ public sealed class PictureWatch
     /// <summary>A moment checked while BF6 is not in front: a still or black picture is normal then, so the clock of
     /// <see cref="Blind"/> starts again at this moment.</summary>
     public void Background(DateTimeOffset now) => _lastUsable = now;
+
+    /// <summary>Capture was paused and starts again now: the blind clock of <see cref="Blind"/> starts again at
+    /// <paramref name="now"/>, while the last seen picture is kept so a still-frozen camera does not count its first frame as new.</summary>
+    public void Restart(DateTimeOffset now) => _lastUsable = now;
 }

@@ -206,6 +206,59 @@ public class CameraFrameSourceTests
         }
     }
 
+    [Fact]
+    public void The_blind_clock_restarts_after_a_pause_while_keeping_a_frozen_picture_unchanged()
+    {
+        using var black = Picture(0);
+        using var game = Picture(150);
+
+        // Short blackout after resuming from a pause must not raise the OBS notice.
+        var afterPause = new PictureWatch(Opened);
+        Assert.True(afterPause.Usable(game, Opened.AddSeconds(1)));
+        afterPause.Restart(Opened.AddSeconds(40));
+        foreach (var at in new[] { 41.0, 45.0, 49.0 })
+        {
+            Assert.False(afterPause.Usable(black, Opened.AddSeconds(at)));
+            Assert.False(CameraFrameSource.CountAsBlind(afterPause, true, Opened.AddSeconds(at)));
+        }
+        Assert.True(CameraFrameSource.CountAsBlind(afterPause, true, Opened.AddSeconds(50.5)));
+
+        // Still-frozen frame after a pause gets a fresh 10 s grace, remains unchanged,
+        // and stays immediately blind on a subsequent automatic reopening (no Restart).
+        var frozenWatch = new PictureWatch(Opened);
+        Assert.True(frozenWatch.Usable(game, Opened.AddSeconds(1)));
+        frozenWatch.Restart(Opened.AddSeconds(40));
+        Assert.False(frozenWatch.Usable(game, Opened.AddSeconds(41)));
+        Assert.False(CameraFrameSource.CountAsBlind(frozenWatch, true, Opened.AddSeconds(49)));
+        Assert.True(CameraFrameSource.CountAsBlind(frozenWatch, true, Opened.AddSeconds(50.5)));
+        Assert.False(frozenWatch.Usable(game, Opened.AddSeconds(56)));
+        Assert.True(CameraFrameSource.CountAsBlind(frozenWatch, true, Opened.AddSeconds(56)));
+    }
+
+    [Fact]
+    public void Auto_switch_is_allowed_again_after_returning_to_Windows_capture()
+    {
+        var blind = new GameWatcher.BlindTracker();
+
+        Assert.Equal(1, blind.Fail(Opened));
+        Assert.False(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+        Assert.Equal(2, blind.Fail(Opened.AddSeconds(12)));
+        Assert.True(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+        blind.Reset(); // requested switch to OBS Virtual Camera
+
+        // User switches manually back to Windows capture with no usable picture in between.
+        blind.Reset();
+        Assert.Equal(1, blind.Fail(Opened.AddSeconds(20)));
+        Assert.False(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+        Assert.Equal(2, blind.Fail(Opened.AddSeconds(32)));
+        Assert.True(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+
+        // Reset also clears a partial streak (e.g. across a pause).
+        blind.Reset();
+        Assert.Equal(1, blind.Fail(Opened.AddSeconds(40)));
+        Assert.False(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+    }
+
     [Theory]
     [InlineData(640, 480, false)]   // DirectShow's default: 4:3 and too small for the HUD
     [InlineData(1024, 576, false)]
