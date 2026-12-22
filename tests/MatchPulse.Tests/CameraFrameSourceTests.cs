@@ -501,8 +501,9 @@ public class CameraFrameSourceTests
             delay => now += delay, () => now);
         Assert.Equal(["wrongSize"], reported);
         Assert.Equal([false], notices);
+        Assert.Equal(Opened.AddSeconds(16), now);
 
-        // Subsequent busy/notFound at t = 16 s gets a fresh 10 s (from t = 11 s -> 21 s).
+        // Subsequent busy/notFound at t = 16 s gets a fresh 10 s (from t = 16 s -> 26 s).
         GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
             reported.Add, notices.Add,
             TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
@@ -515,13 +516,21 @@ public class CameraFrameSourceTests
             TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
             delay => now += delay, () => now);
         Assert.Equal([false], notices);
-        Assert.Equal(Opened.AddSeconds(21.25), now);
+        Assert.Equal(Opened.AddSeconds(26), now);
+
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Equal([false], notices);
+        Assert.Equal(Opened.AddSeconds(26.25), now);
 
         GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
             reported.Add, notices.Add,
             TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
             delay => now += delay, () => now);
         Assert.Equal([false, true], notices);
+        Assert.Equal(Opened.AddSeconds(31.25), now);
     }
 
     [Theory]
