@@ -1,5 +1,8 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Security.Cryptography;
 using OpenCvSharp;
 
 namespace MatchPulse;
@@ -208,7 +211,7 @@ public sealed class PictureWatch
     public const double BlackTolerance = 8;
 
     DateTimeOffset _lastUsable;
-    double? _lastSum;
+    byte[]? _lastFingerprint;
 
     /// <param name="start">When the camera was opened, or when the caller keeps this watch across reopenings: the first moment
     /// without a usable picture counts from here.</param>
@@ -223,14 +226,72 @@ public sealed class PictureWatch
         return s.Val0 + s.Val1 + s.Val2;
     }
 
+    internal static void AppendFingerprint(IncrementalHash hash, Mat image, byte[] buffer)
+    {
+        Span<byte> header = stackalloc byte[12];
+        BinaryPrimitives.WriteInt32LittleEndian(header[0..4], image.Rows);
+        BinaryPrimitives.WriteInt32LittleEndian(header[4..8], image.Cols);
+        BinaryPrimitives.WriteInt32LittleEndian(header[8..12], image.Type());
+        hash.AppendData(header);
+
+        var rowBytes = checked(image.Cols * image.ElemSize());
+        if (rowBytes == 0 || image.Rows == 0) return;
+
+        if (image.IsContinuous())
+        {
+            var remaining = checked((long)image.Rows * rowBytes);
+            var ptr = image.Data;
+            while (remaining > 0)
+            {
+                var chunk = (int)Math.Min(remaining, buffer.Length);
+                Marshal.Copy(ptr, buffer, 0, chunk);
+                hash.AppendData(buffer, 0, chunk);
+                ptr += chunk;
+                remaining -= chunk;
+            }
+            return;
+        }
+
+        for (var y = 0; y < image.Rows; y++)
+        {
+            var remaining = rowBytes;
+            var ptr = image.Ptr(y);
+            while (remaining > 0)
+            {
+                var chunk = (int)Math.Min(remaining, buffer.Length);
+                Marshal.Copy(ptr, buffer, 0, chunk);
+                hash.AppendData(buffer, 0, chunk);
+                ptr += chunk;
+                remaining -= chunk;
+            }
+        }
+    }
+
+    static void ComputeFingerprint(Mat image, Span<byte> destination)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(65536);
+        try
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            AppendFingerprint(hash, image, buffer);
+            hash.TryGetHashAndReset(destination, out _);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
     /// <summary>true when the picture counts as game picture and is then remembered; a black or unchanged picture is not and changes nothing.</summary>
     public bool Usable(Mat image, DateTimeOffset now)
     {
         if (image.Empty()) return false;
         if (Brightness(image) <= BlackTolerance) return false;
-        var sum = Sum(image);
-        if (_lastSum is { } last && Math.Abs(sum - last) < 1) return false;
-        _lastSum = sum;
+        Span<byte> fingerprint = stackalloc byte[SHA256.HashSizeInBytes];
+        ComputeFingerprint(image, fingerprint);
+        if (_lastFingerprint is not null && fingerprint.SequenceEqual(_lastFingerprint)) return false;
+        _lastFingerprint ??= new byte[SHA256.HashSizeInBytes];
+        fingerprint.CopyTo(_lastFingerprint);
         _lastUsable = now;
         return true;
     }

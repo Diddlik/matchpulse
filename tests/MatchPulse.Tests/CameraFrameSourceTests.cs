@@ -115,6 +115,305 @@ public class CameraFrameSourceTests
         Assert.False(watch.Blind(Opened.AddSeconds(40.5)));
     }
 
+    static Mat SplitHorizontal(byte left, byte right)
+    {
+        var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.All(left));
+        image[new Rect(32, 0, 32, 64)].SetTo(Scalar.All(right));
+        return image;
+    }
+
+    static Mat WithPatch(int x, int y, byte background, byte patch)
+    {
+        var image = new Mat(64, 64, MatType.CV_8UC3, Scalar.All(background));
+        image[new Rect(x, y, 16, 16)].SetTo(Scalar.All(patch));
+        return image;
+    }
+
+    static Mat SolidColor(byte b, byte g, byte r) => new(64, 64, MatType.CV_8UC3, new Scalar(b, g, r));
+
+    [Fact]
+    public void A_spatially_changed_picture_with_the_same_color_sum_counts_as_a_new_game_picture()
+    {
+        using var leftRight = SplitHorizontal(200, 20);
+        using var rightLeft = SplitHorizontal(20, 200);
+        using var topLeftPatch = WithPatch(0, 0, 40, 200);
+        using var bottomRightPatch = WithPatch(48, 48, 40, 200);
+        using var blue = SolidColor(200, 0, 0);
+        using var red = SolidColor(0, 0, 200);
+
+        // Split horizontal flip (identical per-channel and total sum).
+        var splitWatch = new PictureWatch(Opened);
+        Assert.True(splitWatch.Usable(leftRight, Opened.AddSeconds(1)));
+        Assert.False(splitWatch.Usable(leftRight, Opened.AddSeconds(12)));
+        Assert.True(splitWatch.Blind(Opened.AddSeconds(12)));
+        Assert.True(splitWatch.Usable(rightLeft, Opened.AddSeconds(13)));
+        Assert.False(splitWatch.Blind(Opened.AddSeconds(13.5)));
+
+        // Moving patch (identical per-channel and total sum).
+        var patchWatch = new PictureWatch(Opened);
+        Assert.True(patchWatch.Usable(topLeftPatch, Opened.AddSeconds(1)));
+        Assert.False(patchWatch.Usable(topLeftPatch, Opened.AddSeconds(12)));
+        Assert.True(patchWatch.Blind(Opened.AddSeconds(12)));
+        Assert.True(patchWatch.Usable(bottomRightPatch, Opened.AddSeconds(13)));
+        Assert.False(patchWatch.Blind(Opened.AddSeconds(13.5)));
+
+        // Channel swap (identical total sum).
+        var colorWatch = new PictureWatch(Opened);
+        Assert.True(colorWatch.Usable(blue, Opened.AddSeconds(1)));
+        Assert.False(colorWatch.Usable(blue, Opened.AddSeconds(12)));
+        Assert.True(colorWatch.Blind(Opened.AddSeconds(12)));
+        Assert.True(colorWatch.Usable(red, Opened.AddSeconds(13)));
+        Assert.False(colorWatch.Blind(Opened.AddSeconds(13.5)));
+    }
+
+    [Fact]
+    public void Reopening_with_a_spatially_changed_same_sum_frame_reports_picture_recovery()
+    {
+        var watch = new PictureWatch(Opened);
+        var now = Opened;
+        var recoveries = 0;
+
+        // First run: frozen frameA for > 10 s -> noPicture.
+        var firstError = Assert.Throws<CameraFrameSource.CameraException>(() =>
+            CameraFrameSource.ReadFrames(
+                target =>
+                {
+                    now = now.AddSeconds(2);
+                    using var frame = WithPatch(0, 0, 40, 200);
+                    frame.CopyTo(target);
+                    return true;
+                },
+                TimeSpan.Zero,
+                CancellationToken.None,
+                gameInFront: () => true,
+                picture: () => recoveries++,
+                watch: watch,
+                clock: () => now).ToList());
+        Assert.Equal("noPicture", firstError.State);
+        Assert.Equal(1, recoveries); // only the very first frame
+
+        // Second run: still-frozen frameA -> stays blind, no new recovery callback.
+        var secondError = Assert.Throws<CameraFrameSource.CameraException>(() =>
+            CameraFrameSource.ReadFrames(
+                target =>
+                {
+                    now = now.AddSeconds(1);
+                    using var frame = WithPatch(0, 0, 40, 200);
+                    frame.CopyTo(target);
+                    return true;
+                },
+                TimeSpan.Zero,
+                CancellationToken.None,
+                gameInFront: () => true,
+                picture: () => recoveries++,
+                watch: watch,
+                clock: () => now).ToList());
+        Assert.Equal("noPicture", secondError.State);
+        Assert.Equal(1, recoveries);
+
+        // Third run: spatially moved patch with identical color sum -> recognized as recovered picture.
+        using var stop = new CancellationTokenSource();
+        var delivered = CameraFrameSource.ReadFrames(
+            target =>
+            {
+                now = now.AddSeconds(1);
+                using var frame = WithPatch(48, 48, 40, 200);
+                frame.CopyTo(target);
+                stop.CancelAfter(0);
+                return true;
+            },
+            TimeSpan.Zero,
+            stop.Token,
+            gameInFront: () => true,
+            picture: () => recoveries++,
+            watch: watch,
+            clock: () => now).ToList();
+
+        Assert.Empty(delivered); // cancelled after readFrame; test via non-cancelling read below
+        Assert.Equal(1, recoveries);
+
+        // Verify with a normal readFrame where stop is cancelled only after picture fires.
+        using var stopAfterRecovery = new CancellationTokenSource();
+        var frames = CameraFrameSource.ReadFrames(
+            target =>
+            {
+                now = now.AddSeconds(1);
+                using var frame = WithPatch(48, 48, 40, 200);
+                frame.CopyTo(target);
+                return true;
+            },
+            TimeSpan.Zero,
+            stopAfterRecovery.Token,
+            gameInFront: () => true,
+            picture: () => { recoveries++; stopAfterRecovery.Cancel(); },
+            watch: watch,
+            clock: () => now).ToList();
+
+        Assert.Single(frames);
+        foreach (var f in frames) f.Image.Dispose();
+        Assert.Equal(2, recoveries);
+        Assert.False(watch.Blind(now));
+    }
+
+    sealed class FakeCapture(Func<Mat?> next, Action? onStep = null) : LiveFrameSource.ICapture
+    {
+        readonly LiveFrameSource.PictureTracker _tracker = new();
+        readonly Rect[] _regions = [new Rect(0, 0, 64, 64)];
+        public long Pictures { get; private set; }
+        public LiveFrameSource.Counts Counts { get; set; }
+        public string Mode => "fake capture";
+
+        public Mat? Next(bool wantFull, out bool full, out bool picture)
+        {
+            full = wantFull;
+            onStep?.Invoke();
+            var image = next();
+            if (image is null)
+            {
+                picture = false;
+                var counts = Counts;
+                counts.Nothing++;
+                Counts = counts;
+                return new Mat(64, 64, MatType.CV_8UC3, Scalar.All(0));
+            }
+            Pictures++;
+            var c = Counts;
+            c.Images++;
+            picture = _tracker.Observe(image, _regions, ref c);
+            Counts = c;
+            return image;
+        }
+
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void PictureTracker_treats_first_non_black_frame_as_baseline_and_detects_later_changes()
+    {
+        var tracker = new LiveFrameSource.PictureTracker();
+        Rect[] regions = [new Rect(0, 0, 64, 64)];
+        var counts = default(LiveFrameSource.Counts);
+
+        using var black = Picture(0);
+        using var start = SplitHorizontal(200, 20);
+        using var moved = SplitHorizontal(20, 200);
+        using var brighter = Picture(180);
+
+        // Leading black frame counts as black and does not set baseline.
+        Assert.False(tracker.Observe(black, regions, ref counts));
+        Assert.Equal(1, counts.Black);
+        Assert.Equal(0, counts.Unchanged);
+
+        // First non-black frame sets baseline only: not a live picture, not unchanged.
+        Assert.False(tracker.Observe(start, regions, ref counts));
+        Assert.Equal(1, counts.Black);
+        Assert.Equal(0, counts.Unchanged);
+
+        // Repeating the frozen start frame counts as unchanged.
+        Assert.False(tracker.Observe(start, regions, ref counts));
+        Assert.Equal(1, counts.Unchanged);
+
+        // Spatially changed frame with same color sum counts as a live picture.
+        Assert.True(tracker.Observe(moved, regions, ref counts));
+
+        // Brightness change counts as a live picture.
+        Assert.True(tracker.Observe(brighter, regions, ref counts));
+    }
+
+    [Fact]
+    public void Frozen_start_frame_after_monitor_failure_does_not_reset_auto_switch_streak()
+    {
+        var blind = new GameWatcher.BlindTracker();
+        var now = Opened;
+
+        // First failure: monitor capture.
+        Assert.Equal(1, blind.Fail(now));
+        Assert.False(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+
+        // Case A: window capture sends repeated identical non-black start frames.
+        var errorRepeated = Assert.Throws<LiveFrameSource.NoPictureException>(() =>
+            LiveFrameSource.ReadFrames(
+                () => new FakeCapture(() => Picture(120), () => now = now.AddSeconds(2)),
+                TimeSpan.Zero,
+                CancellationToken.None,
+                gameInFront: () => true,
+                onPicture: blind.Picture,
+                clock: () => now).ToList());
+        Assert.Equal(2, blind.Fail(now));
+        Assert.True(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+        errorRepeated.Screen?.Dispose();
+
+        // Case B: window capture sends one non-black start frame followed by nothing.
+        blind.Reset();
+        now = Opened;
+        Assert.Equal(1, blind.Fail(now));
+        var sentFirst = false;
+        var errorSingle = Assert.Throws<LiveFrameSource.NoPictureException>(() =>
+            LiveFrameSource.ReadFrames(
+                () => new FakeCapture(() =>
+                {
+                    if (sentFirst) return null;
+                    sentFirst = true;
+                    return Picture(120);
+                }, () => now = now.AddSeconds(2)),
+                TimeSpan.Zero,
+                CancellationToken.None,
+                gameInFront: () => true,
+                onPicture: blind.Picture,
+                clock: () => now).ToList());
+        Assert.Equal(2, blind.Fail(now));
+        Assert.True(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+        errorSingle.Screen?.Dispose();
+
+        // Case C: black frame followed by frozen non-black start frames.
+        blind.Reset();
+        now = Opened;
+        Assert.Equal(1, blind.Fail(now));
+        var blackSent = false;
+        var errorBlackThenFrozen = Assert.Throws<LiveFrameSource.NoPictureException>(() =>
+            LiveFrameSource.ReadFrames(
+                () => new FakeCapture(() =>
+                {
+                    if (!blackSent) { blackSent = true; return Picture(0); }
+                    return Picture(120);
+                }, () => now = now.AddSeconds(2)),
+                TimeSpan.Zero,
+                CancellationToken.None,
+                gameInFront: () => true,
+                onPicture: blind.Picture,
+                clock: () => now).ToList());
+        Assert.Equal(2, blind.Fail(now));
+        Assert.True(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+        errorBlackThenFrozen.Screen?.Dispose();
+    }
+
+    [Fact]
+    public void Live_changing_picture_after_monitor_failure_resets_auto_switch_streak()
+    {
+        var blind = new GameWatcher.BlindTracker();
+        var now = Opened;
+
+        // First failure: monitor capture.
+        Assert.Equal(1, blind.Fail(now));
+
+        // Window capture sends frame 1 (baseline) then a different frame 2 (live picture) -> resets streak.
+        var index = 0;
+        using var stop = new CancellationTokenSource();
+        var frames = LiveFrameSource.ReadFrames(
+            () => new FakeCapture(() => Picture((byte)(index++ == 0 ? 120 : 180)), () => now = now.AddSeconds(1)),
+            TimeSpan.Zero,
+            stop.Token,
+            gameInFront: () => true,
+            onPicture: () => { blind.Picture(); stop.Cancel(); },
+            clock: () => now).ToList();
+
+        Assert.Equal(2, frames.Count);
+        foreach (var f in frames) f.Image.Dispose();
+        Assert.Equal(0, blind.Failures);
+        Assert.Equal(1, blind.Fail(now.AddSeconds(5)));
+        Assert.False(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+    }
+
     [Fact]
     public void The_black_clock_only_runs_while_BF6_is_in_front()
     {
