@@ -71,11 +71,16 @@ if (-not $Tag) { throw 'The tag must not be empty.' }
 Invoke-Git @('rev-parse', '--verify', "$Tag^{commit}") | Out-Null
 
 $curated = Join-Path $repoRoot "docs/releases/$Tag.md"
-if ((Test-Path -LiteralPath $curated -PathType Leaf) -and
-    -not [string]::IsNullOrWhiteSpace((Get-Content -LiteralPath $curated -Raw))) {
-    $text = (Get-Content -LiteralPath $curated -Raw).TrimEnd() + "`n"
-    Write-Notes -Text $text
-    return
+if (Test-Path -LiteralPath $curated -PathType Leaf) {
+    # Read once with explicit UTF-8 (a leading BOM is still stripped), so non-ASCII text
+    # is decoded correctly even under Windows PowerShell 5.1.
+    $curatedText = [System.IO.File]::ReadAllText($curated, [System.Text.UTF8Encoding]::new($false))
+    if (-not [string]::IsNullOrWhiteSpace($curatedText)) {
+        # Pass the curated text through unchanged: no TrimEnd() and no added newline,
+        # so the file is written exactly as it was committed.
+        Write-Notes -Text $curatedText
+        return
+    }
 }
 
 # The previous version tag is optional: for the first release the whole history is the range.
