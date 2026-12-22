@@ -191,7 +191,7 @@ dotnet run --project src/MatchPulse -- replay <video.mkv>     # detection on a r
 
 The window is a plain HTML page in `src/MatchPulse/ui/`; open `index.html` in a browser to work on it with demo data. The fixture clips (`fixtures/clips/*.mkv`) are cut from private recordings and are not in this repository, only their `.expected.json` files; without them run `dotnet test --filter "FullyQualifiedName!~FixtureClipTests"`.
 
-Releases are built by GitHub Actions when a tag `v<version>` is pushed: tests, self-contained publish, installer (Inno Setup, `installer/MatchPulse.iss`), portable zip and `latest.json` for the updater.
+Releases are built by GitHub Actions when a tag `v<version>` is pushed: tests, self-contained publish, installer (Inno Setup, `installer/MatchPulse.iss`), portable zip and `latest.json` for the updater. The release notes are the content of `docs/releases/v<version>.md` when that file is committed; without it, [`scripts/release-notes.ps1`](scripts/release-notes.ps1) lists the first-parent changes since the previous tag. The generated Full Changelog link follows the notes.
 
 Design notes: [`GLOSSARY.md`](GLOSSARY.md), [`docs/adr/`](docs/adr), [`docs/ui-brief.md`](docs/ui-brief.md).
 
