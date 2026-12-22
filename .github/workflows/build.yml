@@ -64,13 +64,11 @@ jobs:
           $sha = (Get-FileHash "artifacts\$installer" -Algorithm SHA256).Hash.ToLowerInvariant()
           @{ version = $env:VERSION; installer = $installer; sha256 = $sha } | ConvertTo-Json | Set-Content artifacts\latest.json -Encoding utf8NoBOM
 
-      # Notes from docs/releases/<tag>.md, else those added to docs/releases/next/ since the previous tag.
+      # Notes from the files added to release-notes/ since the previous tag.
       # The file stays outside artifacts/, so it becomes the release body and not a download.
       - name: Release notes
         shell: pwsh
-        env:
-          TAG: ${{ github.ref_name }}
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/release-notes.ps1 -Tag $env:TAG -OutFile release-notes.md
+        run: ./scripts/release-notes.ps1 -OutFile release-notes.md -Heading '## Changes'
 
       - name: Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4

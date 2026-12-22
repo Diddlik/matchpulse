@@ -14,6 +14,4 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
 
 ### Releases
 
-Every change users can notice adds a release note in the same change: `docs/releases/next/<issue id>.md` (for work without a ticket, a short descriptive name), one bullet per line, in English. Say what the user notices, not how it was built, and never copy the ticket text. A change users do not notice (tests, refactoring, CI) gets no file.
-
-The release workflow publishes the notes added since the previous tag as the GitHub release body, which the update dialog shows. Leave released files in place. `docs/releases/v<version>.md` is optional and replaces the collected notes of that version.
+Every change users can notice adds a release note in the same change: `release-notes/<issue id>.md` (for work without a ticket, a short descriptive name), one bullet per line, in English. Say what the user notices, not how it was built, and never copy the ticket text. A change users do not notice (tests, refactoring, CI) gets no file. Leave released files in place: `scripts/release-notes.ps1` publishes only the files added since the previous `v*` tag, as the GitHub release body that the update dialog shows.
