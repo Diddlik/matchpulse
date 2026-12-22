@@ -93,10 +93,11 @@ sealed class TrayApp : ApplicationContext
                     else
                     {
                         _noteMonitors.OnGameRunningChanged(false);
+                        Overlay.CloseStaying(); // a source without a picture is no longer relevant
                         ShowInstalledUpdate();
                     }
                 }, null);
-            },_hub.KillPicture, LearnMatchNames, _hub.Preview, _hub.SetCapture))
+            },_hub.KillPicture, LearnMatchNames, _hub.Preview, CaptureState, SwitchToObsCamera))
             { IsBackground = true, Name = "Game Watcher" };
         _watcher.Start();
         _hotkey = new Hotkey(() => SetActive(!Config.Active));
@@ -135,6 +136,7 @@ sealed class TrayApp : ApplicationContext
         Config = config;
         _ui.Post(_ =>
         {
+            if (!config.Active) Overlay.CloseStaying(); // paused: nothing is captured, the notice goes away
             if (before.Active != config.Active) ShowActive();
             if (before.ToggleHotkey != config.ToggleHotkey) RegisterHotkey();
             if (before.AutoInstallUpdates != config.AutoInstallUpdates) WithdrawStaleUpdateDialog(); // Silent on: the next tick installs
@@ -299,7 +301,45 @@ sealed class TrayApp : ApplicationContext
         }
     }
 
-    /// <summary>Picks the picture source (tray menu); the Game Watcher switches at once, the window follows.</summary>
+    /// <summary>Records the picture source and its state, and shows the OBS notice at the top left of the game's monitor
+    /// while the OBS Virtual Camera is the source and brings no picture. Runs on the Game Watcher's thread; every window
+    /// change goes to the UI thread.</summary>
+    void CaptureState(string source, string state)
+    {
+        _hub.SetCapture(source, state);
+        _ui.Post(_ => ShowCaptureNotice(source, state), null);
+    }
+
+    // On the UI thread: the notice of a source without a picture, at the top left of the game's monitor, until the picture returns.
+    void ShowCaptureNotice(string source, string state)
+    {
+        var problem = source == "obsVirtualCamera" && Config.CaptureSource == "obsVirtualCamera"
+            && state is "noPicture" or "noFrames" or "busy" or "notFound"
+            && Config.NotifyOnProblems;
+        if (!problem)
+        {
+            Overlay.CloseStaying();
+            return;
+        }
+        Overlay.ShowStaying(Ui.T(Config.UiLanguage, "ObsNoPicture"), Color.FromArgb(240, 136, 62), GameScreen());
+    }
+
+    static Screen GameScreen() => GameWatcher.FindGameWindow() is var game && game != 0 ? Screen.FromHandle(game) : Screen.PrimaryScreen ?? Screen.FromPoint(Cursor.Position);
+
+    /// <summary>The Game Watcher found no picture from the Windows capture twice in a row: the picture source changes to the
+    /// OBS Virtual Camera and is saved (from the Game Watcher's thread; the tray and the window follow).</summary>
+    void SwitchToObsCamera()
+    {
+        if (Config.CaptureSource == "obsVirtualCamera") return;
+        _ui.Post(_ =>
+        {
+            SetCaptureSource("obsVirtualCamera");
+            if (Config.CaptureSource == "obsVirtualCamera" && Config.NotifyOnProblems)
+                Overlay.Show(Ui.T(Config.UiLanguage, "SwitchedToObsCamera"), Color.FromArgb(120, 200, 120));
+        }, null);
+    }
+
+    /// <summary>Picks the picture source (tray menu, or the Game Watcher when the Windows capture fails); the Game Watcher switches at once, the window follows.</summary>
     void SetCaptureSource(string source)
     {
         if (source == Config.CaptureSource) return;
@@ -477,6 +517,7 @@ sealed class TrayApp : ApplicationContext
         _noteForm?.Close();
         _noteMonitorTimer.Dispose();
         _notePreview?.Close();
+        Overlay.CloseStaying();
         _tray.Visible = false;
         _tray.Dispose();
         _stop.Cancel();

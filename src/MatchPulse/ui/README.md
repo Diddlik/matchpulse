@@ -151,7 +151,8 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
   ],
   "settings": { "gameLanguage": "de", "uiLanguage": "de", "theme": "system | light | dark",
                 "killMarkerColor": "#FF3030", "checksPerSecond": 10, "matchEndWithoutHudSeconds": 120,
-                "diagnosticMode": true, "notifyOnProblems": true, "liveMonitor": false },
+                "diagnosticMode": true, "notifyOnProblems": true, "liveMonitor": false,
+                "captureSource": "windows | obsVirtualCamera", "autoSwitchToObsCamera": false },
   "highlights": [ { "matchId": "…", "sequence": 2, "capturedAt": "…", "imageUrl": "https://matchpulse.local/kills/….png" } ],
   "diagnostics": [ { "id": "d1", "capturedAt": "…", "kind": "skull_without_marker | marker_without_skull", "imageUrl": "…|null" } ],
   "log": [ { "at": "…", "level": "INFO | EVENT | WARN | ERROR", "message": "…" } ]

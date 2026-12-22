@@ -12,6 +12,8 @@ static class Ui
         ["SinkFailed"] = ("Ein Ziel hat ein Ereignis nicht angenommen. Klicken für Details.", "A target did not accept an event. Click for details."),
         ["CaptureFailed"] = ("Die Bildschirmaufnahme ist fehlgeschlagen und wird wiederholt.", "Screen capture failed and is being retried."),
         ["NoPicture"] = ("MatchPulse bekommt kein Bild vom Spiel. Stelle BF6 auf randloses Fenster oder starte BF6 neu.", "MatchPulse gets no picture of the game. Set BF6 to borderless or restart BF6."),
+        ["ObsNoPicture"] = ("MatchPulse bekommt von der OBS Virtual Camera kein Bild. Starte OBS und die virtuelle Kamera neu.", "MatchPulse gets no picture from the OBS Virtual Camera. Restart OBS and the virtual camera."),
+        ["SwitchedToObsCamera"] = ("Bildquelle: OBS Virtual Camera", "Picture source: OBS Virtual Camera"),
         ["MqttFailed"] = ("MQTT: Ereignis nicht gesendet. Klicken für Details.", "MQTT: an event was not sent. Click for details."),
         ["WledFailed"] = ("WLED hat eine Regel nicht ausgeführt. Klicken für Details.", "WLED did not run a rule. Click for details."),
         ["HueFailed"] = ("Hue hat eine Regel nicht ausgeführt. Klicken für Details.", "Hue did not run a rule. Click for details."),

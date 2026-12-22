@@ -158,6 +158,18 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Saved_auto_switch_to_the_OBS_Virtual_Camera_maps_to_the_config()
+    {
+        _hub.Receive("""{"type":"saveSettings","payload":{"autoSwitchToObsCamera":true}}""");
+        var on = _config.AutoSwitchToObsCamera;
+
+        _hub.Receive("""{"type":"saveSettings","payload":{"autoSwitchToObsCamera":false}}""");
+
+        Assert.True(on);
+        Assert.False(_config.AutoSwitchToObsCamera);
+    }
+
+    [Fact]
     public void Diagnostic_snapshots_are_listed_newest_first_and_cleared()
     {
         Directory.CreateDirectory(_diagnostics);

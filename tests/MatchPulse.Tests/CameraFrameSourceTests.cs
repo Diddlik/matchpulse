@@ -1,13 +1,110 @@
+using OpenCvSharp;
+
 namespace MatchPulse.Tests;
 
 public class CameraFrameSourceTests
 {
+    static readonly DateTimeOffset Opened = new(2026, 11, 30, 21, 0, 0, TimeSpan.Zero);
+
+    static Mat Picture(byte value) => new(64, 64, MatType.CV_8UC3, Scalar.All(value));
+
+    [Fact]
+    public void A_black_picture_is_not_a_game_picture_and_does_not_start_the_clock_again()
+    {
+        var watch = new PictureWatch(Opened);
+        using var black = Picture(0);
+        using var nearlyBlack = Picture((byte)PictureWatch.BlackTolerance);
+
+        Assert.False(watch.Usable(black, Opened.AddSeconds(1)));
+        Assert.False(watch.Usable(nearlyBlack, Opened.AddSeconds(9))); // still black
+        Assert.True(watch.Blind(Opened.AddSeconds(10.5))); // 10 s without a game picture
+        Assert.False(watch.Blind(Opened.AddSeconds(9)));
+    }
+
+    [Theory]
+    [InlineData(0, false)]      // black
+    [InlineData(8, false)]      // black within the tolerance
+    [InlineData(9, true)]       // nearly black, but a picture
+    [InlineData(128, true)]
+    public void Only_a_picture_that_is_not_black_counts_as_a_game_picture(int value, bool usable)
+    {
+        using var image = Picture((byte)value);
+
+        Assert.Equal(usable, new PictureWatch(Opened).Usable(image, Opened.AddSeconds(1)));
+    }
+
+    [Fact]
+    public void An_unchanged_picture_is_not_a_game_picture_until_it_changes()
+    {
+        var watch = new PictureWatch(Opened);
+        using var still = Picture(120);
+        using var moved = Picture(200);
+
+        Assert.True(watch.Usable(still, Opened.AddSeconds(1)));
+        Assert.False(watch.Usable(still, Opened.AddSeconds(2))); // the same picture again
+        Assert.False(watch.Blind(Opened.AddSeconds(10)));        // 9 s without a new picture
+        Assert.True(watch.Blind(Opened.AddSeconds(11.5)));       // 10 s and more without a new picture
+        Assert.True(watch.Usable(moved, Opened.AddSeconds(12)));
+        Assert.False(watch.Blind(Opened.AddSeconds(12.5)));
+    }
+
+    [Fact]
+    public void A_short_blackout_under_ten_seconds_does_not_count_as_missing()
+    {
+        var watch = new PictureWatch(Opened);
+        using var game = Picture(150);
+        using var gameAgain = Picture(151);
+        using var black = Picture(0);
+
+        Assert.True(watch.Usable(game, Opened.AddSeconds(1)));
+        Assert.False(watch.Usable(black, Opened.AddSeconds(5)));
+        Assert.False(watch.Blind(Opened.AddSeconds(9)));  // the blackout lasted 4 s
+        Assert.True(watch.Usable(gameAgain, Opened.AddSeconds(10)));
+        Assert.False(watch.Blind(Opened.AddSeconds(10.5)));
+    }
+
+    [Fact]
+    public void The_brightness_of_a_picture_is_its_mean_value_over_all_channels()
+    {
+        using var half = Picture(100);
+        using var black = Picture(0);
+        using var empty = new Mat();
+
+        Assert.Equal(100, PictureWatch.Brightness(half), 3);
+        Assert.Equal(0, PictureWatch.Brightness(black), 3);
+        Assert.Equal(0, PictureWatch.Brightness(empty), 3);
+    }
+
     [Fact]
     public void DirectShow_devices_are_enumerated_without_opening_one()
     {
         var index = CameraFrameSource.FindIndex(); // null without OBS installed
 
         Assert.True(index is null or >= 0);
+    }
+
+    // The switch to the OBS Virtual Camera after the Windows capture brought no picture (GameWatcher).
+    [Theory]
+    [InlineData(true, "windows", 2, true)]     // the setting is on, the source is the Windows one, two failures in a row
+    [InlineData(true, "windows", 1, false)]    // only the monitor failed: the game window is tried first
+    [InlineData(true, "windows", 3, true)]
+    [InlineData(false, "windows", 2, false)]   // the setting is off: the source stays and the notice appears
+    [InlineData(true, "obsVirtualCamera", 2, false)] // already the OBS Virtual Camera
+    public void The_source_switches_to_the_OBS_Virtual_Camera_only_when_it_is_asked_for_and_the_capture_failed_twice(
+        bool autoSwitch, string source, int failures, bool expected)
+    {
+        Assert.Equal(expected, GameWatcher.ShouldSwitchToObsCamera(autoSwitch, source, failures));
+    }
+
+    [Fact]
+    public void Failures_more_than_thirty_seconds_apart_are_counted_apart()
+    {
+        var blind = new GameWatcher.BlindTracker();
+
+        Assert.Equal(1, blind.Fail(Opened));
+        Assert.Equal(2, blind.Fail(Opened.AddSeconds(20)));            // the game window follows the monitor
+        Assert.Equal(1, blind.Fail(Opened.AddSeconds(60)));            // a long pause between them starts again
+        Assert.Equal(2, blind.Fail(Opened.AddSeconds(80)));
     }
 
     [Theory]

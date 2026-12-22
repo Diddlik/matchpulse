@@ -17,6 +17,9 @@ public static class CameraFrameSource
     /// <summary>How long the camera may deliver nothing before <see cref="CameraException"/> ("noFrames").</summary>
     public static readonly TimeSpan NoFramesAfter = TimeSpan.FromSeconds(10);
 
+    static string NoPictureMessage =>
+        $"OBS Virtual Camera delivered only black or unchanged pictures for {PictureWatch.NoPictureAfter.TotalSeconds} s while BF6 is in front";
+
     /// <summary>Size asked of the camera when OBS does not tell its output size.</summary>
     public static readonly Size DefaultSize = new(1920, 1080);
 
@@ -28,7 +31,12 @@ public static class CameraFrameSource
 
     /// <param name="size">Asked of the camera: the OBS output size. Without it DirectShow picks 640x480, too small for the HUD.</param>
     /// <param name="firstPicture">Told the size of the first picture after opening.</param>
-    public static IEnumerable<Frame> Read(double checksPerSecond, CancellationToken stop, Size size, Action<Size>? firstPicture = null)
+    /// <param name="gameInFront">Asked each picture. While BF6 is in front, a picture that is only black or unchanged for
+    /// <see cref="PictureWatch.NoPictureAfter"/> throws <see cref="CameraException"/> with state <c>noPicture</c>
+    /// (OBS runs, but shows no game). While BF6 is in the background, a still picture is normal.</param>
+    /// <param name="picture">Called once, with the first picture that is not black and differs from the last one.</param>
+    public static IEnumerable<Frame> Read(double checksPerSecond, CancellationToken stop, Size size, Action<Size>? firstPicture = null,
+        Func<bool>? gameInFront = null, Action? picture = null)
     {
         if (checksPerSecond is < 5 or > 10)
             throw new ArgumentOutOfRangeException(nameof(checksPerSecond), checksPerSecond, "Must be between 5 and 10.");
@@ -44,6 +52,8 @@ public static class CameraFrameSource
         camera.Set(VideoCaptureProperties.BufferSize, 1);
 
         var lastPicture = DateTimeOffset.Now;
+        var watch = new PictureWatch(lastPicture);
+        var seenPicture = false;
         var first = true;
         while (!stop.IsCancellationRequested)
         {
@@ -54,6 +64,8 @@ public static class CameraFrameSource
                 image.Dispose();
                 if (DateTimeOffset.Now - lastPicture > NoFramesAfter)
                     throw new CameraException("noFrames", $"OBS Virtual Camera delivered no picture for {NoFramesAfter.TotalSeconds} s");
+                if (!seenPicture && gameInFront?.Invoke() == true && watch.Blind(DateTimeOffset.Now))
+                    throw new CameraException("noPicture", NoPictureMessage);
             }
             else
             {
@@ -69,6 +81,14 @@ public static class CameraFrameSource
                         throw new CameraException("wrongSize", $"OBS Virtual Camera delivers {got.Width}x{got.Height}; the HUD needs 16:9 at 1280x720 or more");
                     }
                 }
+                if (watch.Usable(image, DateTimeOffset.Now))
+                {
+                    seenPicture = true;
+                    picture?.Invoke();
+                }
+                // The frames go on: a still or black picture is no game event, but the detector keeps its frames.
+                else if (!seenPicture && gameInFront?.Invoke() == true && watch.Blind(DateTimeOffset.Now))
+                    throw new CameraException("noPicture", NoPictureMessage);
                 yield return new Frame(lastPicture, image) { Full = true };
             }
             var wait = next - DateTimeOffset.Now;
@@ -127,4 +147,47 @@ public static class CameraFrameSource
         [PreserveSig] int Read([MarshalAs(UnmanagedType.LPWStr)] string name, ref object? value, nint errorLog);
         [PreserveSig] int Write([MarshalAs(UnmanagedType.LPWStr)] string name, ref object value);
     }
+}
+
+/// <summary>
+/// Whether a camera picture is a game picture: not black (within <see cref="BlackTolerance"/>) and changed since the last
+/// usable one. The same rule and the same <see cref="NoPictureAfter"/> as <see cref="LiveFrameSource.NoPictureAfter"/>, because
+/// OBS keeps running while its game source is hidden, stopped or shows a still placeholder.
+/// </summary>
+internal sealed class PictureWatch
+{
+    public static readonly TimeSpan NoPictureAfter = LiveFrameSource.NoPictureAfter;
+
+    /// <summary>Mean value over all pixels and channels that still counts as black (0-255). A camera picture is rarely exactly 0.</summary>
+    public const double BlackTolerance = 8;
+
+    DateTimeOffset _lastUsable;
+    double? _lastSum;
+
+    /// <param name="start">When the camera was opened: the first moment without a usable picture counts from.</param>
+    public PictureWatch(DateTimeOffset start) => _lastUsable = start;
+
+    /// <summary>The picture's mean value over all pixels and channels, 0 for an empty image.</summary>
+    public static double Brightness(Mat image) => image.Empty() ? 0 : Sum(image) / (3.0 * image.Rows * image.Cols);
+
+    static double Sum(Mat image)
+    {
+        var s = Cv2.Sum(image);
+        return s.Val0 + s.Val1 + s.Val2;
+    }
+
+    /// <summary>true when the picture counts as game picture and is then remembered; a black or unchanged picture is not and changes nothing.</summary>
+    public bool Usable(Mat image, DateTimeOffset now)
+    {
+        if (image.Empty()) return false;
+        if (Brightness(image) <= BlackTolerance) return false;
+        var sum = Sum(image);
+        if (_lastSum is { } last && Math.Abs(sum - last) < 1) return false;
+        _lastSum = sum;
+        _lastUsable = now;
+        return true;
+    }
+
+    /// <summary>true when no picture counted for <see cref="NoPictureAfter"/> since the camera was opened.</summary>
+    public bool Blind(DateTimeOffset now) => now - _lastUsable > NoPictureAfter;
 }

@@ -12,6 +12,8 @@ namespace MatchPulse;
 /// <c>"liveMonitor": true</c> saves a full-screen picture of each kill (see <see cref="KillPictures"/>).
 /// <c>"diagnostics": true</c> saves a snapshot of every unconfirmed Kill case (see <see cref="DiagnosticSnapshots"/>).
 /// <c>captureSource</c>: <c>windows</c> (default) or <c>obsVirtualCamera</c>, see <see cref="CaptureSources"/>.
+/// <c>autoSwitchToObsCamera</c> (default off): switches <c>captureSource</c> to <c>obsVirtualCamera</c> on its own while BF6 runs
+/// and the Windows capture brings no picture (see <see cref="GameWatcher"/>).
 /// <c>matchNames</c>: the Match Names (modes and maps) known so far; a name read is replaced by a known one nearly the same (see <see cref="MatchNames"/>).
 /// Each script is a command line run through <c>cmd.exe /s /c "command"</c> once per Game Event.
 /// </summary>
@@ -40,7 +42,8 @@ public sealed record Config(
     IReadOnlyList<string>? MatchNames = null,
     string CaptureSource = "windows",
     HueSettings? Hue = null,
-    MatchNoteSettings? MatchNote = null)
+    MatchNoteSettings? MatchNote = null,
+    bool AutoSwitchToObsCamera = false)
 {
     public static readonly string DefaultPath =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MatchPulse", "config.json");

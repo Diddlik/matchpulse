@@ -29,8 +29,10 @@ public static class GameWatcher
     /// <paramref name="preview"/> gets full frames while the live monitor's live picture is open.
     /// <see cref="Config.CaptureSource"/> is read before each capture and once a second while capturing: a change switches the source at once.
     /// <paramref name="capture"/> is told the source in use and its state (see <see cref="UiHub.SetCapture"/>).
+    /// With <see cref="Config.AutoSwitchToObsCamera"/>, <paramref name="autoSwitchToObs"/> is called when the Windows capture brought
+    /// no picture twice in a row and the OBS Virtual Camera is installed: the source then changes to <c>obsVirtualCamera</c> without a restart.
     public static void Run(Func<Config> config, Action<GameEvent> dispatch, ILogger log, CancellationToken stop, Action<bool>? gameRunning = null, Action<GameEvent, string>? killPicture = null,
-        Action<IReadOnlyList<string>>? newMatchNames = null, LivePreview? preview = null, Action<string, string>? capture = null)
+        Action<IReadOnlyList<string>>? newMatchNames = null, LivePreview? preview = null, Action<string, string>? capture = null, Action? autoSwitchToObs = null)
     {
         log.LogInformation("Waiting for bf6.exe");
         while (!stop.IsCancellationRequested)
@@ -64,7 +66,8 @@ public static class GameWatcher
             GameEvent? lastEvent = null;
             var protection = new CaptureProtectionLog(log);
             var paused = false;
-            var blind = 0;
+            var blind = new BlindTracker();
+            var askedToSwitch = false; // the picture source was asked to change to the OBS Virtual Camera in this game run
             CompositionNudge? nudge = null; // from the first missing picture until the game exits
             var captureWindow = false; // switched at each missing picture: the monitor (Desktop Duplication) or the game window (Windows.Graphics.Capture)
             string? shownSource = null, cameraProblem = null; // the last OBS Virtual Camera problem logged, so a repeated one is logged once
@@ -118,20 +121,28 @@ public static class GameWatcher
                 {
                     var nextCheck = DateTimeOffset.MinValue;
                     var first = true;
+                    var ok = false; // the picture is there: reported once, then again only after a problem
+                    void ReportOk()
+                    {
+                        if (ok) return;
+                        ok = true;
+                        first = false;
+                        cameraProblem = null;
+                        capture?.Invoke(source, "ok");
+                    }
                     if (source == "obsVirtualCamera") StartVirtualCamera();
                     var frames = source == "obsVirtualCamera"
-                        ? CameraFrameSource.Read(checksPerSecond, stop, CameraSize(), size => log.LogInformation("OBS Virtual Camera: first picture {Width}x{Height}", size.Width, size.Height))
+                        ? CameraFrameSource.Read(checksPerSecond, stop, CameraSize(), size => log.LogInformation("OBS Virtual Camera: first picture {Width}x{Height}", size.Width, size.Height),
+                            () => GetForegroundWindow() == window,
+                            // The Virtual Camera can run and still show nothing: "ok" only with the first picture that is a game picture,
+                            // so a repeated one does not make the notice flicker.
+                            ReportOk)
                         : LiveFrameSource.Read(monitor, checksPerSecond, stop, [MatchNames.Region, .. snapshots is null ? [] : DiagnosticSnapshots.Regions], () => pictures.Wanted || preview?.Wanted == true,
                             () => GetForegroundWindow() == window, captureWindow ? window : 0);
                     foreach (var frame in frames)
                         using (frame.Image)
                         {
-                            if (first)
-                            {
-                                first = false;
-                                cameraProblem = null;
-                                capture?.Invoke(source, "ok");
-                            }
+                            if (first) ReportOk(); // the Windows capture brings a picture with its first frame
                             if (!config().Active) break;
                             if (pictures.Save(frame) is { } saved) killPicture?.Invoke(saved.Kill, saved.Path);
                             preview?.Offer(frame);
@@ -189,14 +200,24 @@ public static class GameWatcher
                     // Then warn once per game run; the capture keeps restarting quietly.
                     nudge?.Dispose();
                     nudge = new CompositionNudge(System.Windows.Forms.Screen.FromHandle(window).Bounds);
-                    if (++blind == 1)
+                    var failures = blind.Fail(DateTimeOffset.Now);
+                    // Second failure in a row (the monitor and then the game window): with the setting on, the OBS Virtual Camera
+                    // is the next source, when it is installed. The Player stays in control of OBS; MatchPulse only picks the source.
+                    if (!askedToSwitch && ShouldSwitchToObsCamera(config().AutoSwitchToObsCamera, source, failures) && CameraFrameSource.FindIndex() is { } cameraIndex)
+                    {
+                        askedToSwitch = true; // asked once per game run: a second failure would ask again while the change is saved
+                        log.LogInformation("No picture from {Source} after {Failures} tries while bf6.exe is in front ({Reason}): switching the picture source to the OBS Virtual Camera (device {Index})",
+                            source, failures, e.Message, cameraIndex);
+                        autoSwitchToObs?.Invoke();
+                    }
+                    else if (failures == 1)
                         log.LogInformation("No picture from monitor {Monitor} while bf6.exe is in front ({Reason}): keeping the game composed, redrawing its window and restarting capture", monitor, e.Message);
-                    else if (blind == 2)
+                    else if (failures == 2)
                         log.LogWarning("No picture from monitor {Monitor} for {Seconds} s while bf6.exe is in front ({Reason}); capture restarts. See capture protection entries for the observed window state",
                             monitor, LiveFrameSource.NoPictureAfter.TotalSeconds, e.Message);
                     if (e is LiveFrameSource.NoPictureException missing)
                         using (missing.Screen)
-                            if (blind <= 3) Diagnose(missing, window, log);
+                            if (failures <= 3) Diagnose(missing, window, log);
                     Redraw(window);
                     captureWindow = !captureWindow;
                     log.LogInformation("Capture switches to {Source}", captureWindow ? "the bf6 window" : "the monitor");
@@ -275,6 +296,29 @@ public static class GameWatcher
                 protection.Observe(observed, state, observed != 0 && GetForegroundWindow() == observed,
                     active, inMatch, lastEvent);
             }
+        }
+    }
+
+    /// <summary>Whether the picture source changes to the OBS Virtual Camera after a capture that brought no picture:
+    /// the setting is on and the source in use is still the Windows one, after <see cref="ObsSwitchAfter"/> failures in a row.</summary>
+    internal static bool ShouldSwitchToObsCamera(bool autoSwitch, string source, int failures) => autoSwitch && source == "windows" && failures >= ObsSwitchAfter;
+
+    /// <summary>Failures in a row (the monitor and then the game window) before the source switches.</summary>
+    internal const int ObsSwitchAfter = 2;
+
+    /// <summary>Counts the captures that brought no picture in a row; a gap longer than <see cref="RestartAfter"/> starts again at 1.</summary>
+    internal sealed class BlindTracker
+    {
+        public static readonly TimeSpan RestartAfter = TimeSpan.FromSeconds(30);
+        int _failures;
+        DateTimeOffset _last;
+
+        /// <summary>Counts this failure and returns how many came in a row.</summary>
+        public int Fail(DateTimeOffset now)
+        {
+            _failures = now - _last > RestartAfter ? 1 : _failures + 1;
+            _last = now;
+            return _failures;
         }
     }
 

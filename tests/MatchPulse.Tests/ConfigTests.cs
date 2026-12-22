@@ -106,6 +106,20 @@ public class ConfigTests
         Assert.Equal("obsVirtualCamera", Config.Load(_path).CaptureSource);
     }
 
+    [Fact]
+    public void Auto_switch_to_the_OBS_Virtual_Camera_is_off_by_default_and_survives_a_save()
+    {
+        Assert.False(Config.LoadOrDefault(_path).AutoSwitchToObsCamera); // a config file of before has no such field
+        File.WriteAllText(Directory.CreateDirectory(Path.GetDirectoryName(_path)!).FullName + "/config.json",
+            """{ "webhooks": [], "autoSwitchToObsCamera": true }""");
+        var loaded = Config.Load(_path);
+
+        Assert.True(loaded.AutoSwitchToObsCamera);
+        (loaded with { AutoSwitchToObsCamera = false }).Save(_path);
+
+        Assert.False(Config.Load(_path).AutoSwitchToObsCamera);
+    }
+
     [Theory]
     [InlineData("gameCapture")]
     [InlineData("webcam")]
