@@ -145,18 +145,20 @@ Transitions found in the clips (the `.expected.json` were updated after looking 
 
 Native 1920×1080 measurement (third-party English recordings, `fixtures/clips/en_*.mkv`, source: the 1920×1080 59.94 fps MP4 uploads named in their `.expected.json`; measured per second, blocks at the bar's own position x 304–392 and 398–486, y 984–996, health bar x 304–486, y 998–1008):
 
-| State | Source and time | Left block | Right block | Health bar |
+| State | Source and time | Left block | Right block | Health bar (pale band) |
 |---|---|---|---|---|
-| Two plates | `en_knock-then-kill_redsec-en2` at 2.0–3.0 s | 0.83 | 0.83–0.85 | 0.99–1.00 |
-| Two plates | `en_squad-credit_redsec-en2` at 4.0 s | 0.96 | 0.98 | 0.77 |
-| One plate (right empty) | `en_match-start_redsec-en2` at 6–9 s | 0.39–0.67 | 0.00 | 0.01–0.40 |
-| Zero plates / dead | `en_victory_redsec-en1` at ≥ 2 s (spectating, grey bars) | ≤ 0.02 | ≤ 0.02 | 0.00 |
+| Two plates | `en_knock-then-kill_redsec-en2` at 2.0–3.0 s | 0.82–0.83 | 0.81–0.82 | 0.71–0.80 |
+| Two plates | `en_squad-credit_redsec-en2` at 4.0 s | 0.81 | 0.77 | 0.48 |
+| One plate (left partly drained, right empty) | `en_match-start_redsec-en2` at 6–8 s | 0.56–0.66 | 0.00 | 0.33–0.69 |
+| Zero plates / dead | `en_victory_redsec-en1` at ≥ 2 s (spectating, grey bars) | 0.00 | 0.00 | 0.00 |
 | HUD gone | `en_defeat_redsec-en2` at ≥ 3 s (death screen) | 0.00 | 0.00 | 0.00 |
-| HUD gone | `en_match-start_redsec-en2` at 0–5 s (intro, smoke) | 0.00 | 0.00 | ≤ 0.12 (scene spill at 1.0 s) |
+| HUD gone | `en_match-start_redsec-en2` at 0–5 s (intro, smoke) | 0.00 | 0.00 | ≤ 0.005 |
 
-Colours there: the blocks measure magenta-purple H 140–150, S 114–236, V 111–237; the health bar is a pale green H 48–93, S 40–70, V 190–226 (saturation far below the German recordings'). The squad panel sits at relative x 0.158–0.253 in these clips, not at the 0.2625–0.356 of the own 2560×1440 recordings (the frames are full-size 16:9, no pillarbox), so the fixed cue regions do not overlap their bars at all: the `en_*` clips read nothing and send no plate events (no false positives, their `.expected.json` contain none). Even with matching regions the health band (S ≥ 140) would not count their pale green bar. Whether a user's own 1920×1080 game places the panel like the own recordings (proportional, as `Clip_at_1920x1080_yields_the_same_Game_Events` assumes) or like these uploads could not be told from third-party footage.
+Block shares there use the same purple band as the own recordings (the blocks match it at their own position, H 140–150). The health bar is a pale green: core pixels H 48–59, edge pixels down to ≈ 100, S 25–90, V 235–253 (an earlier measurement of V 190–226 was wrong; the band H 40–100, S 25–90, V 150–255 was taken from these pixels). Its saturation is far below the vivid green of the German recordings (S 163–238), so each layout gets its own band and the detector reads both: visible when either health bar shows, a block counts when its purple share in either layout clears 0.4.
 
-Test material: `fixtures/plates/plates-two.png`, `plates-one.png`, `plates-zero.png` — the plate and health bars only, no Player name, cut from `kill_direct_1108-2157` at 2 s, `kill_then-wipe-credit_1105-2139` at 3 s and `kill_jammer_1119-2047` at 2 s.
+The squad panel sits at relative x 0.158–0.253 in these clips, not at the 0.2625–0.356 of the own 2560×1440 recordings (the frames are full-size 16:9, no pillarbox), so each pair of cue regions reads 0.000 in the other layout's frames: the native regions in every German clip and the own regions in every `en_*` clip (measured at every documented state above), and the vivid green band reads 0.00 on the `en_*` clips. The hidden/shown gap holds for both checks: ≤ 0.015 vivid and ≤ 0.005 pale while hidden, ≥ 0.05 vivid and ≥ 0.33 pale while shown, so the threshold 0.03 applies to both. The `en_*` clips therefore only learn their first value and send no plate event (their `.expected.json` contain none). Whether a user's own 1920×1080 game places the panel like the own recordings (proportional, as `Clip_at_1920x1080_yields_the_same_Game_Events` assumes) or like these uploads could not be told from third-party footage; the dual read covers both.
+
+Test material: `fixtures/plates/plates-two.png`, `plates-one.png`, `plates-zero.png` — the plate and health bars only, no Player name, cut from `kill_direct_1108-2157` at 2 s, `kill_then-wipe-credit_1105-2139` at 3 s and `kill_jammer_1119-2047` at 2 s. For the native layout: `fixtures/plates/en-plates-two.png` and `en-plates-one.png`, cut at the panel position from `en_knock-then-kill_redsec-en2` at 2.5 s and `en_match-start_redsec-en2` at 7 s. No `en_*` frame shows zero plates with the health bar visible (the scan over every second of all five clips found none), so the test composites its zero state from the measured grey right block of `en-plates-one.png` onto the left one.
 
 Gaps and limits:
 

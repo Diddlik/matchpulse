@@ -36,6 +36,9 @@ public sealed class MatchDetector
     // HUD over bright backgrounds (purple there loses saturation down to about 120) and far from grey and grass.
     static readonly (Scalar, Scalar)[] PlatesPurple = [(new(133, 80, 120), new(152, 255, 255))];
     static readonly (Scalar, Scalar)[] HealthGreen = [(new(55, 140, 140), new(72, 255, 255))];
+    // The health bar of the native 1920x1080 HUD layout (the en_* uploads) is a pale green, its saturation far below
+    // the vivid green of the own recordings; the purple blocks match the same band in both layouts.
+    static readonly (Scalar, Scalar)[] HealthGreenPale = [(new(40, 25, 150), new(100, 90, 255))];
     Mat[] _mpEndEmblems = [];
     Mat? _mpScoreBar;
 
@@ -177,15 +180,20 @@ public sealed class MatchDetector
             _plates.Reset();
             return;
         }
-        // No health bar means no plate bar on screen (knocked down, menus, redeploy): the running confirmation is
-        // dropped and the last confirmed value stays, so checks across the gap never add up to one change.
-        if (ColourShare(frame.Image, Cue.HealthBar, HealthGreen) < Cue.HealthBar.Threshold)
+        // The plate bar is read in both HUD layouts (the own recordings and the native 1920x1080 uploads, which place
+        // the panel further left and draw a paler green health bar): each share is taken from the layout that shows it.
+        // No health bar in either layout means no plate bar on screen (knocked down, menus, redeploy): the running
+        // confirmation is dropped and the last confirmed value stays, so checks across the gap never add up to a change.
+        var healthVisible = ColourShare(frame.Image, Cue.HealthBar, HealthGreen) >= Cue.HealthBar.Threshold
+            || ColourShare(frame.Image, Cue.HealthBarNative, HealthGreenPale) >= Cue.HealthBar.Threshold;
+        if (!healthVisible)
         {
             _plates.Update(null, frame.Timestamp);
             return;
         }
-        var plates = (ColourShare(frame.Image, Cue.PlatesLeft, PlatesPurple) >= Cue.PlatesLeft.Threshold ? 1 : 0)
-            + (ColourShare(frame.Image, Cue.PlatesRight, PlatesPurple) >= Cue.PlatesRight.Threshold ? 1 : 0);
+        var left = Math.Max(ColourShare(frame.Image, Cue.PlatesLeft, PlatesPurple), ColourShare(frame.Image, Cue.PlatesLeftNative, PlatesPurple));
+        var right = Math.Max(ColourShare(frame.Image, Cue.PlatesRight, PlatesPurple), ColourShare(frame.Image, Cue.PlatesRightNative, PlatesPurple));
+        var plates = (left >= Cue.PlatesLeft.Threshold ? 1 : 0) + (right >= Cue.PlatesLeft.Threshold ? 1 : 0);
         if (_plates.Update(plates, frame.Timestamp) is { } change)
         {
             _log.LogInformation("Cue {Cue} seen: {Plates} plates at {At:O}", Cue.PlatesLeft.Name, change.Value, change.At);

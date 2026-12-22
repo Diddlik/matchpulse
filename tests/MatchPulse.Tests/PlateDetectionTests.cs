@@ -132,6 +132,39 @@ public class PlateDetectionTests
         Assert.Equal(["1", "0"], events.Select(e => e.Data["plates"]));
     }
 
+    [Fact]
+    public void Plates_in_the_native_1920x1080_layout_yield_the_same_events_as_at_2560x1440()
+    {
+        // The en_* uploads place the squad panel further left (Cue.PlatesLeftNative &c.) and draw the health bar in
+        // a paler green. The snippets fixtures/plates/en-*.png are cut from them at exactly that position. None of
+        // them shows zero plates with the health bar visible, so for zero the empty grey block is composited from
+        // the measured right block of en-plates-one.png onto the left one.
+        var events = Run(NativePlates("en-plates-two.png", 10), NativePlates("en-plates-one.png", 10), NativePlates("en-plates-zero.png", 10));
+
+        Assert.Equal(["plates_one", "plates_zero"], events.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(2)], events.Select(e => e.OccurredAt));
+        Assert.Equal(["1", "0"], events.Select(e => e.Data["plates"]));
+    }
+
+    // The panel snippet of the native 1920x1080 layout on a 1920x1080 frame, at the spot the en_* clips show it.
+    static readonly Point NativePlateSpot = new(290, 970);
+
+    static Mat[] NativePlates(string file, int checks)
+    {
+        var frame = new Mat(1080, 1920, MatType.CV_8UC3, new Scalar(40, 40, 40));
+        // Zero plates: no en_* frame shows the health bar with both blocks empty, so en-plates-one.png is the base
+        // and its measured grey right block is copied onto the left one. The blocks of the snippet: 88 px wide,
+        // x 304-392 and 398-486, y 984-996 of the frame, so crop-relative x 14 and 108 at y 14.
+        using var snippet = Cv2.ImRead(Path.Combine(PlatesDir, file == "en-plates-zero.png" ? "en-plates-one.png" : file));
+        if (file == "en-plates-zero.png")
+        {
+            using var empty = new Mat(snippet, new Rect(108, 14, 88, 12));
+            empty.CopyTo(snippet[new Rect(14, 14, 88, 12)]);
+        }
+        snippet.CopyTo(frame[new Rect(NativePlateSpot, snippet.Size())]);
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
     static List<GameEvent> Run(params Mat[][] segments) => RunWith(new MatchDetector(), segments);
 
     static List<GameEvent> RunWith(MatchDetector detector, params Mat[][] segments)
