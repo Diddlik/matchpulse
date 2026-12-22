@@ -1,5 +1,7 @@
+using System.Buffers;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using OpenCvSharp;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
@@ -34,32 +36,44 @@ public static class LiveFrameSource
     /// the last within <see cref="NoPictureAfter"/>, or <see cref="TimeoutException"/> is thrown (the game renders all the time, so the
     /// capture is blind, e.g. in exclusive fullscreen, or sees only the desktop behind the game). While false, a still desktop is normal.</param>
     /// <param name="window">Not 0: capture this window with Windows.Graphics.Capture instead of the monitor with Desktop Duplication.</param>
+    /// <param name="onPicture">Called with every image that is a game picture: new, not all black and changed since the last one, as
+    /// <see cref="NoPictureAfter"/> measures them. A caller may use it to see that the picture is there again.</param>
     public static IEnumerable<Frame> Read(IntPtr monitor, double checksPerSecond, CancellationToken stop, IReadOnlyList<Rect2d>? extraRegions = null, Func<bool>? fullFrame = null,
-        Func<bool>? gameInFront = null, IntPtr window = 0)
+        Func<bool>? gameInFront = null, IntPtr window = 0, Action? onPicture = null)
     {
         if (checksPerSecond is < 5 or > 10)
             throw new ArgumentOutOfRangeException(nameof(checksPerSecond), checksPerSecond, "Must be between 5 and 10.");
         var interval = TimeSpan.FromSeconds(1 / checksPerSecond);
 
+        return ReadFrames(() => Capture.Open(monitor, window, extraRegions ?? []), interval, stop, fullFrame, gameInFront, onPicture);
+    }
+
+    internal static IEnumerable<Frame> ReadFrames(Func<ICapture> openCapture, TimeSpan interval, CancellationToken stop,
+        Func<bool>? fullFrame = null, Func<bool>? gameInFront = null, Action? onPicture = null, Func<DateTimeOffset>? clock = null)
+    {
+        var nowOf = clock ?? (() => DateTimeOffset.Now);
         while (!stop.IsCancellationRequested)
         {
-            using var capture = Capture.Open(monitor, window, extraRegions ?? []);
-            var lastPicture = DateTimeOffset.Now;
+            using var capture = openCapture();
+            var lastPicture = nowOf();
             Mat? screen = null; // the last full frame while the picture is missing, for the diagnosis
             try
             {
                 while (!stop.IsCancellationRequested)
                 {
-                    var next = DateTimeOffset.Now + interval;
-                    var missing = DateTimeOffset.Now - lastPicture > NoPictureAfter / 2;
+                    var now = nowOf();
+                    var next = now + interval;
+                    var missing = now - lastPicture > NoPictureAfter / 2;
                     var image = capture.Next(fullFrame?.Invoke() == true || missing, out var full, out var picture);
                     if (image is null) break; // access lost, e.g. a display mode change: open again
+                    if (picture) onPicture?.Invoke();
+                    now = nowOf();
                     if (picture || gameInFront?.Invoke() != true)
                     {
-                        lastPicture = DateTimeOffset.Now;
+                        lastPicture = now;
                         capture.Counts = default;
                     }
-                    else if (DateTimeOffset.Now - lastPicture > NoPictureAfter)
+                    else if (now - lastPicture > NoPictureAfter)
                     {
                         image.Dispose();
                         var seen = screen;
@@ -72,8 +86,8 @@ public static class LiveFrameSource
                         screen?.Dispose();
                         screen = image.Clone();
                     }
-                    yield return new Frame(DateTimeOffset.Now, image) { Full = full };
-                    var wait = next - DateTimeOffset.Now;
+                    yield return new Frame(now, image) { Full = full };
+                    var wait = next - nowOf();
                     if (wait > TimeSpan.Zero) stop.WaitHandle.WaitOne(wait);
                 }
             }
@@ -100,15 +114,75 @@ public static class LiveFrameSource
         public Mat? Screen => screen;
     }
 
+    internal interface ICapture : IDisposable
+    {
+        long Pictures { get; }
+        Counts Counts { get; set; }
+        string Mode { get; }
+        Mat? Next(bool wantFull, out bool full, out bool picture);
+    }
+
+    internal sealed class PictureTracker
+    {
+        byte[]? _lastFingerprint;
+
+        public bool Observe(Mat image, IReadOnlyList<Rect> regions, ref Counts counts)
+        {
+            double sum = 0;
+            foreach (var r in regions)
+            {
+                using var region = image[r];
+                var s = Cv2.Sum(region);
+                sum += s.Val0 + s.Val1 + s.Val2;
+            }
+            if (sum == 0)
+            {
+                counts.Black++;
+                return false;
+            }
+
+            Span<byte> fingerprint = stackalloc byte[SHA256.HashSizeInBytes];
+            var buffer = ArrayPool<byte>.Shared.Rent(65536);
+            try
+            {
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                foreach (var r in regions)
+                {
+                    using var region = image[r];
+                    PictureWatch.AppendFingerprint(hash, region, buffer);
+                }
+                hash.TryGetHashAndReset(fingerprint, out _);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            if (_lastFingerprint is null)
+            {
+                _lastFingerprint = new byte[SHA256.HashSizeInBytes];
+                fingerprint.CopyTo(_lastFingerprint);
+                return false;
+            }
+            if (fingerprint.SequenceEqual(_lastFingerprint))
+            {
+                counts.Unchanged++;
+                return false;
+            }
+            fingerprint.CopyTo(_lastFingerprint);
+            return true;
+        }
+    }
+
     // The Cue regions, the probes and the staging copy; the subclass delivers the images.
-    abstract class Capture : IDisposable
+    abstract class Capture : ICapture
     {
         protected readonly ID3D11Device Device;
         protected readonly ID3D11DeviceContext Context;
         readonly ID3D11Texture2D _staging;
         readonly int _width, _height;
         readonly Rect[] _regions;
-        double _lastSum;
+        readonly PictureTracker _tracker = new();
 
         protected Capture(ID3D11Device device, ID3D11DeviceContext context, int width, int height, IReadOnlyList<Rect2d> extraRegions)
         {
@@ -135,6 +209,8 @@ public static class LiveFrameSource
 
         /// <summary>Since the last picture; the reader resets it.</summary>
         public Counts Counts;
+
+        Counts ICapture.Counts { get => Counts; set => Counts = value; }
 
         public abstract string Mode { get; }
 
@@ -186,11 +262,7 @@ public static class LiveFrameSource
                 // Protected or blind captures arrive all black. A game that bypasses the desktop leaves the still desktop behind it:
                 // new frames keep arriving (a clock, a pointer), but the Cue regions and probes never change.
                 // Over the regions only: a full frame (kill or live picture) is no change by itself.
-                var sum = _regions.Sum(r => { using var region = image[r]; var s = Cv2.Sum(region); return s.Val0 + s.Val1 + s.Val2; });
-                if (sum == 0) Counts.Black++;
-                else if (sum == _lastSum) Counts.Unchanged++;
-                picture = sum != 0 && sum != _lastSum;
-                _lastSum = sum;
+                picture = _tracker.Observe(image, _regions, ref Counts);
             }
             return image;
         }
