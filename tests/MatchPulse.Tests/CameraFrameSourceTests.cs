@@ -289,17 +289,258 @@ public class CameraFrameSourceTests
         var quietObs = activeObs with { NotifyOnProblems = false };
         var activeWindows = activeObs with { CaptureSource = "windows" };
 
+        Assert.True(TrayApp.ShouldShowObsNotice(activeObs, show: true));
+        Assert.False(TrayApp.ShouldShowObsNotice(activeObs, show: false));
+        Assert.False(TrayApp.ShouldShowObsNotice(pausedObs, show: true));
+        Assert.False(TrayApp.ShouldShowObsNotice(quietObs, show: true));
+        Assert.False(TrayApp.ShouldShowObsNotice(activeWindows, show: true));
+
         foreach (var state in new[] { "noPicture", "noFrames", "busy", "notFound" })
         {
-            Assert.True(TrayApp.ShouldShowCaptureNotice(activeObs, "obsVirtualCamera", state));
-            Assert.False(TrayApp.ShouldShowCaptureNotice(pausedObs, "obsVirtualCamera", state));
-            Assert.False(TrayApp.ShouldShowCaptureNotice(quietObs, "obsVirtualCamera", state));
-            Assert.False(TrayApp.ShouldShowCaptureNotice(activeWindows, "obsVirtualCamera", state));
-            Assert.False(TrayApp.ShouldShowCaptureNotice(activeObs, "windows", state));
+            var watch = new PictureWatch(Opened);
+            Assert.Equal(GameWatcher.ObsNoticeAction.Keep, GameWatcher.EvaluateCameraNotice(state, watch, gameInFront: true, Opened.AddSeconds(10)));
+            Assert.Equal(GameWatcher.ObsNoticeAction.Show, GameWatcher.EvaluateCameraNotice(state, watch, gameInFront: true, Opened.AddSeconds(10.1)));
+            Assert.Equal(GameWatcher.ObsNoticeAction.Keep, GameWatcher.EvaluateCameraNotice(state, watch, gameInFront: false, Opened.AddSeconds(20)));
         }
 
-        foreach (var state in new[] { "ok", "waiting", "wrongSize" })
-            Assert.False(TrayApp.ShouldShowCaptureNotice(activeObs, "obsVirtualCamera", state));
+        var wrongSizeWatch = new PictureWatch(Opened);
+        Assert.Equal(GameWatcher.ObsNoticeAction.Close, GameWatcher.EvaluateCameraNotice("wrongSize", wrongSizeWatch, gameInFront: true, Opened.AddSeconds(12)));
+        Assert.False(wrongSizeWatch.Blind(Opened.AddSeconds(21)));
+
+        foreach (var state in new[] { "ok", "waiting" })
+        {
+            var watch = new PictureWatch(Opened);
+            Assert.Equal(GameWatcher.ObsNoticeAction.Keep, GameWatcher.EvaluateCameraNotice(state, watch, gameInFront: true, Opened.AddSeconds(12)));
+        }
+    }
+
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("notFound")]
+    public void Camera_failure_reports_status_immediately_and_shows_notice_only_after_ten_seconds_in_foreground(string state)
+    {
+        var now = Opened;
+        var watch = new PictureWatch(Opened);
+        var reported = new List<(DateTimeOffset At, string State)>();
+        var notices = new List<(DateTimeOffset At, bool Show)>();
+        var waits = new List<TimeSpan>();
+
+        // t = 0 s: status reported immediately, no notice yet; waits full 5 s.
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
+            s => reported.Add((now, s)), show => notices.Add((now, show)),
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => { waits.Add(delay); now += delay; }, () => now);
+        Assert.Single(reported);
+        Assert.Equal((Opened, state), reported[0]);
+        Assert.Empty(notices);
+        Assert.Equal(Opened.AddSeconds(5), now);
+
+        // t = 5 s: status reported immediately, still no notice; waits full 5 s to t = 10 s.
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
+            s => reported.Add((now, s)), show => notices.Add((now, show)),
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => { waits.Add(delay); now += delay; }, () => now);
+        Assert.Equal(2, reported.Count);
+        Assert.Equal((Opened.AddSeconds(5), state), reported[1]);
+        Assert.Empty(notices);
+        Assert.Equal(Opened.AddSeconds(10), now);
+
+        // t = 10 s: breaks early at 10.25 s to confirm before showing the notice.
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
+            s => reported.Add((now, s)), show => notices.Add((now, show)),
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => { waits.Add(delay); now += delay; }, () => now);
+        Assert.Equal(3, reported.Count);
+        Assert.Empty(notices);
+        Assert.Equal(Opened.AddSeconds(10.25), now);
+
+        // t = 10.25 s: confirming failure shows notice(true) and waits the full 5 s retry delay.
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
+            s => reported.Add((now, s)), show => notices.Add((now, show)),
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => { waits.Add(delay); now += delay; }, () => now);
+        Assert.Equal(4, reported.Count);
+        Assert.Equal([(Opened.AddSeconds(10.25), true)], notices);
+        Assert.Equal(Opened.AddSeconds(15.25), now);
+    }
+
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("notFound")]
+    public void Camera_failure_in_background_reports_status_without_showing_notice_until_ten_seconds_in_foreground(string state)
+    {
+        var now = Opened;
+        var watch = new PictureWatch(Opened);
+        var reported = new List<string>();
+        var notices = new List<bool>();
+        var inFront = false;
+
+        // 60 s in background (12 retry cycles): status reported every time, notice never shown.
+        for (var i = 0; i < 12; i++)
+            GameWatcher.HandleCameraFailure(state, watch, () => inFront, _ => true,
+                reported.Add, notices.Add,
+                TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+                delay => now += delay, () => now);
+
+        Assert.Equal(12, reported.Count);
+        Assert.All(reported, s => Assert.Equal(state, s));
+        Assert.Empty(notices);
+        Assert.Equal(Opened.AddSeconds(60), now);
+
+        // Game returns to foreground at t = 60 s: must wait a fresh > 10 s.
+        inFront = true;
+        GameWatcher.HandleCameraFailure(state, watch, () => inFront, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        GameWatcher.HandleCameraFailure(state, watch, () => inFront, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Empty(notices);
+        Assert.Equal(Opened.AddSeconds(70), now);
+
+        GameWatcher.HandleCameraFailure(state, watch, () => inFront, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Empty(notices);
+        Assert.Equal(Opened.AddSeconds(70.25), now);
+
+        GameWatcher.HandleCameraFailure(state, watch, () => inFront, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Equal([true], notices);
+    }
+
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("notFound")]
+    public void Mid_wait_background_dip_resets_the_ten_second_foreground_clock_for_camera_failure(string state)
+    {
+        var now = Opened;
+        var watch = new PictureWatch(Opened);
+        var notices = new List<bool>();
+        bool InFront() => now < Opened.AddSeconds(6) || now >= Opened.AddSeconds(8);
+
+        // Foreground 0..6, background 6..8 (observed during wait), foreground 8..10.
+        GameWatcher.HandleCameraFailure(state, watch, InFront, _ => true,
+            _ => { }, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        GameWatcher.HandleCameraFailure(state, watch, InFront, _ => true,
+            _ => { }, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Empty(notices);
+        Assert.Equal(Opened.AddSeconds(10), now);
+
+        // At t = 14 s (6 s after background ended): still no notice.
+        GameWatcher.HandleCameraFailure(state, watch, InFront, _ => true,
+            _ => { }, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Empty(notices);
+        Assert.Equal(Opened.AddSeconds(15), now);
+
+        // Last background tick was 7.75 s, so notice becomes eligible right after 17.75 s (at 18.0 s).
+        GameWatcher.HandleCameraFailure(state, watch, InFront, _ => true,
+            _ => { }, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Empty(notices);
+        Assert.Equal(Opened.AddSeconds(18), now);
+
+        GameWatcher.HandleCameraFailure(state, watch, InFront, _ => true,
+            _ => { }, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Equal([true], notices);
+    }
+
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("notFound")]
+    public void Already_shown_notice_is_neither_retriggered_nor_closed_when_camera_fails_in_background(string state)
+    {
+        var now = Opened.AddSeconds(11);
+        var watch = new PictureWatch(Opened);
+        var reported = new List<string>();
+        var notices = new List<bool>();
+
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Equal([true], notices);
+
+        // BF6 moves to background while camera keeps failing: UI status updates, notice is neither shown again nor closed.
+        GameWatcher.HandleCameraFailure(state, watch, () => false, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+
+        Assert.Equal([state, state], reported);
+        Assert.Equal([true], notices);
+    }
+
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("notFound")]
+    public void Wrong_size_closes_notice_and_restarts_clock_for_subsequent_camera_failure(string state)
+    {
+        var now = Opened.AddSeconds(11);
+        var watch = new PictureWatch(Opened);
+        var reported = new List<string>();
+        var notices = new List<bool>();
+
+        GameWatcher.HandleCameraFailure("wrongSize", watch, () => true, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Equal(["wrongSize"], reported);
+        Assert.Equal([false], notices);
+
+        // Subsequent busy/notFound at t = 16 s gets a fresh 10 s (from t = 11 s -> 21 s).
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Equal([false], notices);
+        Assert.Equal(Opened.AddSeconds(21), now);
+
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Equal([false], notices);
+        Assert.Equal(Opened.AddSeconds(21.25), now);
+
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => true,
+            reported.Add, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => now += delay, () => now);
+        Assert.Equal([false, true], notices);
+    }
+
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("notFound")]
+    public void HandleCameraFailure_stops_retry_wait_cleanly_when_keepReading_turns_false(string state)
+    {
+        var now = Opened;
+        var watch = new PictureWatch(Opened);
+        var keepReading = true;
+        var notices = new List<bool>();
+
+        GameWatcher.HandleCameraFailure(state, watch, () => true, _ => keepReading,
+            _ => { }, notices.Add,
+            TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250),
+            delay => { now += delay; if (now >= Opened.AddSeconds(1)) keepReading = false; }, () => now);
+
+        Assert.Equal(Opened.AddSeconds(1), now);
+        Assert.Empty(notices);
     }
 
     [Theory]

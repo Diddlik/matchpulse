@@ -97,7 +97,7 @@ sealed class TrayApp : ApplicationContext
                         ShowInstalledUpdate();
                     }
                 }, null);
-            },_hub.KillPicture, LearnMatchNames, _hub.Preview, CaptureState, SwitchToObsCamera))
+            },_hub.KillPicture, LearnMatchNames, _hub.Preview, _hub.SetCapture, SwitchToObsCamera, ObsCaptureNotice))
             { IsBackground = true, Name = "Game Watcher" };
         _watcher.Start();
         _hotkey = new Hotkey(() => SetActive(!Config.Active));
@@ -301,29 +301,22 @@ sealed class TrayApp : ApplicationContext
         }
     }
 
-    /// <summary>Records the picture source and its state, and shows the OBS notice at the top left of the game's monitor
-    /// while the OBS Virtual Camera is the source and brings no picture. Runs on the Game Watcher's thread; every window
-    /// change goes to the UI thread.</summary>
-    void CaptureState(string source, string state)
-    {
-        _hub.SetCapture(source, state);
-        _ui.Post(_ => ShowCaptureNotice(source, state), null);
-    }
+    /// <summary>Shows or closes the staying OBS restart notice at the top left of the game's monitor.
+    /// Runs on the Game Watcher's thread; every window change goes to the UI thread.</summary>
+    void ObsCaptureNotice(bool show) => _ui.Post(_ => ShowObsNotice(show), null);
 
-    /// <summary>Whether the staying OBS restart notice is shown for a reported capture state: MatchPulse must be active,
-    /// problem notices enabled, the OBS Virtual Camera must be both the reported and active source, and the state must be a
-    /// missing-picture failure.</summary>
-    internal static bool ShouldShowCaptureNotice(Config config, string source, string state) =>
-        config.Active
+    /// <summary>Whether the staying OBS restart notice should be shown: the watcher asked for it, MatchPulse is active,
+    /// problem notices are enabled, and the OBS Virtual Camera is the active source.</summary>
+    internal static bool ShouldShowObsNotice(Config config, bool show) =>
+        show
+        && config.Active
         && config.NotifyOnProblems
-        && source == "obsVirtualCamera"
-        && config.CaptureSource == "obsVirtualCamera"
-        && state is "noPicture" or "noFrames" or "busy" or "notFound";
+        && config.CaptureSource == "obsVirtualCamera";
 
     // On the UI thread: the notice of a source without a picture, at the top left of the game's monitor, until the picture returns.
-    void ShowCaptureNotice(string source, string state)
+    void ShowObsNotice(bool show)
     {
-        if (!ShouldShowCaptureNotice(Config, source, state))
+        if (!ShouldShowObsNotice(Config, show))
         {
             Overlay.CloseStaying();
             return;
