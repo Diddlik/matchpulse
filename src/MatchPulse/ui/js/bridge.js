@@ -32,7 +32,7 @@
 
   const handlers = {
     ready: () => later(() => emitCopy({ type: 'snapshot', payload: JSON.parse(JSON.stringify(db)) }), 0),
-    saveSettings: (s) => { db.settings = s; log('INFO', 'Settings saved'); },
+    saveSettings: (s) => { db.settings = Object.assign({}, db.settings, s); log('INFO', 'Settings saved'); },
     saveSinks: (sinks) => { db.sinks = sinks; emitCopy({ type: 'sinks', payload: sinks }); log('INFO', 'Targets saved (' + sinks.length + ')'); },
     sendTestEvent: ({ sinkIds }) => later(() => {
       db.sinks = db.sinks.map((k) => {

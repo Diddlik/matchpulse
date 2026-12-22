@@ -138,7 +138,29 @@
   // Outside a Match only the kills since the game started or the last Match ended, so the count starts over.
   const liveHighlights = () => S.highlights.filter((h) => (S.match ? h.matchId === S.match.matchId : !S.since || new Date(h.capturedAt) >= new Date(S.since)));
   const roundKills = () => S.events.filter((e) => e.type === 'kill' && (S.match ? e.matchId === S.match.matchId : true));
-  const dirty = () => JSON.stringify(S.draft) !== JSON.stringify(S.settings);
+  const eqJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const dirty = () => !eqJson(S.draft, S.settings);
+  // Adopt host-side setting updates (e.g. automatic switch to OBS Virtual Camera) into an open draft without overwriting
+  // fields the player changed themselves. Starting from clone(s) keeps key order aligned with S.settings for dirty().
+  const applyHostSettings = (s) => {
+    const prev = S.settings;
+    const prevDraft = S.draft;
+    S.settings = s;
+    if (!prev || !prevDraft) {
+      S.draft = clone(s);
+      S.hexDraft = s.killMarkerColor;
+      return;
+    }
+    const nextDraft = clone(s);
+    Object.keys(prevDraft).forEach((k) => {
+      if (prevDraft[k] !== undefined && !eqJson(prevDraft[k], prev[k])) nextDraft[k] = clone(prevDraft[k]);
+    });
+    if (eqJson(prevDraft.killMarkerColor, prev.killMarkerColor)
+      && (S.hexDraft === prev.killMarkerColor || s.killMarkerColor !== prev.killMarkerColor)) {
+      S.hexDraft = s.killMarkerColor;
+    }
+    S.draft = nextDraft;
+  };
   const problems = () => {
     const list = [];
     S.sinks.filter((k) => k.lastError).forEach((k) => list.push({ title: t('p_sink'), detail: k.target + ' – ' + sinkError(k), act: 'go', arg: 'sinks', action: t('to_sinks') }));
@@ -898,8 +920,16 @@
     theme: (v) => setDraft('theme', v),
     swatch: (hex) => { setDraft('killMarkerColor', hex); S.hexDraft = hex; },
     discard: () => { S.draft = clone(S.settings); S.hexDraft = S.settings.killMarkerColor; },
-    saveSettings: () => { S.settings = clone(S.draft); S.justSaved = true; B.send('saveSettings', S.settings); },
-    diagOn: () => { S.settings.diagnosticMode = true; S.draft.diagnosticMode = true; B.send('saveSettings', S.settings); },
+    saveSettings: () => {
+      const patch = {};
+      Object.keys(S.draft).forEach((k) => {
+        if (!eqJson(S.draft[k], S.settings[k])) patch[k] = clone(S.draft[k]);
+      });
+      S.settings = clone(S.draft);
+      S.justSaved = true;
+      B.send('saveSettings', patch);
+    },
+    diagOn: () => { S.settings.diagnosticMode = true; S.draft.diagnosticMode = true; B.send('saveSettings', { diagnosticMode: true }); },
     diagIdx: (i) => { S.diagIdx = Number(i); },
     diagStep: (d) => { const n = S.diagnostics.length; if (n) S.diagIdx = (Math.min(S.diagIdx, n - 1) + Number(d) + n) % n; },
     openDiagFolder: () => B.send('openDiagnosticsFolder'),
@@ -1062,7 +1092,7 @@
     plugin: (np) => { S.plugins = S.plugins.map((p) => (p.id === np.id ? Object.assign({}, p, { enabled: np.enabled, config: np.config, rules: pluginForEditor(np).rules }) : p)); },
     pluginStatus: ({ id, status, lastError, devices }) => { S.plugins = S.plugins.map((p) => (p.id === id ? Object.assign({}, p, { status, lastError: lastError || null },
       devices && p.devices ? { devices: p.devices.map((d) => Object.assign({}, d, devices[d.id] || {})) } : {}) : p)); if (status !== 'error' && id !== 'sound') toast(t(id === 'obs' ? 'obs_ok' : id === 'homeassistant' ? 'ha_ok' : id === 'wled' ? 'wl_ok' : id === 'hue' ? 'hu_ok' : 'mq_ok')); },
-    settings: (s) => { const wasDirty = dirty(); S.settings = s; if (!wasDirty) { S.draft = clone(s); S.hexDraft = s.killMarkerColor; } },
+    settings: applyHostSettings,
     diagnostics: (list) => { S.diagnostics = list; },
     hostProblems: (list) => { S.hostProblems = list; },
     log: (lines) => { if (S.autoRefresh) S.log = S.log.concat(lines); else S.pending = S.pending.concat(lines); },
@@ -1080,7 +1110,12 @@
     // Tippen nicht unterbrechen: Log-Zeilen nur einreihen, solange ein Textfeld den Fokus hat
     fn(m.payload);
     const a = document.activeElement;
-    if (!(a && a.matches('input[type=text], input[type=password], input[type=number]'))) render();
+    if (!(a && a.matches('input[type=text], input[type=password], input[type=number], textarea'))) render();
+    else if (m.type === 'settings' && S.page === 'setup' && $('cs')) {
+      $('cs').value = S.draft.captureSource;
+      const desc = $('cs').parentElement && $('cs').parentElement.querySelector('.desc');
+      if (desc) desc.textContent = t(S.draft.captureSource === 'obsVirtualCamera' ? 'src_obsVirtualCamera_d' : 'src_d');
+    }
   });
 
   const startPage = new URLSearchParams(location.search).get('page');

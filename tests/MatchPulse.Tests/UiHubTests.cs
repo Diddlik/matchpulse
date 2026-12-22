@@ -170,6 +170,32 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Partial_save_of_other_settings_after_an_auto_switch_keeps_the_OBS_Virtual_Camera()
+    {
+        Assert.Equal("windows", _config.CaptureSource);
+        Assert.Equal(10, _config.ChecksPerSecond);
+
+        _config = _config with { CaptureSource = "obsVirtualCamera" };
+        _hub.SettingsChanged();
+        Assert.Equal("obsVirtualCamera", (string?)_posted.Last(p => p.Type == "settings").Payload!["captureSource"]);
+
+        _hub.Receive("""{"type":"saveSettings","payload":{"checksPerSecond":7,"notifyOnProblems":false}}""");
+
+        Assert.Equal("obsVirtualCamera", _config.CaptureSource);
+        Assert.Equal(7, _config.ChecksPerSecond);
+        Assert.False(_config.NotifyOnProblems);
+
+        var persisted = Config.Load(Path.Combine(_data, "config.json"));
+        Assert.Equal("obsVirtualCamera", persisted.CaptureSource);
+        Assert.Equal(7, persisted.ChecksPerSecond);
+        Assert.False(persisted.NotifyOnProblems);
+
+        var echoed = _posted.Last(p => p.Type == "settings").Payload!;
+        Assert.Equal("obsVirtualCamera", (string?)echoed["captureSource"]);
+        Assert.Equal(7, (double?)echoed["checksPerSecond"]);
+    }
+
+    [Fact]
     public void Diagnostic_snapshots_are_listed_newest_first_and_cleared()
     {
         Directory.CreateDirectory(_diagnostics);
