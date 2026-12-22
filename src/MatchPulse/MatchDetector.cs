@@ -177,8 +177,13 @@ public sealed class MatchDetector
             _plates.Reset();
             return;
         }
-        // No health bar means no plate bar on screen (knocked down, menus, redeploy): the last value stays.
-        if (ColourShare(frame.Image, Cue.HealthBar, HealthGreen) < Cue.HealthBar.Threshold) return;
+        // No health bar means no plate bar on screen (knocked down, menus, redeploy): the running confirmation is
+        // dropped and the last confirmed value stays, so checks across the gap never add up to one change.
+        if (ColourShare(frame.Image, Cue.HealthBar, HealthGreen) < Cue.HealthBar.Threshold)
+        {
+            _plates.Update(null, frame.Timestamp);
+            return;
+        }
         var plates = (ColourShare(frame.Image, Cue.PlatesLeft, PlatesPurple) >= Cue.PlatesLeft.Threshold ? 1 : 0)
             + (ColourShare(frame.Image, Cue.PlatesRight, PlatesPurple) >= Cue.PlatesRight.Threshold ? 1 : 0);
         if (_plates.Update(plates, frame.Timestamp) is { } change)

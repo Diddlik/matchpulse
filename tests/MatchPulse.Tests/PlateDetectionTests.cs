@@ -64,6 +64,20 @@ public class PlateDetectionTests
     }
 
     [Fact]
+    public void A_confirmation_interrupted_by_a_gone_bar_starts_over_afterwards()
+    {
+        // Two checks of the new value confirm nothing; the bar going away drops the running count, and the two
+        // checks after it are still not enough for the third: no event until K consecutive checks again.
+        Assert.Empty(Run(Plates("plates-two.png", 10), Plates("plates-one.png", 2), Blank(1), Plates("plates-one.png", 2)));
+        // The third consecutive check after the interruption confirms the change.
+        var events = Run(Plates("plates-two.png", 10), Plates("plates-one.png", 2), Blank(1), Plates("plates-one.png", 3));
+
+        var plates = Assert.Single(events);
+        Assert.Equal("plates_one", plates.Type);
+        Assert.Equal("1", plates.Data["plates"]);
+    }
+
+    [Fact]
     public void A_different_value_after_the_plate_bar_was_gone_is_a_change()
     {
         var events = Run(Plates("plates-two.png", 10), Blank(10), Plates("plates-zero.png", 10));

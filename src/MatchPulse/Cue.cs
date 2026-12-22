@@ -63,8 +63,9 @@ public sealed record Cue(string Name, string Template, Rect2d SearchRegion, doub
 
     /// <summary>REDSEC: the Player's health bar under the plate bar, matched as the share of bar-green pixels.
     /// Only as the check that the plate bar is on screen: a knocked or dead Player and menus hide it (at most 0.015 then);
-    /// while shown it measures 0.05-1.0 depending on the Player's health.</summary>
-    public static readonly Cue HealthBar = new("health_bar", "", new Rect2d(0.2640, 0.9255, 0.0890, 0.0055), 0.1, 1);
+    /// while shown it measures 0.05-1.0 depending on the Player's health. The threshold sits in the measured gap
+    /// (0.015 hidden, 0.05 shown), so a bar on its last sliver of health still counts as visible.</summary>
+    public static readonly Cue HealthBar = new("health_bar", "", new Rect2d(0.2640, 0.9255, 0.0890, 0.0055), 0.03, 1);
 
     /// <summary>Multiplayer: emblem of the banner at the end of a round, 2-3 s long. Its shape depends on the mode (Conquest: shield,
     /// Team Deathmatch: hexagon with a skull, Escalation: shield with a flag, Annihilation: shield with a burst), its colour on the result (blue "SIEG", red "NIEDERLAGE"), so both shapes are
