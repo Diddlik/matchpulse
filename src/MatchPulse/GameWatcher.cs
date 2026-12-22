@@ -127,6 +127,9 @@ public static class GameWatcher
                     log.LogInformation("Picture source: {Source}", source);
                     capture?.Invoke(source, "waiting"); // a failing source keeps showing its problem while it is retried
                 }
+                var cameraGuard = source == "obsVirtualCamera"
+                    ? new CameraReadGuard(config, source, IsGameRunning, next => log.LogInformation("Picture source changed to {Source}: switching", next))
+                    : null;
                 try
                 {
                     var nextCheck = DateTimeOffset.MinValue;
@@ -150,7 +153,8 @@ public static class GameWatcher
                             () => { blind.Picture(); ReportOk(); },
                             // The same watch in every reopening of this game run: a camera that still shows the frozen picture of the
                             // last run does not count its first picture as new, and the notice stays up until a picture returns.
-                            cameraWatch ??= new PictureWatch(DateTimeOffset.Now))
+                            cameraWatch ??= new PictureWatch(DateTimeOffset.Now),
+                            () => cameraGuard!.KeepReading(DateTimeOffset.Now))
                         : LiveFrameSource.Read(monitor, checksPerSecond, stop, [MatchNames.Region, .. snapshots is null ? [] : DiagnosticSnapshots.Regions], () => pictures.Wanted || preview?.Wanted == true,
                             () => GetForegroundWindow() == window, captureWindow ? window : 0, blind.Picture);
                     foreach (var frame in frames)
@@ -203,6 +207,7 @@ public static class GameWatcher
                             }
                             nextCheck = frame.Timestamp + TimeSpan.FromSeconds(1);
                         }
+                    if (!config().Active) cameraWatch?.Restart(DateTimeOffset.Now);
                 }
                 catch (CameraFrameSource.CameraException e)
                 {
@@ -211,11 +216,14 @@ public static class GameWatcher
                         cameraWatch?.Restart(DateTimeOffset.Now);
                         continue;
                     }
+                    if (config().CaptureSource != source || !IsGameRunning()) continue;
                     // The Player controls OBS: retry every few seconds, logging a repeated problem once.
                     capture?.Invoke(source, e.State);
                     if (cameraProblem != e.Message) log.LogWarning("{Problem}; retrying. Start the virtual camera in OBS with output type Source and the BF6 game source", e.Message);
                     cameraProblem = e.Message;
-                    stop.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                    var retryUntil = DateTimeOffset.Now + TimeSpan.FromSeconds(5);
+                    while (DateTimeOffset.Now < retryUntil && !stop.IsCancellationRequested && (cameraGuard?.KeepReading(DateTimeOffset.Now) ?? true))
+                        stop.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(250));
                 }
                 catch (TimeoutException e)
                 {
@@ -355,6 +363,32 @@ public static class GameWatcher
 
         /// <summary>The picture is there again: the failures before it no longer count in a row.</summary>
         public void Picture() => Reset();
+    }
+
+    /// <summary>Decides while reading the OBS Virtual Camera whether the read should keep going: stops on pause,
+    /// a source change or game exit, even when the camera delivers no frames while BF6 is in the background.
+    /// The process check is throttled to <see cref="GameCheckInterval"/>.</summary>
+    internal sealed class CameraReadGuard(Func<Config> config, string source, Func<bool> isGameRunning, Action<string>? onSourceChanged = null)
+    {
+        public static readonly TimeSpan GameCheckInterval = TimeSpan.FromSeconds(1);
+        DateTimeOffset _nextGameCheck = DateTimeOffset.MinValue;
+
+        public bool KeepReading(DateTimeOffset now)
+        {
+            var current = config();
+            if (!current.Active) return false;
+            if (current.CaptureSource != source)
+            {
+                onSourceChanged?.Invoke(current.CaptureSource);
+                return false;
+            }
+            if (now >= _nextGameCheck)
+            {
+                _nextGameCheck = now + GameCheckInterval;
+                if (!isGameRunning()) return false;
+            }
+            return true;
+        }
     }
 
     /// <summary><paramref name="e"/> with the Match Name agreed on by the recent lobby reads, each replaced by the known name nearly the same.</summary>

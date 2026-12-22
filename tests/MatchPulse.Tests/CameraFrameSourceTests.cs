@@ -313,4 +313,147 @@ public class CameraFrameSourceTests
     {
         Assert.Equal(usable, CameraFrameSource.Usable(new OpenCvSharp.Size(width, height)));
     }
+
+    [Fact]
+    public void A_no_frame_background_camera_read_ends_cleanly_on_source_switch()
+    {
+        var now = Opened;
+        var config = new Config([], CaptureSource: "obsVirtualCamera", Active: true);
+        string? switchedTo = null;
+        var guard = new GameWatcher.CameraReadGuard(() => config, "obsVirtualCamera", () => true, next => switchedTo = next);
+
+        var frames = CameraFrameSource.ReadFrames(
+            _ =>
+            {
+                now = now.AddSeconds(1);
+                if (now >= Opened.AddSeconds(25)) config = config with { CaptureSource = "windows" };
+                return false;
+            },
+            TimeSpan.Zero,
+            CancellationToken.None,
+            gameInFront: () => false,
+            keepReading: () => guard.KeepReading(now),
+            clock: () => now).ToList();
+
+        Assert.Empty(frames);
+        Assert.Equal("windows", switchedTo);
+        Assert.Equal(Opened.AddSeconds(25), now);
+    }
+
+    [Fact]
+    public void A_no_frame_background_camera_read_ends_cleanly_on_pause()
+    {
+        var now = Opened;
+        var config = new Config([], CaptureSource: "obsVirtualCamera", Active: true);
+        var guard = new GameWatcher.CameraReadGuard(() => config, "obsVirtualCamera", () => true);
+
+        var frames = CameraFrameSource.ReadFrames(
+            _ =>
+            {
+                now = now.AddSeconds(1);
+                if (now >= Opened.AddSeconds(25)) config = config with { Active = false };
+                return false;
+            },
+            TimeSpan.Zero,
+            CancellationToken.None,
+            gameInFront: () => false,
+            keepReading: () => guard.KeepReading(now),
+            clock: () => now).ToList();
+
+        Assert.Empty(frames);
+        Assert.Equal(Opened.AddSeconds(25), now);
+    }
+
+    [Fact]
+    public void A_no_frame_background_camera_read_ends_cleanly_on_game_exit()
+    {
+        var now = Opened;
+        var config = new Config([], CaptureSource: "obsVirtualCamera", Active: true);
+        var running = true;
+        var guard = new GameWatcher.CameraReadGuard(() => config, "obsVirtualCamera", () => running);
+
+        var frames = CameraFrameSource.ReadFrames(
+            _ =>
+            {
+                now = now.AddMilliseconds(200);
+                if (now >= Opened.AddSeconds(25)) running = false;
+                return false;
+            },
+            TimeSpan.Zero,
+            CancellationToken.None,
+            gameInFront: () => false,
+            keepReading: () => guard.KeepReading(now),
+            clock: () => now).ToList();
+
+        Assert.Empty(frames);
+        Assert.InRange(now, Opened.AddSeconds(25), Opened.AddSeconds(25) + GameWatcher.CameraReadGuard.GameCheckInterval);
+    }
+
+    [Fact]
+    public void ReadFrames_preserves_the_ten_second_foreground_only_no_frames_rule()
+    {
+        var now = Opened;
+
+        var error = Assert.Throws<CameraFrameSource.CameraException>(() =>
+            CameraFrameSource.ReadFrames(
+                _ =>
+                {
+                    now = now.AddSeconds(1);
+                    return false;
+                },
+                TimeSpan.Zero,
+                CancellationToken.None,
+                gameInFront: () => now >= Opened.AddSeconds(30),
+                keepReading: () => true,
+                clock: () => now).ToList());
+
+        Assert.Equal("noFrames", error.State);
+        Assert.True(now > Opened.AddSeconds(40));
+    }
+
+    [Fact]
+    public void ReadFrames_stops_cleanly_in_foreground_when_keepReading_turns_false_after_ten_seconds()
+    {
+        var now = Opened;
+        var keepReading = true;
+
+        var frames = CameraFrameSource.ReadFrames(
+            _ =>
+            {
+                now = now.AddSeconds(1);
+                if (now >= Opened.AddSeconds(12)) keepReading = false;
+                return false;
+            },
+            TimeSpan.Zero,
+            CancellationToken.None,
+            gameInFront: () => true,
+            keepReading: () => keepReading,
+            clock: () => now).ToList();
+
+        Assert.Empty(frames);
+        Assert.Equal(Opened.AddSeconds(12), now);
+    }
+
+    [Fact]
+    public void CameraReadGuard_throttles_game_checks_but_stops_immediately_on_pause_or_source_switch()
+    {
+        var config = new Config([], CaptureSource: "obsVirtualCamera", Active: true);
+        var gameChecks = 0;
+        var guard = new GameWatcher.CameraReadGuard(() => config, "obsVirtualCamera", () => { gameChecks++; return true; });
+
+        Assert.True(guard.KeepReading(Opened));
+        Assert.True(guard.KeepReading(Opened.AddMilliseconds(500)));
+        Assert.Equal(1, gameChecks);
+
+        Assert.True(guard.KeepReading(Opened.AddSeconds(1)));
+        Assert.Equal(2, gameChecks);
+
+        config = config with { Active = false };
+        Assert.False(guard.KeepReading(Opened.AddMilliseconds(1100)));
+        Assert.Equal(2, gameChecks);
+
+        config = config with { Active = true, CaptureSource = "windows" };
+        Assert.False(guard.KeepReading(Opened.AddMilliseconds(1200)));
+        Assert.Equal(2, gameChecks);
+    }
 }

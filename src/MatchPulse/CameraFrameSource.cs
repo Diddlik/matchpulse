@@ -41,8 +41,9 @@ public static class CameraFrameSource
     /// <param name="watch">The blind clock and the last game picture of this camera. The caller keeps it across reopenings, so a camera
     /// that still shows the same frozen picture after being reopened does not count its first picture as a new one and a notice that is
     /// up stays up until a picture that is there again.</param>
+    /// <param name="keepReading">Asked while reading; returning false ends the read cleanly and releases the camera even when no frames arrive while BF6 is in the background.</param>
     public static IEnumerable<Frame> Read(double checksPerSecond, CancellationToken stop, Size size, Action<Size>? firstPicture = null,
-        Func<bool>? gameInFront = null, Action? picture = null, PictureWatch? watch = null)
+        Func<bool>? gameInFront = null, Action? picture = null, PictureWatch? watch = null, Func<bool>? keepReading = null)
     {
         if (checksPerSecond is < 5 or > 10)
             throw new ArgumentOutOfRangeException(nameof(checksPerSecond), checksPerSecond, "Must be between 5 and 10.");
@@ -57,17 +58,32 @@ public static class CameraFrameSource
         camera.Set(VideoCaptureProperties.FrameHeight, size.Height);
         camera.Set(VideoCaptureProperties.BufferSize, 1);
 
-        var lastPicture = DateTimeOffset.Now;
+        foreach (var frame in ReadFrames(camera.Read, interval, stop, firstPicture, gameInFront, picture, watch, keepReading))
+            yield return frame;
+    }
+
+    internal static IEnumerable<Frame> ReadFrames(Func<Mat, bool> readFrame, TimeSpan interval, CancellationToken stop,
+        Action<Size>? firstPicture = null, Func<bool>? gameInFront = null, Action? picture = null, PictureWatch? watch = null,
+        Func<bool>? keepReading = null, Func<DateTimeOffset>? clock = null)
+    {
+        var nowOf = clock ?? (() => DateTimeOffset.Now);
+        var lastPicture = nowOf();
         watch ??= new PictureWatch(lastPicture); // opened now: the first moment without a game picture counts from here
         var first = true;
-        while (!stop.IsCancellationRequested)
+        while (!stop.IsCancellationRequested && keepReading?.Invoke() != false)
         {
-            var next = DateTimeOffset.Now + interval;
+            var next = nowOf() + interval;
             var image = new Mat();
-            if (!camera.Read(image) || image.Empty())
+            var got = readFrame(image) && !image.Empty();
+            if (stop.IsCancellationRequested || keepReading?.Invoke() == false)
             {
                 image.Dispose();
-                var now = DateTimeOffset.Now;
+                yield break;
+            }
+            if (!got)
+            {
+                image.Dispose();
+                var now = nowOf();
                 var inFront = gameInFront?.Invoke();
                 if (CountAsNoFrames(ref lastPicture, inFront != false, now))
                     throw new CameraException("noFrames", $"OBS Virtual Camera delivered no picture for {NoFramesAfter.TotalSeconds} s");
@@ -77,29 +93,30 @@ public static class CameraFrameSource
             }
             else
             {
-                lastPicture = DateTimeOffset.Now;
+                var now = nowOf();
+                lastPicture = now;
                 if (first)
                 {
                     first = false;
                     firstPicture?.Invoke(image.Size());
                     if (!Usable(image.Size()))
                     {
-                        var got = image.Size();
+                        var gotSize = image.Size();
                         image.Dispose();
-                        throw new CameraException("wrongSize", $"OBS Virtual Camera delivers {got.Width}x{got.Height}; the HUD needs 16:9 at 1280x720 or more");
+                        throw new CameraException("wrongSize", $"OBS Virtual Camera delivers {gotSize.Width}x{gotSize.Height}; the HUD needs 16:9 at 1280x720 or more");
                     }
                 }
-                if (watch.Usable(image, DateTimeOffset.Now)) picture?.Invoke();
+                if (watch.Usable(image, now)) picture?.Invoke();
                 // The frames go on: a still or black picture is no game event, but the detector keeps its frames.
                 // After good pictures before it counts the same: OBS can hide, stop or freeze its game source at any time.
-                else if (CountAsBlind(watch, gameInFront?.Invoke() == true, DateTimeOffset.Now))
+                else if (CountAsBlind(watch, gameInFront?.Invoke() == true, now))
                 {
                     image.Dispose();
                     throw new CameraException("noPicture", NoPictureMessage);
                 }
-                yield return new Frame(lastPicture, image) { Full = true };
+                yield return new Frame(now, image) { Full = true };
             }
-            var wait = next - DateTimeOffset.Now;
+            var wait = next - nowOf();
             if (wait > TimeSpan.Zero) stop.WaitHandle.WaitOne(wait);
         }
     }
