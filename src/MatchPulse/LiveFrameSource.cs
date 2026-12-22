@@ -34,8 +34,10 @@ public static class LiveFrameSource
     /// the last within <see cref="NoPictureAfter"/>, or <see cref="TimeoutException"/> is thrown (the game renders all the time, so the
     /// capture is blind, e.g. in exclusive fullscreen, or sees only the desktop behind the game). While false, a still desktop is normal.</param>
     /// <param name="window">Not 0: capture this window with Windows.Graphics.Capture instead of the monitor with Desktop Duplication.</param>
+    /// <param name="onPicture">Called with every image that is a game picture: new, not all black and changed since the last one, as
+    /// <see cref="NoPictureAfter"/> measures them. A caller may use it to see that the picture is there again.</param>
     public static IEnumerable<Frame> Read(IntPtr monitor, double checksPerSecond, CancellationToken stop, IReadOnlyList<Rect2d>? extraRegions = null, Func<bool>? fullFrame = null,
-        Func<bool>? gameInFront = null, IntPtr window = 0)
+        Func<bool>? gameInFront = null, IntPtr window = 0, Action? onPicture = null)
     {
         if (checksPerSecond is < 5 or > 10)
             throw new ArgumentOutOfRangeException(nameof(checksPerSecond), checksPerSecond, "Must be between 5 and 10.");
@@ -54,6 +56,7 @@ public static class LiveFrameSource
                     var missing = DateTimeOffset.Now - lastPicture > NoPictureAfter / 2;
                     var image = capture.Next(fullFrame?.Invoke() == true || missing, out var full, out var picture);
                     if (image is null) break; // access lost, e.g. a display mode change: open again
+                    if (picture) onPicture?.Invoke();
                     if (picture || gameInFront?.Invoke() != true)
                     {
                         lastPicture = DateTimeOffset.Now;

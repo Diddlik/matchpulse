@@ -30,7 +30,8 @@ public static class GameWatcher
     /// <see cref="Config.CaptureSource"/> is read before each capture and once a second while capturing: a change switches the source at once.
     /// <paramref name="capture"/> is told the source in use and its state (see <see cref="UiHub.SetCapture"/>).
     /// With <see cref="Config.AutoSwitchToObsCamera"/>, <paramref name="autoSwitchToObs"/> is called when the Windows capture brought
-    /// no picture twice in a row and the OBS Virtual Camera is installed: the source then changes to <c>obsVirtualCamera</c> without a restart.
+    /// no picture twice in a row, with no picture that was there in between, and the OBS Virtual Camera is installed: the source then
+    /// changes to <c>obsVirtualCamera</c> without a restart.
     public static void Run(Func<Config> config, Action<GameEvent> dispatch, ILogger log, CancellationToken stop, Action<bool>? gameRunning = null, Action<GameEvent, string>? killPicture = null,
         Action<IReadOnlyList<string>>? newMatchNames = null, LivePreview? preview = null, Action<string, string>? capture = null, Action? autoSwitchToObs = null)
     {
@@ -135,10 +136,11 @@ public static class GameWatcher
                         ? CameraFrameSource.Read(checksPerSecond, stop, CameraSize(), size => log.LogInformation("OBS Virtual Camera: first picture {Width}x{Height}", size.Width, size.Height),
                             () => GetForegroundWindow() == window,
                             // The Virtual Camera can run and still show nothing: "ok" only with the first picture that is a game picture,
-                            // so a repeated one does not make the notice flicker.
-                            ReportOk)
+                            // so a repeated one does not make the notice flicker. A picture that is there again also ends the run of
+                            // capture failures before it, so the source only switches after two failures without one in between.
+                            () => { blind.Picture(); ReportOk(); })
                         : LiveFrameSource.Read(monitor, checksPerSecond, stop, [MatchNames.Region, .. snapshots is null ? [] : DiagnosticSnapshots.Regions], () => pictures.Wanted || preview?.Wanted == true,
-                            () => GetForegroundWindow() == window, captureWindow ? window : 0);
+                            () => GetForegroundWindow() == window, captureWindow ? window : 0, blind.Picture);
                     foreach (var frame in frames)
                         using (frame.Image)
                         {
@@ -306,12 +308,16 @@ public static class GameWatcher
     /// <summary>Failures in a row (the monitor and then the game window) before the source switches.</summary>
     internal const int ObsSwitchAfter = 2;
 
-    /// <summary>Counts the captures that brought no picture in a row; a gap longer than <see cref="RestartAfter"/> starts again at 1.</summary>
+    /// <summary>Counts the captures that brought no picture in a row; a gap longer than <see cref="RestartAfter"/> starts again at 1,
+    /// and a picture that is there again starts again at 0 (<see cref="Picture"/>).</summary>
     internal sealed class BlindTracker
     {
         public static readonly TimeSpan RestartAfter = TimeSpan.FromSeconds(30);
         int _failures;
         DateTimeOffset _last;
+
+        /// <summary>How many captures brought no picture since the last picture that was there.</summary>
+        public int Failures => _failures;
 
         /// <summary>Counts this failure and returns how many came in a row.</summary>
         public int Fail(DateTimeOffset now)
@@ -320,6 +326,9 @@ public static class GameWatcher
             _last = now;
             return _failures;
         }
+
+        /// <summary>The picture is there again: the failures before it no longer count in a row.</summary>
+        public void Picture() => _failures = 0;
     }
 
     /// <summary><paramref name="e"/> with the Match Name agreed on by the recent lobby reads, each replaced by the known name nearly the same.</summary>

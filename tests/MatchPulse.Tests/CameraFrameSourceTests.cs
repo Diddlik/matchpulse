@@ -64,6 +64,37 @@ public class CameraFrameSourceTests
     }
 
     [Fact]
+    public void A_picture_that_is_missing_after_good_ones_is_recognised_too()
+    {
+        var watch = new PictureWatch(Opened);
+        using var game = Picture(150);
+        using var gameAgain = Picture(151);
+        using var black = Picture(0);
+
+        Assert.True(watch.Usable(game, Opened.AddSeconds(1)));       // OBS shows the game
+        Assert.True(watch.Usable(gameAgain, Opened.AddSeconds(2)));  // and keeps showing it
+        Assert.False(watch.Blind(Opened.AddSeconds(5)));            // the game source is hidden at 3 s
+        foreach (var at in new[] { 6.0, 8.0, 10.0 }) Assert.False(watch.Usable(black, Opened.AddSeconds(at)));
+        Assert.False(watch.Blind(Opened.AddSeconds(12)));           // 9 s without a game picture
+        Assert.True(watch.Blind(Opened.AddSeconds(13.5)));          // 10 s: OBS runs, but shows no game
+    }
+
+    [Fact]
+    public void A_frozen_picture_after_good_ones_is_recognised_too()
+    {
+        var watch = new PictureWatch(Opened);
+        using var frozen = Picture(150);
+        using var moved = Picture(220);
+
+        Assert.True(watch.Usable(frozen, Opened.AddSeconds(1))); // the last game picture
+        foreach (var at in new[] { 2.0, 5.0, 8.0, 11.0 }) Assert.False(watch.Usable(frozen, Opened.AddSeconds(at))); // it never changes
+        Assert.False(watch.Blind(Opened.AddSeconds(10.5)));      // 9 s without a game picture
+        Assert.True(watch.Blind(Opened.AddSeconds(11.5)));       // 10 s and more: OBS shows a still placeholder or a stopped output
+        Assert.True(watch.Usable(moved, Opened.AddSeconds(12))); // the game is there again
+        Assert.False(watch.Blind(Opened.AddSeconds(12.5)));
+    }
+
+    [Fact]
     public void The_brightness_of_a_picture_is_its_mean_value_over_all_channels()
     {
         using var half = Picture(100);
@@ -105,6 +136,35 @@ public class CameraFrameSourceTests
         Assert.Equal(2, blind.Fail(Opened.AddSeconds(20)));            // the game window follows the monitor
         Assert.Equal(1, blind.Fail(Opened.AddSeconds(60)));            // a long pause between them starts again
         Assert.Equal(2, blind.Fail(Opened.AddSeconds(80)));
+    }
+
+    [Fact]
+    public void A_picture_that_is_there_again_starts_the_failures_from_the_beginning()
+    {
+        var blind = new GameWatcher.BlindTracker();
+
+        Assert.Equal(1, blind.Fail(Opened));
+        Assert.Equal(1, blind.Failures);
+        blind.Picture();                                          // the capture brings a picture again
+        Assert.Equal(0, blind.Failures);
+        Assert.False(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+        Assert.Equal(1, blind.Fail(Opened.AddSeconds(20)));      // one failure after a good picture: no switch yet
+        Assert.False(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+        Assert.Equal(2, blind.Fail(Opened.AddSeconds(40)));      // two in a row now
+        Assert.True(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+    }
+
+    [Fact]
+    public void Failures_with_a_picture_in_between_never_reach_the_switch()
+    {
+        var blind = new GameWatcher.BlindTracker();
+        var at = Opened;
+        for (var round = 0; round < 5; round++)
+        {
+            blind.Fail(at); at = at.AddSeconds(12);               // the capture brings no picture
+            blind.Picture(); at = at.AddSeconds(12);              // and brings one again
+            Assert.False(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
+        }
     }
 
     [Theory]

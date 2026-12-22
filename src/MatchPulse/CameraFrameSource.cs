@@ -31,10 +31,11 @@ public static class CameraFrameSource
 
     /// <param name="size">Asked of the camera: the OBS output size. Without it DirectShow picks 640x480, too small for the HUD.</param>
     /// <param name="firstPicture">Told the size of the first picture after opening.</param>
-    /// <param name="gameInFront">Asked each picture. While BF6 is in front, a picture that is only black or unchanged for
-    /// <see cref="PictureWatch.NoPictureAfter"/> throws <see cref="CameraException"/> with state <c>noPicture</c>
-    /// (OBS runs, but shows no game). While BF6 is in the background, a still picture is normal.</param>
-    /// <param name="picture">Called once, with the first picture that is not black and differs from the last one.</param>
+    /// <param name="gameInFront">Asked each picture. While BF6 is in front, <see cref="PictureWatch.NoPictureAfter"/> without a picture that
+    /// is not black and differs from the last one throws <see cref="CameraException"/> with state <c>noPicture</c> (OBS runs, but shows no
+    /// game). This counts from the last such picture, so it also happens after pictures were good before. While BF6 is in the background,
+    /// a still picture is normal.</param>
+    /// <param name="picture">Called with every picture that is not black and differs from the last one.</param>
     public static IEnumerable<Frame> Read(double checksPerSecond, CancellationToken stop, Size size, Action<Size>? firstPicture = null,
         Func<bool>? gameInFront = null, Action? picture = null)
     {
@@ -53,7 +54,6 @@ public static class CameraFrameSource
 
         var lastPicture = DateTimeOffset.Now;
         var watch = new PictureWatch(lastPicture);
-        var seenPicture = false;
         var first = true;
         while (!stop.IsCancellationRequested)
         {
@@ -64,7 +64,8 @@ public static class CameraFrameSource
                 image.Dispose();
                 if (DateTimeOffset.Now - lastPicture > NoFramesAfter)
                     throw new CameraException("noFrames", $"OBS Virtual Camera delivered no picture for {NoFramesAfter.TotalSeconds} s");
-                if (!seenPicture && gameInFront?.Invoke() == true && watch.Blind(DateTimeOffset.Now))
+                // No frame at all counts from the last game picture, as a black or unchanged one does.
+                if (gameInFront?.Invoke() == true && watch.Blind(DateTimeOffset.Now))
                     throw new CameraException("noPicture", NoPictureMessage);
             }
             else
@@ -81,13 +82,10 @@ public static class CameraFrameSource
                         throw new CameraException("wrongSize", $"OBS Virtual Camera delivers {got.Width}x{got.Height}; the HUD needs 16:9 at 1280x720 or more");
                     }
                 }
-                if (watch.Usable(image, DateTimeOffset.Now))
-                {
-                    seenPicture = true;
-                    picture?.Invoke();
-                }
+                if (watch.Usable(image, DateTimeOffset.Now)) picture?.Invoke();
                 // The frames go on: a still or black picture is no game event, but the detector keeps its frames.
-                else if (!seenPicture && gameInFront?.Invoke() == true && watch.Blind(DateTimeOffset.Now))
+                // After good pictures before it counts the same: OBS can hide, stop or freeze its game source at any time.
+                else if (gameInFront?.Invoke() == true && watch.Blind(DateTimeOffset.Now))
                     throw new CameraException("noPicture", NoPictureMessage);
                 yield return new Frame(lastPicture, image) { Full = true };
             }

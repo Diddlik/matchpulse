@@ -18,6 +18,7 @@ sealed class Overlay : Form
     static Overlay? _current, _staying;
     readonly string _text;
     readonly Color _accent;
+    readonly Rectangle _area;
     readonly System.Windows.Forms.Timer? _timer;
     readonly int _visibleTicks;
     int _ticks;
@@ -41,6 +42,7 @@ sealed class Overlay : Form
         var textSize = TextRenderer.MeasureText(text, Font);
         Size = new Size(textSize.Width + 76, 56);
         var area = (screen ?? Screen.FromPoint(Cursor.Position)).Bounds;
+        _area = area;
         Location = screen is null
             ? new Point(area.Left + (area.Width - Width) / 2, area.Top + area.Height / 12)
             : new Point(area.Left + Margin, area.Top + Margin);
@@ -50,8 +52,9 @@ sealed class Overlay : Form
 
     const int OverlayTimerInterval = 30;
 
-    /// <summary>The text on screen, so a repeated notice can be recognised.</summary>
+    /// <summary>The text on screen and the monitor it is on, so a repeated notice can be recognised.</summary>
     public string NoticeText => _text;
+    public Rectangle Area => _area;
 
     /// <summary>Shows the notice for <paramref name="visible"/> (default 1.5 s), replacing one still on screen.</summary>
     public static void Show(string text, Color accent, TimeSpan? visible = null)
@@ -63,10 +66,11 @@ sealed class Overlay : Form
     }
 
     /// <summary>Shows the notice at the top left of <paramref name="screen"/> and keeps it until <see cref="CloseStaying"/>;
-    /// it does not fade out and does not replace a notice of <see cref="Show"/>. Showing the same text again keeps the window.</summary>
+    /// it does not fade out and does not replace a notice of <see cref="Show"/>. Showing the same text on the same monitor again
+    /// keeps the window, so a problem that is reported over and over does not make it flicker; another monitor moves it.</summary>
     public static void ShowStaying(string text, Color accent, Screen screen)
     {
-        if (_staying is { IsDisposed: false } shown && shown.NoticeText == text) return;
+        if (_staying is { IsDisposed: false } shown && shown.NoticeText == text && shown.Area == screen.Bounds) return;
         CloseStaying();
         _staying = new Overlay(text, accent, visible: null, screen);
         _staying.Show();
