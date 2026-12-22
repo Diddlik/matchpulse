@@ -64,7 +64,7 @@ jobs:
           $sha = (Get-FileHash "artifacts\$installer" -Algorithm SHA256).Hash.ToLowerInvariant()
           @{ version = $env:VERSION; installer = $installer; sha256 = $sha } | ConvertTo-Json | Set-Content artifacts\latest.json -Encoding utf8NoBOM
 
-      # Notes from docs/releases/<tag>.md, else the changes since the previous tag.
+      # Notes from docs/releases/<tag>.md, else those added to docs/releases/next/ since the previous tag.
       # The file stays outside artifacts/, so it becomes the release body and not a download.
       - name: Release notes
         shell: pwsh

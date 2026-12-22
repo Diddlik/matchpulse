@@ -5,10 +5,10 @@ Writes the release notes for a version tag to a file, used as the GitHub release
 
 .DESCRIPTION
 If docs/releases/<Tag>.md exists and is not empty, its content is used as-is.
-Otherwise the notes are built from the first-parent commit subjects since the previous
-version tag: version bumps and hub iteration commits are dropped, the 'Merge <ticket>: '
-prefix is removed, and blanks and duplicates are skipped. When no entry remains, a short
-neutral line is written, so the notes are never empty.
+Otherwise the notes are collected from the files added to docs/releases/next/ since the
+previous version tag, one file per ticket and one bullet per line; blanks and duplicates
+are skipped. Without any such file a short neutral line is written, so the notes are never
+empty. Commit subjects and ticket titles are never published.
 
 .PARAMETER Tag
 The release tag, for example v0.10.4.
@@ -87,26 +87,30 @@ if (Test-Path -LiteralPath $curated -PathType Leaf) {
 $previous = Invoke-Git @('describe', '--tags', '--abbrev=0', '--match', 'v*', "$Tag^") -AllowFailure |
     Where-Object { $_ } | Select-Object -First 1
 if ($previous -and $previous -eq $Tag) { $previous = $null }
-$range = if ($previous) { "$previous..$Tag" } else { $Tag }
+
+# Only notes written for users are published. Commit subjects hold raw ticket titles and never get in here.
+$notesPath = 'docs/releases/next/'
+$files = if ($previous) {
+    Invoke-Git @('diff', '--name-only', '--no-renames', '--diff-filter=A', $previous, $Tag, '--', $notesPath)
+} else {
+    Invoke-Git @('ls-tree', '-r', '--name-only', $Tag, '--', $notesPath)
+}
 
 $entries = New-Object System.Collections.Generic.List[string]
 $seen = New-Object System.Collections.Generic.HashSet[string]
-foreach ($raw in (Invoke-Git @('log', '--first-parent', '--format=%s', $range))) {
-    $subject = $raw.Trim()
-    if (-not $subject) { continue }
-    # A version bump carries no information for users, whatever it is worded like.
-    if ($subject -match '^(?:Version\s+)?[Vv]?\d+(?:\.\d+)*$') { continue }
-    # Hub iteration commits are steps of one ticket, already described by its merge.
-    if ($subject -match '^\s*(?:hub:\s*)?.*\(iter(?:ation)?\s+\d+\)\s*$') { continue }
-    # 'Merge MP-2D81EBC601C9: <ticket title>' keeps only the title.
-    $subject = ($subject -replace '^\s*Merge\s+[A-Za-z0-9._/-]+:\s*', '').Trim()
-    if (-not $subject) { continue }
-    if ($seen.Add($subject.ToLowerInvariant())) { $entries.Add($subject) }
+foreach ($file in ($files | Where-Object { $_ -like '*.md' })) {
+    # Read from the tag, not from the working tree: that is what gets released.
+    foreach ($raw in (Invoke-Git @('show', "${Tag}:$file"))) {
+        $entry = ($raw.Trim([char]0xFEFF, ' ', "`t") -replace '^[-*]\s+', '').Trim()
+        if (-not $entry) { continue }
+        if ($seen.Add($entry.ToLowerInvariant())) { $entries.Add($entry) }
+    }
 }
 
 if ($entries.Count -gt 0) {
     $text = ('## Changes' + "`n`n" + (($entries | ForEach-Object { "- $_" }) -join "`n") + "`n")
 } else {
+    Write-Warning "No release notes found in $notesPath for $Tag."
     $text = "Maintenance release.`n"
 }
 Write-Notes -Text $text
