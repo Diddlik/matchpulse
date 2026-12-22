@@ -14,4 +14,4 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
 
 ### Releases
 
-Release notes are written in `docs/releases/v<version>.md`: before pushing a `v<version>` tag, commit a file with that name holding short user-facing bullets in English, what the user notices, not how it was built. The release workflow uses it as the GitHub release body. Without the file, `scripts/release-notes.ps1` builds the notes from the first-parent commits since the previous tag, so raw ticket titles reach users instead; write the file.
+Every change users can notice adds a release note in the same change: `release-notes/<issue id>.md` (for work without a ticket, a short descriptive name), one bullet per line, in English. Say what the user notices, not how it was built, and never copy the ticket text. A change users do not notice (tests, refactoring, CI) gets no file. Leave released files in place: `scripts/release-notes.ps1` publishes only the files added since the previous `v*` tag, as the GitHub release body that the update dialog shows.
