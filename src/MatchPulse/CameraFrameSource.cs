@@ -34,10 +34,14 @@ public static class CameraFrameSource
     /// <param name="gameInFront">Asked each picture. While BF6 is in front, <see cref="PictureWatch.NoPictureAfter"/> without a picture that
     /// is not black and differs from the last one throws <see cref="CameraException"/> with state <c>noPicture</c> (OBS runs, but shows no
     /// game). This counts from the last such picture, so it also happens after pictures were good before. While BF6 is in the background,
-    /// a still picture is normal.</param>
+    /// a still picture is normal and the clock does not run: black pictures there and a short blackout after the game comes to the front
+    /// do not count.</param>
     /// <param name="picture">Called with every picture that is not black and differs from the last one.</param>
+    /// <param name="watch">The blind clock and the last game picture of this camera. The caller keeps it across reopenings, so a camera
+    /// that still shows the same frozen picture after being reopened does not count its first picture as a new one and a notice that is
+    /// up stays up until a picture that is there again.</param>
     public static IEnumerable<Frame> Read(double checksPerSecond, CancellationToken stop, Size size, Action<Size>? firstPicture = null,
-        Func<bool>? gameInFront = null, Action? picture = null)
+        Func<bool>? gameInFront = null, Action? picture = null, PictureWatch? watch = null)
     {
         if (checksPerSecond is < 5 or > 10)
             throw new ArgumentOutOfRangeException(nameof(checksPerSecond), checksPerSecond, "Must be between 5 and 10.");
@@ -53,7 +57,7 @@ public static class CameraFrameSource
         camera.Set(VideoCaptureProperties.BufferSize, 1);
 
         var lastPicture = DateTimeOffset.Now;
-        var watch = new PictureWatch(lastPicture);
+        watch ??= new PictureWatch(lastPicture); // opened now: the first moment without a game picture counts from here
         var first = true;
         while (!stop.IsCancellationRequested)
         {
@@ -65,7 +69,7 @@ public static class CameraFrameSource
                 if (DateTimeOffset.Now - lastPicture > NoFramesAfter)
                     throw new CameraException("noFrames", $"OBS Virtual Camera delivered no picture for {NoFramesAfter.TotalSeconds} s");
                 // No frame at all counts from the last game picture, as a black or unchanged one does.
-                if (gameInFront?.Invoke() == true && watch.Blind(DateTimeOffset.Now))
+                if (CountAsBlind(watch, gameInFront?.Invoke() == true, DateTimeOffset.Now))
                     throw new CameraException("noPicture", NoPictureMessage);
             }
             else
@@ -85,7 +89,7 @@ public static class CameraFrameSource
                 if (watch.Usable(image, DateTimeOffset.Now)) picture?.Invoke();
                 // The frames go on: a still or black picture is no game event, but the detector keeps its frames.
                 // After good pictures before it counts the same: OBS can hide, stop or freeze its game source at any time.
-                else if (gameInFront?.Invoke() == true && watch.Blind(DateTimeOffset.Now))
+                else if (CountAsBlind(watch, gameInFront?.Invoke() == true, DateTimeOffset.Now))
                     throw new CameraException("noPicture", NoPictureMessage);
                 yield return new Frame(lastPicture, image) { Full = true };
             }
@@ -96,6 +100,16 @@ public static class CameraFrameSource
 
     /// <summary>16:9 and at least 1280x720: the Cue regions and templates fit.</summary>
     public static bool Usable(Size size) => size.Width >= 1280 && size.Height >= 720 && Math.Abs((double)size.Width / size.Height - 16.0 / 9) < 0.02;
+
+    /// <summary>A moment without a game picture (the camera delivered nothing, black or unchanged): while BF6 is in front the blind
+    /// clock counts and the result says whether <see cref="PictureWatch.NoPictureAfter"/> has passed; while BF6 is in the background the
+    /// clock starts again at this moment, so black pictures there and a short blackout after the game comes to the front do not count.</summary>
+    internal static bool CountAsBlind(PictureWatch watch, bool gameInFront, DateTimeOffset now)
+    {
+        if (gameInFront) return watch.Blind(now);
+        watch.Background(now);
+        return false;
+    }
 
     /// <summary>The OBS Virtual Camera's position among the DirectShow video inputs, in the order OpenCV's DSHOW backend numbers them; null when missing.</summary>
     public static int? FindIndex()
@@ -152,7 +166,7 @@ public static class CameraFrameSource
 /// usable one. The same rule and the same <see cref="NoPictureAfter"/> as <see cref="LiveFrameSource.NoPictureAfter"/>, because
 /// OBS keeps running while its game source is hidden, stopped or shows a still placeholder.
 /// </summary>
-internal sealed class PictureWatch
+public sealed class PictureWatch
 {
     public static readonly TimeSpan NoPictureAfter = LiveFrameSource.NoPictureAfter;
 
@@ -162,7 +176,8 @@ internal sealed class PictureWatch
     DateTimeOffset _lastUsable;
     double? _lastSum;
 
-    /// <param name="start">When the camera was opened: the first moment without a usable picture counts from.</param>
+    /// <param name="start">When the camera was opened, or when the caller keeps this watch across reopenings: the first moment
+    /// without a usable picture counts from here.</param>
     public PictureWatch(DateTimeOffset start) => _lastUsable = start;
 
     /// <summary>The picture's mean value over all pixels and channels, 0 for an empty image.</summary>
@@ -188,4 +203,8 @@ internal sealed class PictureWatch
 
     /// <summary>true when no picture counted for <see cref="NoPictureAfter"/> since the camera was opened.</summary>
     public bool Blind(DateTimeOffset now) => now - _lastUsable > NoPictureAfter;
+
+    /// <summary>A moment checked while BF6 is not in front: a still or black picture is normal then, so the clock of
+    /// <see cref="Blind"/> starts again at this moment.</summary>
+    public void Background(DateTimeOffset now) => _lastUsable = now;
 }

@@ -69,6 +69,8 @@ public static class GameWatcher
             var paused = false;
             var blind = new BlindTracker();
             var askedToSwitch = false; // the picture source was asked to change to the OBS Virtual Camera in this game run
+            PictureWatch? cameraWatch = null; // the OBS Virtual Camera's blind clock, kept across reopenings: a camera that still shows the
+                                              // same frozen picture does not end the notice with its first picture of the new run
             CompositionNudge? nudge = null; // from the first missing picture until the game exits
             var captureWindow = false; // switched at each missing picture: the monitor (Desktop Duplication) or the game window (Windows.Graphics.Capture)
             string? shownSource = null, cameraProblem = null; // the last OBS Virtual Camera problem logged, so a repeated one is logged once
@@ -138,13 +140,18 @@ public static class GameWatcher
                             // The Virtual Camera can run and still show nothing: "ok" only with the first picture that is a game picture,
                             // so a repeated one does not make the notice flicker. A picture that is there again also ends the run of
                             // capture failures before it, so the source only switches after two failures without one in between.
-                            () => { blind.Picture(); ReportOk(); })
+                            () => { blind.Picture(); ReportOk(); },
+                            // The same watch in every reopening of this game run: a camera that still shows the frozen picture of the
+                            // last run does not count its first picture as new, and the notice stays up until a picture returns.
+                            cameraWatch ??= new PictureWatch(DateTimeOffset.Now))
                         : LiveFrameSource.Read(monitor, checksPerSecond, stop, [MatchNames.Region, .. snapshots is null ? [] : DiagnosticSnapshots.Regions], () => pictures.Wanted || preview?.Wanted == true,
                             () => GetForegroundWindow() == window, captureWindow ? window : 0, blind.Picture);
                     foreach (var frame in frames)
                         using (frame.Image)
                         {
-                            if (first) ReportOk(); // the Windows capture brings a picture with its first frame
+                            // The Windows capture brings a picture with its first frame; the camera only with a game picture (the callback),
+                            // so a black or frozen first frame of the camera does not end the notice.
+                            if (first && source != "obsVirtualCamera") ReportOk();
                             if (!config().Active) break;
                             if (pictures.Save(frame) is { } saved) killPicture?.Invoke(saved.Kill, saved.Path);
                             preview?.Offer(frame);

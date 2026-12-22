@@ -95,6 +95,45 @@ public class CameraFrameSourceTests
     }
 
     [Fact]
+    public void A_reopened_camera_that_still_shows_the_same_frozen_picture_keeps_the_notice()
+    {
+        // The Game Watcher keeps one PictureWatch for the OBS Virtual Camera across its reopenings after an exception.
+        var watch = new PictureWatch(Opened);
+        using var frozen = Picture(150);
+        using var game = Picture(220);
+
+        Assert.True(watch.Usable(frozen, Opened.AddSeconds(1)));       // the last game picture before OBS froze
+        Assert.False(watch.Usable(frozen, Opened.AddSeconds(12)));     // the picture never changes
+        Assert.True(watch.Blind(Opened.AddSeconds(11.5)));             // the notice appears and the camera run ends
+
+        Assert.False(watch.Usable(frozen, Opened.AddSeconds(30)));     // the reopened camera still shows the frozen picture:
+        Assert.True(CameraFrameSource.CountAsBlind(watch, true, Opened.AddSeconds(30.1))); // its first picture is no new one
+        Assert.False(watch.Usable(frozen, Opened.AddSeconds(35)));     // still frozen: the notice stays while the attempts go on
+        Assert.True(watch.Blind(Opened.AddSeconds(35.1)));
+
+        Assert.True(watch.Usable(game, Opened.AddSeconds(40)));        // the game is there again
+        Assert.False(watch.Blind(Opened.AddSeconds(40.5)));
+    }
+
+    [Fact]
+    public void The_black_clock_only_runs_while_BF6_is_in_front()
+    {
+        var watch = new PictureWatch(Opened);
+        using var black = Picture(0);
+        using var game = Picture(150);
+
+        Assert.False(watch.Usable(black, Opened.AddSeconds(1)));
+        foreach (var at in new[] { 2.0, 20.0, 45.0, 60.0 })            // BF6 in the background: the clock does not run
+            Assert.False(CameraFrameSource.CountAsBlind(watch, false, Opened.AddSeconds(at)));
+        Assert.False(watch.Usable(black, Opened.AddSeconds(61)));      // BF6 comes to the front during a short blackout
+        Assert.False(CameraFrameSource.CountAsBlind(watch, true, Opened.AddSeconds(63))); // 2 s without a picture: no notice
+        Assert.True(CameraFrameSource.CountAsBlind(watch, true, Opened.AddSeconds(72)));  // it lasts: 10 s in front and more
+        Assert.True(watch.Usable(game, Opened.AddSeconds(73)));
+        Assert.False(CameraFrameSource.CountAsBlind(watch, false, Opened.AddSeconds(80)));// the game slips to the background again
+        Assert.False(CameraFrameSource.CountAsBlind(watch, true, Opened.AddSeconds(85))); // 5 s of a later blackout: still fine
+    }
+
+    [Fact]
     public void The_brightness_of_a_picture_is_its_mean_value_over_all_channels()
     {
         using var half = Picture(100);
