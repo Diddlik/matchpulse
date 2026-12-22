@@ -695,6 +695,62 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void The_delete_permanently_switch_is_saved_and_echoed_back()
+    {
+        _config = _config with { Obs = new ObsSettings { Host = "obs-pc" } };
+        var path = Path.Combine(_data, "config.json");
+        _config.Save(path);
+        Assert.False((bool?)_hub.Snapshot()["plugins"]!.AsArray().Single(p => (string?)p!["id"] == "obs")!["config"]!["deletePermanently"]);
+
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { ["deletePermanently"] = true } });
+
+        Assert.True(_config.Obs.DeletePermanently);
+        Assert.True(Config.Load(path).Obs.DeletePermanently);
+        Assert.True((bool?)_posted.Last(p => p.Type == "plugin").Payload!["config"]!["deletePermanently"]);
+
+        // A later save of another OBS setting keeps it: the settings window rebuilds the settings key by key.
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { ["clipSeconds"] = 20 } });
+
+        Assert.True(_config.Obs.DeletePermanently);
+        Assert.True(Config.Load(path).Obs.DeletePermanently);
+        Assert.Equal(20, _config.Obs.ClipSeconds);
+    }
+
+    [Fact]
+    public void The_delete_permanently_switch_can_be_turned_off_again()
+    {
+        _config = _config with { Obs = new ObsSettings { DeletePermanently = true } };
+        var path = Path.Combine(_data, "config.json");
+        _config.Save(path);
+
+        // A patch without the key leaves the saved value alone.
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { ["host"] = "other-pc" } });
+        Assert.True(_config.Obs.DeletePermanently);
+
+        SaveObs(new JsonObject { ["id"] = "obs", ["config"] = new JsonObject { ["deletePermanently"] = false } });
+        Assert.False(_config.Obs.DeletePermanently);
+        Assert.False(Config.Load(path).Obs.DeletePermanently);
+    }
+
+    [Fact]
+    public void A_legacy_settings_window_does_not_overwrite_the_delete_permanently_switch()
+    {
+        _config = _config with { Obs = new ObsSettings { DeletePermanently = true } };
+        var path = Path.Combine(_data, "config.json");
+        _config.Save(path);
+
+        // The legacy window sends its own copy of every key; its snapshot of before has no such switch.
+        var plugin = ObsSnapshotPayload();
+        plugin["editLegacyObs"] = true;
+        plugin["config"]!["deletePermanently"] = false;
+
+        SaveObs(plugin);
+
+        Assert.True(_config.Obs.DeletePermanently);
+        Assert.True(Config.Load(path).Obs.DeletePermanently);
+    }
+
+    [Fact]
     public void Successive_web_edits_from_a_stale_copy_change_only_the_media_each_edit_touches()
     {
         var obs = new ObsSettings();

@@ -176,6 +176,22 @@ public sealed class ObsSinkTests : IDisposable
     }
 
     [Fact]
+    public async Task Delete_permanently_deletes_the_replays_after_the_export_without_the_Recycle_Bin()
+    {
+        var recycled = new List<string>();
+        var log = new List<string>();
+
+        var (error, files) = await HighlightVideoAsync(deleteReplays: true, validReplays: true, includeMissing: false,
+            deletePermanently: true, recycled: recycled, log: log);
+
+        Assert.Null(error);
+        Assert.StartsWith("Highlights", Assert.Single(files));
+        Assert.Empty(recycled);
+        Assert.Contains(log, line => line.EndsWith("deleted for good."));
+        Assert.DoesNotContain(log, line => line.Contains("Warning"));
+    }
+
+    [Fact]
     public async Task All_existing_replays_stay_when_export_cleanup_has_a_missing_replay()
     {
         var (error, files) = await HighlightVideoAsync(deleteReplays: true, validReplays: true);
@@ -266,7 +282,7 @@ public sealed class ObsSinkTests : IDisposable
     // Two overlapping replays a and b (b covers a in the video) and optionally one that is not on this PC; returns what the
     // highlight video reported and the files left in the replay folder. Valid replays are made with ffmpeg.
     async Task<(Exception? Error, string[] Files)> HighlightVideoAsync(bool deleteReplays, bool validReplays, bool build = true, ObsOutcome? outcome = null,
-        bool includeMissing = true)
+        bool includeMissing = true, bool deletePermanently = false, List<string>? recycled = null, List<string>? log = null)
     {
         var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
         try
@@ -274,8 +290,9 @@ public sealed class ObsSinkTests : IDisposable
             var later = new List<Exception?>();
             // Stands in for the Recycle Bin, so the test does not fill the real one.
             var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay")) with
-                { HighlightReel = build, DeleteReplays = deleteReplays, Otherwise = outcome ?? new() },
-                (_, e) => { lock (later) later.Add(e); }, recycle: path => { File.Delete(path); return Task.CompletedTask; });
+                { HighlightReel = build, DeleteReplays = deleteReplays, DeletePermanently = deletePermanently, Otherwise = outcome ?? new() },
+                (_, e) => { lock (later) later.Add(e); }, log is null ? null : log.Add,
+                recycle: path => { recycled?.Add(path); File.Delete(path); return Task.CompletedTask; });
             var sequence = 1;
             foreach (var name in includeMissing ? (string[])["a.mkv", "b.mkv", "missing.mkv"] : ["a.mkv", "b.mkv"])
             {
@@ -1209,6 +1226,99 @@ public sealed class ObsSinkTests : IDisposable
         Assert.Equal(tooBig ? 0 : 1, recycled.Count);
         if (!tooBig) Assert.True(Path.IsPathFullyQualified(recycled[0]) && !recycled[0].Contains('/'));
         Assert.Equal(tooBig ? 1 : 0, log.Count);
+    }
+
+    [Theory]
+    [InlineData("redsec")]
+    [InlineData("multiplayer")]
+    public async Task Delete_permanently_deletes_the_recording_without_the_Recycle_Bin_and_without_a_warning(string game)
+    {
+        var recycled = new List<string>();
+        var settings = Recording() with { Otherwise = new("matchpulse", "delete"), DeletePermanently = true };
+
+        var (files, log) = await RecordedMatchAsync(settings, Ended("m1", game), path =>
+        {
+            recycled.Add(path);
+            File.Delete(path);
+            return Task.CompletedTask;
+        });
+
+        Assert.Empty(files);
+        Assert.Empty(recycled); // the Recycle Bin is not asked for at all
+        Assert.EndsWith("deleted for good.", Assert.Single(log));
+        Assert.DoesNotContain("Warning", log[0]);
+    }
+
+    [Fact]
+    public async Task Delete_permanently_deletes_the_replays_of_a_Match_without_the_Recycle_Bin()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
+        try
+        {
+            var later = new List<Exception?>();
+            var recycled = new List<string>();
+            var log = new List<string>();
+            await using var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay")) with
+                { Otherwise = new ObsOutcome(FileAction: "delete", DeleteRecording: false, DeleteReplays: true), DeletePermanently = true },
+                (_, e) => { lock (later) later.Add(e); }, log.Add,
+                recycle: path => { recycled.Add(path); File.Delete(path); return Task.CompletedTask; });
+            var sequence = 1;
+            foreach (var name in new[] { "a.mkv", "b.mkv" })
+            {
+                _obs.ReplayPath = Path.Combine(folder, name);
+                File.WriteAllText(_obs.ReplayPath, "");
+                await sink.SendAsync(Event("kill", ++sequence), default);
+            }
+
+            await sink.SendAsync(Event("match_ended", ++sequence), default);
+            await sink.DisposeAsync();
+
+            Assert.Null(later.SingleOrDefault());
+            Assert.Empty(Directory.GetFiles(folder));
+            Assert.Empty(recycled);
+            Assert.Equal(2, log.Count(line => line.EndsWith("deleted for good.")));
+            Assert.DoesNotContain(log, line => line.Contains("Warning"));
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [Fact]
+    public async Task Delete_permanently_still_keeps_the_group_when_one_replay_is_missing_or_locked()
+    {
+        var folder = Directory.CreateTempSubdirectory("mp-replays-").FullName;
+        try
+        {
+            var later = new List<Exception?>();
+            var recycled = new List<string>();
+            await using var sink = new ObsSink(Settings("secret", new ObsRule("r1", "kill", "save_replay")) with
+                { Otherwise = new ObsOutcome(FileAction: "delete", DeleteRecording: false, DeleteReplays: true), DeletePermanently = true },
+                (_, e) => { lock (later) later.Add(e); },
+                recycle: path => { recycled.Add(path); File.Delete(path); return Task.CompletedTask; });
+            var sequence = 1;
+            foreach (var name in new[] { "a.mkv", "b.mkv" })
+            {
+                _obs.ReplayPath = Path.Combine(folder, name);
+                File.WriteAllText(_obs.ReplayPath, "");
+                await sink.SendAsync(Event("kill", ++sequence), default);
+            }
+
+            using (new FileStream(Path.Combine(folder, "b.mkv"), FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                await sink.SendAsync(Event("match_ended", ++sequence), default);
+                await sink.DisposeAsync();
+            }
+
+            Assert.Contains(Path.Combine(folder, "b.mkv"), Assert.IsType<ObsException>(later.SingleOrDefault()).Message);
+            Assert.Equal(["a.mkv", "b.mkv"], Directory.GetFiles(folder).Select(f => Path.GetFileName(f)!).Order());
+            Assert.Empty(recycled);
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
     }
 
     [Fact]

@@ -121,6 +121,7 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
                   "killThreshold": 5, "killThresholdRedsec": 5, "killThresholdMultiplayer": 5,
                   "replayTriggers": [ { "id": "t1", "event": "kill", "delaySeconds": 0, "fileName": "" } ], "deleteReplaysAfterExport": false,
                   "deleteReplaysAfterExportRedsec": false, "deleteReplaysAfterExportMultiplayer": false,
+                  "deletePermanently": false,
                   "recordMatches": true, "victory": { "handler": "matchpulse", "fileAction": "keep", … }, … },   // Legacy-Schlüssel, aus dem neuen Schema
       "rules": [],
       "legacyRules": [ { "id": "t1", "event": "kill", "action": "save_replay", "param": "" } ] },   // Kombinierte Liste für den bestehenden Regeleditor
@@ -136,6 +137,9 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
     // Ein neues Outcome ohne priority (z. B. victory aus der Outcome-Zeile) bekommt eine freie Priorität vor otherwise/no_end.
     // Die Checkbox sendet nur den Schlüssel für ihren Modus, z. B. config: { deleteReplaysAfterExportRedsec: true }.
     // Nach erfolgreichem Highlight-Export hat diese Einstellung Vorrang vor der Replay-Aktion der Regelmatrix.
+    // deletePermanently (globale Checkbox unter den OBS-Tabs, Standard false) löscht jede vom OBS-Plugin gelöschte Datei
+    // direkt (Aufnahmen, Replays nach dem Export) ohne Papierkorb, in beiden Spielmodi. Ein Payload ohne den Schlüssel
+    // behält den gespeicherten Wert; ein editLegacyObs-Payload überschreibt ihn nicht.
     // Ein Matrix-Patch enthält nur das geänderte Medium:
     // { id: "obs", config: { modeOutcomes: [ { game: "redsec", condition: "otherwise", recording: { action: "move", folder: "Other" } } ] } }.
     // modeOutcomes werden anhand von game und condition zusammengeführt. Victory gibt es nur in REDSEC.

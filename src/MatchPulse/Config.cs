@@ -330,6 +330,10 @@ public sealed record ObsSettings
     /// <summary>After the highlight video is built, its replays go to the Recycle Bin.</summary>
     public bool DeleteReplaysAfterExport { get; init; }
 
+    /// <summary>Every deletion of the OBS plugin (a recording or replay deleted by its Outcome, and the replays deleted after the
+    /// highlight export) removes the file for good instead of sending it to the Recycle Bin. Off by default, in both games.</summary>
+    public bool DeletePermanently { get; init; }
+
     public bool? DeleteReplaysAfterExportRedsec { get; init; }
     public bool? DeleteReplaysAfterExportMultiplayer { get; init; }
 

@@ -336,8 +336,9 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     /// <summary>Moves or deletes the file of one medium (label: its name in messages, like "Match Recording") at path, as the Outcome says.
     /// The same for every medium: the folder is checked and filled (<see cref="MoveFolder"/>), a file of the same name there is kept
-    /// (the moved one gets " (2)"), and a file OBS still writes is waited for.</summary>
-    async Task ApplyAsync(ObsMediaAction action, string? path, GameEvent ended, string defaultFolder, string label)
+    /// (the moved one gets " (2)"), and a file OBS still writes is waited for. A deletion goes to the Recycle Bin, unless
+    /// <paramref name="deletePermanently"/> (<see cref="ObsSettings.DeletePermanently"/>) says to delete the file for good.</summary>
+    async Task ApplyAsync(ObsMediaAction action, string? path, GameEvent ended, string defaultFolder, string label, bool deletePermanently = false)
     {
         if (path is null || !File.Exists(path)) throw new ObsException($"{label} {path} is not on this PC, so its Outcome did not run.");
         path = Path.GetFullPath(path); // OBS reports paths with forward slashes
@@ -353,7 +354,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
             log?.Invoke($"{label} moved to {target}");
             return;
         }
-        await HighlightReel.DeleteAsync(path, recycle, log);
+        await HighlightReel.DeleteAsync(path, recycle, log, deletePermanently);
     }
 
     /// <summary>The full path of the folder a move goes to: the Outcome's folder filled from the end of the Match, relative to
@@ -564,13 +565,13 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                     {
                         var action = cleanup ? new ObsMediaAction("delete") : outcome.Replays;
                         if (action.Action is "move" or "delete")
-                            await ApplyReplaysAsync(action, replays, ended, DefaultFolder(outcome, s));
+                            await ApplyReplaysAsync(action, replays, ended, DefaultFolder(outcome, s), s.DeletePermanently);
                     }
                     catch (Exception e) { errors.Add(e); }
             }
 
             if (stopped is not null && recordingOn && !outcome.HandledByObs && outcome.Recording.Action is "move" or "delete")
-                try { await ApplyAsync(outcome.Recording, stopped.Path, ended, DefaultFolder(outcome, s), "Match Recording"); }
+                try { await ApplyAsync(outcome.Recording, stopped.Path, ended, DefaultFolder(outcome, s), "Match Recording", s.DeletePermanently); }
                 catch (Exception e) { errors.Add(e); }
 
             if (errors.Count == 1) ExceptionDispatchInfo.Throw(errors[0]);
@@ -607,7 +608,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
     // Check the whole group before deleting anything: a missing or locked replay keeps every replay of the group in place.
     // Moves still try each replay independently.
-    async Task ApplyReplaysAsync(ObsMediaAction action, List<HighlightReel.Replay> replays, GameEvent ended, string defaultFolder)
+    async Task ApplyReplaysAsync(ObsMediaAction action, List<HighlightReel.Replay> replays, GameEvent ended, string defaultFolder, bool deletePermanently = false)
     {
         if (action.Action == "delete")
         {
@@ -644,7 +645,7 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
 
         List<Exception> errors = [];
         foreach (var replay in replays)
-            try { await ApplyAsync(action, replay.Path, ended, defaultFolder, "Replay"); }
+            try { await ApplyAsync(action, replay.Path, ended, defaultFolder, "Replay", deletePermanently); }
             catch (Exception e) { errors.Add(e); }
         if (errors.Count > 0) throw new ObsException(string.Join(" ", errors.Select(e => e.Message)));
     }

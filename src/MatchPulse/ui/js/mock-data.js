@@ -28,7 +28,7 @@
     ],
     plugins: [
       { id: 'obs', enabled: true, status: 'connected',
-        config: { host: 'localhost', port: 4455, password: 'matchpulse', highlightReel: false, clipSeconds: 10, reelFolder: '', deleteReplaysAfterExport: false,
+        config: { host: 'localhost', port: 4455, password: 'matchpulse', highlightReel: false, clipSeconds: 10, reelFolder: '', deleteReplaysAfterExport: false, deletePermanently: false,
           recordMatches: true, recordGames: 'both', killThreshold: 5, killThresholdRedsec: 5, killThresholdMultiplayer: 8, victorySeconds: 15, victorySecondsRedsec: 15, victorySecondsMultiplayer: 15,
           modeOutcomes: [
             { condition: 'victory', game: 'redsec', recording: { action: 'move', folder: 'Victory' } },
