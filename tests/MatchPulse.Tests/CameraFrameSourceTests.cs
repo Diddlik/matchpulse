@@ -259,6 +259,49 @@ public class CameraFrameSourceTests
         Assert.False(GameWatcher.ShouldSwitchToObsCamera(true, "windows", blind.Failures));
     }
 
+    [Fact]
+    public void No_frames_clock_only_runs_while_BF6_is_in_front()
+    {
+        var lastFrame = Opened;
+        foreach (var at in new[] { 2.0, 20.0, 45.0, 60.0 }) // BF6 in the background: noFrames clock does not run
+            Assert.False(CameraFrameSource.CountAsNoFrames(ref lastFrame, false, Opened.AddSeconds(at)));
+
+        // Returning to BF6 does not trigger immediately; the full 10 s must pass in front.
+        Assert.False(CameraFrameSource.CountAsNoFrames(ref lastFrame, true, Opened.AddSeconds(60.5)));
+        Assert.False(CameraFrameSource.CountAsNoFrames(ref lastFrame, true, Opened.AddSeconds(65.0)));
+        Assert.False(CameraFrameSource.CountAsNoFrames(ref lastFrame, true, Opened.AddSeconds(70.0)));
+        Assert.True(CameraFrameSource.CountAsNoFrames(ref lastFrame, true, Opened.AddSeconds(70.5)));
+
+        // A partial foreground outage resets once BF6 goes to the background again.
+        lastFrame = Opened.AddSeconds(70);
+        Assert.False(CameraFrameSource.CountAsNoFrames(ref lastFrame, true, Opened.AddSeconds(76.0)));
+        Assert.False(CameraFrameSource.CountAsNoFrames(ref lastFrame, false, Opened.AddSeconds(76.0)));
+        Assert.False(CameraFrameSource.CountAsNoFrames(ref lastFrame, true, Opened.AddSeconds(82.0)));
+        Assert.False(CameraFrameSource.CountAsNoFrames(ref lastFrame, true, Opened.AddSeconds(86.0)));
+        Assert.True(CameraFrameSource.CountAsNoFrames(ref lastFrame, true, Opened.AddSeconds(86.5)));
+    }
+
+    [Fact]
+    public void The_OBS_notice_is_not_shown_while_MatchPulse_is_paused_or_not_applicable()
+    {
+        var activeObs = new Config([], CaptureSource: "obsVirtualCamera", Active: true, NotifyOnProblems: true);
+        var pausedObs = activeObs with { Active = false };
+        var quietObs = activeObs with { NotifyOnProblems = false };
+        var activeWindows = activeObs with { CaptureSource = "windows" };
+
+        foreach (var state in new[] { "noPicture", "noFrames", "busy", "notFound" })
+        {
+            Assert.True(TrayApp.ShouldShowCaptureNotice(activeObs, "obsVirtualCamera", state));
+            Assert.False(TrayApp.ShouldShowCaptureNotice(pausedObs, "obsVirtualCamera", state));
+            Assert.False(TrayApp.ShouldShowCaptureNotice(quietObs, "obsVirtualCamera", state));
+            Assert.False(TrayApp.ShouldShowCaptureNotice(activeWindows, "obsVirtualCamera", state));
+            Assert.False(TrayApp.ShouldShowCaptureNotice(activeObs, "windows", state));
+        }
+
+        foreach (var state in new[] { "ok", "waiting", "wrongSize" })
+            Assert.False(TrayApp.ShouldShowCaptureNotice(activeObs, "obsVirtualCamera", state));
+    }
+
     [Theory]
     [InlineData(640, 480, false)]   // DirectShow's default: 4:3 and too small for the HUD
     [InlineData(1024, 576, false)]

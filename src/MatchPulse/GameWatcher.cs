@@ -206,6 +206,11 @@ public static class GameWatcher
                 }
                 catch (CameraFrameSource.CameraException e)
                 {
+                    if (!config().Active)
+                    {
+                        cameraWatch?.Restart(DateTimeOffset.Now);
+                        continue;
+                    }
                     // The Player controls OBS: retry every few seconds, logging a repeated problem once.
                     capture?.Invoke(source, e.State);
                     if (cameraProblem != e.Message) log.LogWarning("{Problem}; retrying. Start the virtual camera in OBS with output type Source and the BF6 game source", e.Message);

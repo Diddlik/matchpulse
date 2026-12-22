@@ -14,7 +14,7 @@ public static class CameraFrameSource
     // CLSID_OBS_VirtualVideo (obs-studio plugins/win-dshow/virtualcam-module/virtualcam-guid.h).
     static readonly Guid ObsVirtualCamera = new("A3FCE0F5-3493-419F-958A-ABA1250EC20B");
 
-    /// <summary>How long the camera may deliver nothing before <see cref="CameraException"/> ("noFrames").</summary>
+    /// <summary>How long the camera may deliver nothing while BF6 is in front before <see cref="CameraException"/> ("noFrames").</summary>
     public static readonly TimeSpan NoFramesAfter = TimeSpan.FromSeconds(10);
 
     static string NoPictureMessage =>
@@ -23,7 +23,7 @@ public static class CameraFrameSource
     /// <summary>Size asked of the camera when OBS does not tell its output size.</summary>
     public static readonly Size DefaultSize = new(1920, 1080);
 
-    /// <summary>The camera cannot be read. <see cref="State"/>: <c>notFound</c>, <c>busy</c>, <c>noFrames</c> or <c>wrongSize</c>.</summary>
+    /// <summary>The camera cannot be read. <see cref="State"/>: <c>notFound</c>, <c>busy</c>, <c>noFrames</c>, <c>noPicture</c> or <c>wrongSize</c>.</summary>
     public sealed class CameraException(string state, string message) : Exception(message)
     {
         public string State => state;
@@ -31,11 +31,12 @@ public static class CameraFrameSource
 
     /// <param name="size">Asked of the camera: the OBS output size. Without it DirectShow picks 640x480, too small for the HUD.</param>
     /// <param name="firstPicture">Told the size of the first picture after opening.</param>
-    /// <param name="gameInFront">Asked each picture. While BF6 is in front, <see cref="PictureWatch.NoPictureAfter"/> without a picture that
+    /// <param name="gameInFront">Asked each picture. While BF6 is in front, <see cref="NoFramesAfter"/> without any frame throws
+    /// <see cref="CameraException"/> with state <c>noFrames</c>, and <see cref="PictureWatch.NoPictureAfter"/> without a picture that
     /// is not black and differs from the last one throws <see cref="CameraException"/> with state <c>noPicture</c> (OBS runs, but shows no
     /// game). This counts from the last such picture, so it also happens after pictures were good before. While BF6 is in the background,
-    /// a still picture is normal and the clock does not run: black pictures there and a short blackout after the game comes to the front
-    /// do not count.</param>
+    /// missing frames and a still picture are normal and neither clock runs: black pictures or missing frames there and a short gap after
+    /// the game comes to the front do not count.</param>
     /// <param name="picture">Called with every picture that is not black and differs from the last one.</param>
     /// <param name="watch">The blind clock and the last game picture of this camera. The caller keeps it across reopenings, so a camera
     /// that still shows the same frozen picture after being reopened does not count its first picture as a new one and a notice that is
@@ -66,10 +67,12 @@ public static class CameraFrameSource
             if (!camera.Read(image) || image.Empty())
             {
                 image.Dispose();
-                if (DateTimeOffset.Now - lastPicture > NoFramesAfter)
+                var now = DateTimeOffset.Now;
+                var inFront = gameInFront?.Invoke();
+                if (CountAsNoFrames(ref lastPicture, inFront != false, now))
                     throw new CameraException("noFrames", $"OBS Virtual Camera delivered no picture for {NoFramesAfter.TotalSeconds} s");
                 // No frame at all counts from the last game picture, as a black or unchanged one does.
-                if (CountAsBlind(watch, gameInFront?.Invoke() == true, DateTimeOffset.Now))
+                if (CountAsBlind(watch, inFront == true, now))
                     throw new CameraException("noPicture", NoPictureMessage);
             }
             else
@@ -103,6 +106,17 @@ public static class CameraFrameSource
 
     /// <summary>16:9 and at least 1280x720: the Cue regions and templates fit.</summary>
     public static bool Usable(Size size) => size.Width >= 1280 && size.Height >= 720 && Math.Abs((double)size.Width / size.Height - 16.0 / 9) < 0.02;
+
+    /// <summary>A check where the camera delivered no frame: while BF6 is in front, returns true once
+    /// <see cref="NoFramesAfter"/> has passed since <paramref name="lastFrame"/>; while BF6 is in the background,
+    /// <paramref name="lastFrame"/> moves to <paramref name="now"/> so missing frames there and a brief gap after
+    /// returning to BF6 do not trigger <c>noFrames</c> before <see cref="NoFramesAfter"/>.</summary>
+    internal static bool CountAsNoFrames(ref DateTimeOffset lastFrame, bool gameInFront, DateTimeOffset now)
+    {
+        if (gameInFront) return now - lastFrame > NoFramesAfter;
+        lastFrame = now;
+        return false;
+    }
 
     /// <summary>A moment without a game picture (the camera delivered nothing, black or unchanged): while BF6 is in front the blind
     /// clock counts and the result says whether <see cref="PictureWatch.NoPictureAfter"/> has passed; while BF6 is in the background the

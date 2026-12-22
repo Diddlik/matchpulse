@@ -310,13 +310,20 @@ sealed class TrayApp : ApplicationContext
         _ui.Post(_ => ShowCaptureNotice(source, state), null);
     }
 
+    /// <summary>Whether the staying OBS restart notice is shown for a reported capture state: MatchPulse must be active,
+    /// problem notices enabled, the OBS Virtual Camera must be both the reported and active source, and the state must be a
+    /// missing-picture failure.</summary>
+    internal static bool ShouldShowCaptureNotice(Config config, string source, string state) =>
+        config.Active
+        && config.NotifyOnProblems
+        && source == "obsVirtualCamera"
+        && config.CaptureSource == "obsVirtualCamera"
+        && state is "noPicture" or "noFrames" or "busy" or "notFound";
+
     // On the UI thread: the notice of a source without a picture, at the top left of the game's monitor, until the picture returns.
     void ShowCaptureNotice(string source, string state)
     {
-        var problem = source == "obsVirtualCamera" && Config.CaptureSource == "obsVirtualCamera"
-            && state is "noPicture" or "noFrames" or "busy" or "notFound"
-            && Config.NotifyOnProblems;
-        if (!problem)
+        if (!ShouldShowCaptureNotice(Config, source, state))
         {
             Overlay.CloseStaying();
             return;
