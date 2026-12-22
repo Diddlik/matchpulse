@@ -53,6 +53,19 @@ public sealed record Cue(string Name, string Template, Rect2d SearchRegion, doub
     /// whole region: bars score 2.5-5.7, REDSEC and menus at most 2.2.</summary>
     public static readonly Cue MpScoreBar = new("mp_score_bar", "mp_score_bar_edges.png", new Rect2d(0.34375, 0.030556, 0.3125, 0.061111), 2.5, 10);
 
+    /// <summary>REDSEC: the left armour plate block of the Player's plate bar, bottom left above the health bar.
+    /// A colour Cue with no template: scored as the share of plate-purple pixels (MatchDetector). Measured on the clips:
+    /// a filled block 1.0, an empty grey block at most 0.003, a partly drained one about 0.46 over a bright background.</summary>
+    public static readonly Cue PlatesLeft = new("plates_left", "", new Rect2d(0.2640, 0.9140, 0.0400, 0.0055), 0.4, 3);
+
+    /// <inheritdoc cref="PlatesLeft"/>
+    public static readonly Cue PlatesRight = new("plates_right", "", new Rect2d(0.3130, 0.9140, 0.0400, 0.0055), 0.4, 3);
+
+    /// <summary>REDSEC: the Player's health bar under the plate bar, matched as the share of bar-green pixels.
+    /// Only as the check that the plate bar is on screen: a knocked or dead Player and menus hide it (at most 0.015 then);
+    /// while shown it measures 0.05-1.0 depending on the Player's health.</summary>
+    public static readonly Cue HealthBar = new("health_bar", "", new Rect2d(0.2640, 0.9255, 0.0890, 0.0055), 0.1, 1);
+
     /// <summary>Multiplayer: emblem of the banner at the end of a round, 2-3 s long. Its shape depends on the mode (Conquest: shield,
     /// Team Deathmatch: hexagon with a skull, Escalation: shield with a flag, Annihilation: shield with a burst), its colour on the result (blue "SIEG", red "NIEDERLAGE"), so both shapes are
     /// matched as a blue and as a red mask. Banners score 0.95-0.97; other frames at most 0.62 (all samples, REDSEC and rounds).</summary>

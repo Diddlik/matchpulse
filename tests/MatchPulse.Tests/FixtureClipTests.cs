@@ -61,8 +61,9 @@ public class FixtureClipTests
             at = last.AddSeconds(0.1);
         }
 
-        Assert.Equal(["match_started", "kill", "kill", "match_ended"], events.Select(e => e.Type));
-        Assert.Equal([1, 2, 3, 4], events.Select(e => e.Sequence));
+        // The Player has one plate in the first clip and two in the second, so the change is sent at the clip change.
+        Assert.Equal(["match_started", "plates_two", "kill", "kill", "match_ended"], events.Select(e => e.Type));
+        Assert.Equal([1, 2, 3, 4, 5], events.Select(e => e.Sequence));
         Assert.Single(events.Select(e => e.MatchId).Distinct());
         Assert.Equal("victory", events[^1].Data["result"]);
     }

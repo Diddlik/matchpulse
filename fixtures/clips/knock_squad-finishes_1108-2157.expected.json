@@ -26,7 +26,14 @@
       "data": {
         "kills": "1"
       }
+    },
+    {
+      "type": "plates_zero",
+      "offset": 5.2,
+      "data": {
+        "plates": "0"
+      }
     }
   ],
-  "notes": "Player knocks Max Veltro (Kill Marker at 1.1 s, Kill Feed '▸BulletWaltz [weapon] [chevron] Max Veltro'). Squad member 'Salami taste' finishes him at ~7.4 s. The game then credits the Player: kill counter 0->1 with green flash at 7.5 s and the popup 'KILL BESTÄTIGT'. Per the spec (Kill = Player finishing) this is a Squad kill and yields no kill; OPEN QUESTION for the Player whether a confirmed kill credit should count. Knockdown (ticket 19): Kill Marker at 1.1 s, Knockdown Badge at 1.6 s; the Squad then finishes him, so a knockdown but no kill. The Player's knockdown is the Player's kill: kill with the knockdown at 1.1 s; the Squad's finish at 7.4 s sends nothing."
+  "notes": "Player knocks Max Veltro (Kill Marker at 1.1 s, Kill Feed '▸BulletWaltz [weapon] [chevron] Max Veltro'). Squad member 'Salami taste' finishes him at ~7.4 s. The game then credits the Player: kill counter 0->1 with green flash at 7.5 s and the popup 'KILL BESTÄTIGT'. Per the spec (Kill = Player finishing) this is a Squad kill and yields no kill; OPEN QUESTION for the Player whether a confirmed kill credit should count. Knockdown (ticket 19): Kill Marker at 1.1 s, Knockdown Badge at 1.6 s; the Squad then finishes him, so a knockdown but no kill. The Player's knockdown is the Player's kill: kill with the knockdown at 1.1 s; the Squad's finish at 7.4 s sends nothing. Plates (ticket C290CA170DB7): the Player's last armour plate drains between 4.9 s and 5.4 s under enemy fire (health stays at ~92 %), so plates_zero at 5.2 s."
 }

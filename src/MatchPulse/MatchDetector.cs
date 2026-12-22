@@ -9,7 +9,8 @@ namespace MatchPulse;
 /// A Match starts when the in-match HUD is confirmed and ends on an end-of-match screen, or when the
 /// in-match HUD has been absent for <c>hudLostAfter</c>. A REDSEC Match has the counter bar top right and ends on the
 /// REDSEC end screen; a multiplayer Match (a round) has the score bar top centre and ends on the round's SIEG or
-/// NIEDERLAGE banner. Inside a REDSEC Match it also reports the Player's knockdowns and death (spectating).
+/// NIEDERLAGE banner. Inside a REDSEC Match it also reports the Player's knockdowns, death (spectating) and the
+/// confirmed changes of their armour plates (plates_zero, plates_one, plates_two).
 /// Kills are reported everywhere; in multiplayer (inside a round or outside any Match, then without matchId) they
 /// are found by the plain Kill Badge, which there also counts without a Kill Marker when it opens an empty Score
 /// Popup, and again when it is redrawn after a Kill Marker (multi-kill).
@@ -31,6 +32,10 @@ public sealed class MatchDetector
     static readonly (Scalar, Scalar)[] DefeatRed = [(new(0, 91, 151), new(18, 255, 255)), (new(170, 91, 151), new(180, 255, 255))];
     static readonly (Scalar, Scalar)[] TeamBlue = [(new(85, 80, 150), new(105, 255, 255))];
     static readonly (Scalar, Scalar)[] TeamRed = [(new(0, 80, 150), new(15, 255, 255)), (new(170, 80, 150), new(180, 255, 255))];
+    // The armour plate blocks are purple and the health bar green; the bands are wide enough for the translucent
+    // HUD over bright backgrounds (purple there loses saturation down to about 120) and far from grey and grass.
+    static readonly (Scalar, Scalar)[] PlatesPurple = [(new(133, 80, 120), new(152, 255, 255))];
+    static readonly (Scalar, Scalar)[] HealthGreen = [(new(55, 140, 140), new(72, 255, 255))];
     Mat[] _mpEndEmblems = [];
     Mat? _mpScoreBar;
 
@@ -77,6 +82,12 @@ public sealed class MatchDetector
     readonly Hysteresis _spectating = new(Cue.Spectating.K);
     bool _dead;
     DateTimeOffset _spectateSeenAt;
+
+    // REDSEC: the Player's armour plates (0-2 blocks above the health bar). Read only while the plate bar is on
+    // screen (health bar visible) and the Player neither spectates nor is dead; the first value is only learned and
+    // a change needs Cue.PlatesLeft.K consecutive checks. The count stops at the spectate label's first check and is
+    // learned again afterwards. Only confirmed changes are sent, as plates_zero, plates_one or plates_two.
+    readonly PlateTally _plates = new(Cue.PlatesLeft.K);
 
     // A Kill Badge is a Kill only shortly after a Kill Marker, and each Kill Marker confirms at most one kill:
     // the Squad finishing the Player's knockdown, or a squad wipe killing it, adds a Kill Badge without one.
@@ -151,9 +162,33 @@ public sealed class MatchDetector
         {
             Knockdowns(frame, events);
             Death(frame, events);
+            Plates(frame, events);
         }
         return events;
     }
+
+    void Plates(Frame frame, List<GameEvent> events)
+    {
+        // The spectate label pauses the count from its first check, before the death is confirmed; the value is
+        // learned again after spectating (there is no label outside the German game language, like for the death).
+        var spectating = _spectate is not null && GrayScore(frame.Image, Cue.Spectating, _spectate) >= Cue.Spectating.Threshold;
+        if (spectating || _dead)
+        {
+            _plates.Reset();
+            return;
+        }
+        // No health bar means no plate bar on screen (knocked down, menus, redeploy): the last value stays.
+        if (ColourShare(frame.Image, Cue.HealthBar, HealthGreen) < Cue.HealthBar.Threshold) return;
+        var plates = (ColourShare(frame.Image, Cue.PlatesLeft, PlatesPurple) >= Cue.PlatesLeft.Threshold ? 1 : 0)
+            + (ColourShare(frame.Image, Cue.PlatesRight, PlatesPurple) >= Cue.PlatesRight.Threshold ? 1 : 0);
+        if (_plates.Update(plates, frame.Timestamp) is { } change)
+        {
+            _log.LogInformation("Cue {Cue} seen: {Plates} plates at {At:O}", Cue.PlatesLeft.Name, change.Value, change.At);
+            events.Add(Emit(PlateEvent(change.Value), change.At, new() { ["plates"] = Count(change.Value) }));
+        }
+    }
+
+    static string PlateEvent(int plates) => plates switch { 0 => "plates_zero", 1 => "plates_one", _ => "plates_two" };
 
     void Knockdowns(Frame frame, List<GameEvent> events)
     {
@@ -328,6 +363,7 @@ public sealed class MatchDetector
         _knockdownBadgesSeenEmpty = false;
         _openKnockdowns.Clear();
         _pendingFinish = null;
+        _plates.Reset();
     }
 
     // A held knockdown or kill counter flash belongs to the Match that ends, so it is sent before match_ended.
@@ -570,6 +606,51 @@ public sealed class MatchDetector
             _rise.Clear();
             _fall.Clear();
             _dipped = false;
+        }
+    }
+
+    /// <summary>The Player's plate count (0-2) or null while it is not readable. Null drops the running count and
+    /// keeps the last value; the first readable value is only learned; a different value confirms after K consecutive
+    /// checks and is reported once with the time of its first check, so a direct 2 to 0 jump gives one change.</summary>
+    sealed class PlateTally(int k)
+    {
+        int? _value;
+        int? _pending;
+        int _checks;
+        DateTimeOffset _from;
+
+        public (DateTimeOffset At, int Value)? Update(int? value, DateTimeOffset at)
+        {
+            if (value is not { } v)
+            {
+                _pending = null;
+                _checks = 0;
+                return null;
+            }
+            if (v != _pending)
+            {
+                _pending = v;
+                _checks = 1;
+                _from = at;
+            }
+            else _checks++;
+            if (_checks < k) return null;
+            _checks = 0;
+            if (_value is null)
+            {
+                _value = v; // learned silently: the first value of a Match is no change
+                return null;
+            }
+            if (v == _value) return null;
+            _value = v;
+            return (_from, v);
+        }
+
+        public void Reset()
+        {
+            _value = null;
+            _pending = null;
+            _checks = 0;
         }
     }
 

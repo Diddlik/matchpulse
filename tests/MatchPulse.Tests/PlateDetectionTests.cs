@@ -1,0 +1,185 @@
+using OpenCvSharp;
+
+namespace MatchPulse.Tests;
+
+// Synthetic frame sequences: a plain 2560x1440 frame showing the in-match HUD with the plate bar snippets from
+// fixtures/plates (cut from the fixture clips, plate and health bar only) pasted over the Player's plate bar.
+// Each sequence runs inside a Match that started a second before it, at 10 checks per second.
+public class PlateDetectionTests
+{
+    static readonly DateTimeOffset Start = new(2026, 11, 22, 20, 0, 0, TimeSpan.FromHours(1));
+    static readonly string Cues = Path.Combine(AppContext.BaseDirectory, "cues");
+
+    // The snippets were cut at 0.260, 0.9105 of a 2560x1440 frame; they go back to exactly that spot.
+    static readonly Point PlateSpot = new((int)(0.260 * 2560), (int)(0.9105 * 1440));
+
+    [Fact]
+    public void The_first_plate_value_is_learned_without_an_event()
+    {
+        Assert.Empty(Run(Plates("plates-two.png", 10)));
+    }
+
+    [Fact]
+    public void Two_to_one_to_zero_yields_one_event_per_change()
+    {
+        var events = Run(Plates("plates-two.png", 10), Plates("plates-one.png", 10), Plates("plates-zero.png", 10));
+
+        Assert.Equal(["plates_one", "plates_zero"], events.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(2)], events.Select(e => e.OccurredAt));
+        Assert.Equal(["1", "0"], events.Select(e => e.Data["plates"]));
+        Assert.Equal([2, 3], events.Select(e => e.Sequence));
+        Assert.Single(events.Select(e => e.MatchId).Distinct());
+    }
+
+    [Fact]
+    public void Zero_to_one_to_two_yields_one_event_per_change()
+    {
+        var events = Run(Plates("plates-zero.png", 10), Plates("plates-one.png", 10), Plates("plates-two.png", 10));
+
+        Assert.Equal(["plates_one", "plates_two"], events.Select(e => e.Type));
+        Assert.Equal(["1", "2"], events.Select(e => e.Data["plates"]));
+    }
+
+    [Fact]
+    public void A_direct_jump_from_two_to_zero_yields_a_single_plates_zero()
+    {
+        var events = Run(Plates("plates-two.png", 10), Plates("plates-zero.png", 10));
+
+        var plates = Assert.Single(events);
+        Assert.Equal("plates_zero", plates.Type);
+        Assert.Equal("0", plates.Data["plates"]);
+    }
+
+    [Fact]
+    public void Flickering_for_fewer_than_K_checks_yields_nothing()
+    {
+        Assert.Empty(Run(Plates("plates-two.png", 10), Plates("plates-one.png", 2), Plates("plates-two.png", 10)));
+    }
+
+    [Fact]
+    public void The_plate_bar_gone_keeps_the_last_value()
+    {
+        // Knocked down or a menu: the health bar is gone, so nothing is read.
+        Assert.Empty(Run(Plates("plates-two.png", 10), Blank(10), Plates("plates-two.png", 10)));
+    }
+
+    [Fact]
+    public void A_different_value_after_the_plate_bar_was_gone_is_a_change()
+    {
+        var events = Run(Plates("plates-two.png", 10), Blank(10), Plates("plates-zero.png", 10));
+
+        var plates = Assert.Single(events);
+        Assert.Equal("plates_zero", plates.Type);
+        Assert.Equal(Start.AddSeconds(2), plates.OccurredAt);
+    }
+
+    [Fact]
+    public void Spectating_pauses_the_count_and_learns_the_value_again()
+    {
+        // The spectate label shows from its first check on; while it shows the Squad members' plates must not be read.
+        var events = Run(Plates("plates-two.png", 10), Spectating("plates-zero.png", 10), Spectating("plates-two.png", 10), Plates("plates-two.png", 10));
+
+        Assert.DoesNotContain(events, e => e.Type.StartsWith("plates_"));
+    }
+
+    [Fact]
+    public void Multiplayer_has_no_plate_events()
+    {
+        // No REDSEC warm-up here: the round itself starts the Match, and the plate bar shows while it runs.
+        var detector = new MatchDetector();
+        var events = new List<GameEvent>();
+        var i = 0;
+        foreach (var image in Multiplayer(20).Concat(Plates("plates-two.png", 10)).Concat(Plates("plates-zero.png", 10)))
+            events.AddRange(detector.Process(new Frame(Start.AddMilliseconds(i++ * 100), image)));
+
+        Assert.Equal(["match_started"], events.Select(e => e.Type)); // the round started, its plates never do
+    }
+
+    [Fact]
+    public void The_plate_value_is_not_taken_into_the_next_Match()
+    {
+        var detector = new MatchDetector();
+        RunWith(detector, Plates("plates-two.png", 10));
+        detector.GameExited(Start.AddSeconds(1.1));
+        // The warm-up of RunWith starts the next Match (its match_started is not returned), then plates-zero follows.
+        var events = RunWith(detector, Blank(10), Plates("plates-zero.png", 10));
+
+        Assert.Empty(events); // the value is learned again, two to zero across the Match end is no change
+    }
+
+    [Fact]
+    public void Plates_at_1920x1080_yield_the_same_events_as_at_2560x1440()
+    {
+        static Mat[] At1080p(Mat[] frames) => frames.Select(f => f.Resize(new Size(1920, 1080), 0, 0, InterpolationFlags.Area)).ToArray();
+
+        var events = Run(At1080p(Plates("plates-two.png", 10)), At1080p(Plates("plates-one.png", 10)), At1080p(Plates("plates-zero.png", 10)));
+
+        Assert.Equal(["plates_one", "plates_zero"], events.Select(e => e.Type));
+        Assert.Equal(["1", "0"], events.Select(e => e.Data["plates"]));
+    }
+
+    static List<GameEvent> Run(params Mat[][] segments) => RunWith(new MatchDetector(), segments);
+
+    static List<GameEvent> RunWith(MatchDetector detector, params Mat[][] segments)
+    {
+        foreach (var (image, n) in Blank(10).Select((f, n) => (f, n)))
+            detector.Process(new Frame(Start.AddMilliseconds((n - 10) * 100), image));
+        var events = new List<GameEvent>();
+        var i = 0;
+        foreach (var image in segments.SelectMany(s => s))
+            events.AddRange(detector.Process(new Frame(Start.AddMilliseconds(i++ * 100), image)));
+        return events;
+    }
+
+    static Mat[] Blank(int checks) => Enumerable.Repeat(BlankFrame(), checks).ToArray();
+
+    // The in-match HUD with the plate bar snippets (plates-zero has no bar, so the plate bar is unreadable).
+    static Mat[] Plates(string file, int checks)
+    {
+        var frame = BlankFrame();
+        using var snippet = Cv2.ImRead(Path.Combine(PlatesDir, file));
+        snippet.CopyTo(frame[new Rect(PlateSpot, snippet.Size())]);
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
+    // The plate bar with the spectate label over the scene.
+    static Mat[] Spectating(string file, int checks)
+    {
+        var frame = BlankFrame();
+        using var snippet = Cv2.ImRead(Path.Combine(PlatesDir, file));
+        snippet.CopyTo(frame[new Rect(PlateSpot, snippet.Size())]);
+        using var label = Cv2.ImRead(Path.Combine(Cues, "de", "spectate_label.png"));
+        label.CopyTo(frame[new Rect(Cue.Spectating.Region(frame.Size()).Location, label.Size())]);
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
+    // A multiplayer round: the team score boxes at the top centre in team blue and red, and the plate bar below.
+    static Mat[] Multiplayer(int checks)
+    {
+        var frame = new Mat(1440, 2560, MatType.CV_8UC3, new Scalar(40, 40, 40));
+        using var snippet = Cv2.ImRead(Path.Combine(PlatesDir, "plates-two.png"));
+        snippet.CopyTo(frame[new Rect(PlateSpot, snippet.Size())]);
+        Cv2.Rectangle(frame, Cue.MpScoreBlue.Region(frame.Size()), new Scalar(255, 170, 0), -1); // team blue in HSV
+        Cv2.Rectangle(frame, Cue.MpScoreRed.Region(frame.Size()), new Scalar(0, 0, 255), -1); // team red
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
+    // In the middle of a Match: the in-match HUD shows at the left of the counter bar.
+    static Mat BlankFrame()
+    {
+        var frame = new Mat(1440, 2560, MatType.CV_8UC3, new Scalar(40, 40, 40));
+        using var hud = Cv2.ImRead(Path.Combine(Cues, "in_match_hud.png"));
+        hud.CopyTo(frame[new Rect(2190, 80, hud.Width, hud.Height)]);
+        return frame;
+    }
+
+    static string PlatesDir
+    {
+        get
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (!Directory.Exists(Path.Combine(dir.FullName, "fixtures"))) dir = dir.Parent!;
+            return Path.Combine(dir.FullName, "fixtures", "plates");
+        }
+    }
+}

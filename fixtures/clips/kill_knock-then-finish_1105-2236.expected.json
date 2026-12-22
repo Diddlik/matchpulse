@@ -16,6 +16,13 @@
       }
     },
     {
+      "type": "plates_one",
+      "offset": 0.9,
+      "data": {
+        "plates": "1"
+      }
+    },
+    {
       "type": "knockdown",
       "offset": 1.2,
       "data": {}
@@ -28,5 +35,5 @@
       }
     }
   ],
-  "notes": "Player knocks an opponent (Kill Marker at 1.2 s, Kill Feed entry with knockdown chevron) and finishes him about 0.8 s later (weaker Kill Marker ~2.0 s, counter 1->2). Two Kill Marker appearances, one Kill. Knockdown (ticket 19): the knockdown Kill Marker is red for a single video frame (1.23 s), so 10 checks per second miss it; the Knockdown Badge alone gives the knockdown. The Player's knockdown is the Player's kill: kill with the knockdown at 1.2 s, the finish at 2.0 s sends nothing."
+  "notes": "The Player's right armour plate is drained over a bright orange background between 0.9 s and 1.2 s (the right block reads 0.46 while draining, then the empty grey), so plates_one at 0.9 s. Player knocks an opponent (Kill Marker at 1.2 s, Kill Feed entry with knockdown chevron) and finishes him about 0.8 s later (weaker Kill Marker ~2.0 s, counter 1->2). Two Kill Marker appearances, one Kill. Knockdown (ticket 19): the knockdown Kill Marker is red for a single video frame (1.23 s), so 10 checks per second miss it; the Knockdown Badge alone gives the knockdown. The Player's knockdown is the Player's kill: kill with the knockdown at 1.2 s, the finish at 2.0 s sends nothing."
 }
