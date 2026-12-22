@@ -647,6 +647,20 @@ public class ConfigTests
         Assert.Equal(action, obs.ModeOutcome("redsec", "otherwise").Replays.Action);
     }
 
+    [Fact]
+    public void Delete_permanently_is_off_by_default_and_loaded_back_after_a_restart()
+    {
+        // A config of before, and a new one, both without the key: the Recycle Bin stays in charge.
+        Assert.False(Config.LoadOrDefault(_path).Obs.DeletePermanently);
+        WriteConfig("""{ "webhooks": [], "obs": { "deleteReplaysAfterExport": true } }""");
+        Assert.False(Config.Load(_path).Obs.DeletePermanently);
+
+        var saved = new Config([], Obs: new ObsSettings { DeletePermanently = true });
+        saved.Save(_path);
+
+        Assert.True(Config.Load(_path).Obs.DeletePermanently);
+    }
+
     [Theory]
     [InlineData("keep")]
     [InlineData("delete")]

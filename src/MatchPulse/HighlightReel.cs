@@ -123,9 +123,17 @@ public static class HighlightReel
     }
 
     /// <summary>Moves one file to the Recycle Bin with <paramref name="recycle"/> (default <see cref="RecycleFileAsync"/>).
-    /// If recycling is unavailable or the file is too big, permanently deletes it and logs the reason.</summary>
-    public static async Task DeleteAsync(string path, Func<string, Task>? recycle = null, Action<string>? log = null)
+    /// If recycling is unavailable or the file is too big, permanently deletes it and logs the reason.
+    /// With <paramref name="permanently"/> the file is deleted for good without a trip through the Recycle Bin, and the log
+    /// says so without a warning.</summary>
+    public static async Task DeleteAsync(string path, Func<string, Task>? recycle = null, Action<string>? log = null, bool permanently = false)
     {
+        if (permanently)
+        {
+            File.Delete(path);
+            log?.Invoke($"{path} deleted for good.");
+            return;
+        }
         try { await (recycle ?? RecycleFileAsync)(path); }
         catch (IOException e) when (e is NoRecycleBinException or TooBigForRecycleBinException)
         {

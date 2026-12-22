@@ -928,6 +928,7 @@ public sealed class UiHub : IEventSink
                     ["modeOutcomes"] = JsonSerializer.SerializeToNode(new[] { "redsec", "multiplayer" }
                         .SelectMany(game => ObsSettings.ConditionsFor(game).Select(condition => obs.ModeOutcome(game, condition))), ObsJson),
                     ["replayTriggers"] = JsonSerializer.SerializeToNode(obs.ReplayTriggers, ObsJson), ["deleteReplaysAfterExport"] = obs.DeleteReplaysAfterExport,
+                    ["deletePermanently"] = obs.DeletePermanently,
                     ["deleteReplaysAfterExportRedsec"] = obs.CleansUpExport("redsec"),
                     ["deleteReplaysAfterExportMultiplayer"] = obs.CleansUpExport("multiplayer"),
                     ["ruleOrder"] = JsonSerializer.SerializeToNode(obs.RuleOrder, ObsJson),
@@ -1012,6 +1013,11 @@ public sealed class UiHub : IEventSink
             obs["modeOutcomes"] = MergeOutcomes(JsonSerializer.SerializeToNode(stored, ObsJson)!.AsArray(), modePatch, byMode: true);
         }
         else obs["modeOutcomes"] = saved["modeOutcomes"]?.DeepClone();
+        // One global switch for every deletion of the plugin. The legacy editor shows a settings window of before, which does not
+        // know the key, so its snapshot must not overwrite what is saved.
+        obs["deletePermanently"] = Has("deletePermanently") && (bool?)p["editLegacyObs"] != true
+            ? (bool?)c["deletePermanently"] ?? false
+            : current.DeletePermanently;
         foreach (var key in new[] { "deleteReplaysAfterExportRedsec", "deleteReplaysAfterExportMultiplayer" })
             obs[key] = (editLegacy || Has("outcomes") ? saved[key] : c[key] ?? saved[key])?.DeepClone();
         var legacyRules = p["rules"] is JsonArray sent && (editLegacy || ObsMigration.HasReplayRules(sent)

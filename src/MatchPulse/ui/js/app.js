@@ -467,6 +467,10 @@
                     ? `<button type="button" class="btn s" data-act="openFfmpegDownload">${esc(t('obs_reel_download'))}</button>` : ''}</div>` : ''}
                 </div>` : ''}
               </div>`}
+            <div class="stack-s" style="gap:6px;padding-top:12px;border-top:1px solid var(--border)">
+              <label class="row-flex" style="gap:10px;min-height:40px;flex-wrap:nowrap"><input class="check" type="checkbox" ${c.deletePermanently ? 'checked' : ''} data-change="obsDeletePermanently"><span>${esc(t('obs_delete_permanently'))}</span></label>
+              <p class="small muted">${esc(t('obs_delete_permanently_hint'))}</p>
+            </div>
             </div>`; })() : p.id === 'overlay' ? `
             <div class="stack" style="gap:12px">
               <span class="small muted">${esc(t('ov_intro'))}</span>
@@ -932,6 +936,7 @@
     obsPw: (v) => editPlug((p) => { p.config.password = v; }, 'obs'),
     obsReel: (v, el) => editPlug((p) => { p.config.highlightReel = el.checked; }, 'obs'),
     obsDeleteReplays: (v, el) => saveObsSetting(obsCleanupKey(el.dataset.id), el.checked),
+    obsDeletePermanently: (v, el) => saveObsSetting('deletePermanently', el.checked),
     obsReelFolder: (v) => editPlug((p) => { p.config.reelFolder = v.trim(); }, 'obs'),
     obsRec: (v, el) => editPlug((p) => { p.config.recordMatches = el.checked; }, 'obs'),
     obsKillThreshold: (v, el) => saveObsSetting(obsKillKey(el.dataset.id), obsKillN(v)),
