@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MatchPulse.Tests;
@@ -158,6 +159,102 @@ public class EventDispatcherTests
         Assert.Single(failures.Where(f => f is not null));
         Assert.Equal(1, failures.Count(f => f is null));
     }
+
+    // ---------- WLED lights across a replacement of the Event Sinks ----------
+
+    /// <summary>A WLED sink of a settings change: the controller answers, every POST is recorded. Sinks that take over
+    /// can share the controller, so one test can watch all of them.</summary>
+    static (WledSink Sink, WledSoundTests.Controller Controller) WledLight(string host, string mode = "spectrum", WledSoundTests.Controller? controller = null)
+    {
+        controller ??= new WledSoundTests.Controller(host);
+        return (new WledSink(new HttpClient(controller), new WledDevice("d1", "Desk", host, [], new SteadyLightSettings { Mode = mode })), controller);
+    }
+
+    static GameEvent RedsecMatch(string type) => new(type, "m", 2, DateTimeOffset.Now, new Dictionary<string, string> { ["game"] = "redsec" });
+
+    [Fact]
+    public async Task A_WLED_sink_that_is_replaced_without_a_successor_returns_the_lights()
+    {
+        var host = WledSoundTests.NewHost();
+        var (sink, controller) = WledLight(host);
+        var dispatcher = new EventDispatcher([sink], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.ReplaceSinks([]); // the plugin goes off
+        await dispatcher.CompleteAsync();
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,160,40]", 80, 9)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task A_WLED_sink_keeps_the_lights_when_another_sink_serves_the_same_controller()
+    {
+        var host = WledSoundTests.NewHost();
+        var (before, controller) = WledLight(host);
+        var (after, _) = WledLight(host, controller: controller);
+        var dispatcher = new EventDispatcher([before], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.ReplaceSinks([after]);
+        await dispatcher.CompleteAsync();
+
+        // The sink that takes over is told the state and shows it again; the light is not brought back in between.
+        Assert.Equal([("[34,197,94]", 255, 0), ("[34,197,94]", 255, 0)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Turning_the_steady_light_off_returns_the_lights()
+    {
+        var host = WledSoundTests.NewHost();
+        var (before, controller) = WledLight(host);
+        var dispatcher = new EventDispatcher([before], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.ReplaceSinks([WledLight(host, "off").Sink]); // the same device, the steady light off
+        await dispatcher.CompleteAsync();
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,160,40]", 80, 9)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task A_device_that_moved_to_another_address_returns_the_lights_of_the_old_one()
+    {
+        var host = WledSoundTests.NewHost();
+        var (before, controller) = WledLight(host);
+        var dispatcher = new EventDispatcher([before], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.ReplaceSinks([WledLight(WledSoundTests.NewHost()).Sink]); // the device now has another address
+        await dispatcher.CompleteAsync();
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,160,40]", 80, 9)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task A_settings_change_that_keeps_the_steady_light_brings_the_lights_back_not()
+    {
+        var host = WledSoundTests.NewHost();
+        var (before, controller) = WledLight(host);
+        var (after, _) = WledLight(host, controller: controller);
+        var dispatcher = new EventDispatcher([before, new PlainRecorder()], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.ReplaceSinks([after, new PlainRecorder()]); // a changed Kill Marker colour, say
+        await dispatcher.CompleteAsync();
+
+        Assert.DoesNotContain(Warm, controller.Posted.Select(Light));
+    }
+
+    static (string Col, int Bri, int Fx) Light(JsonNode post) =>
+        (post["seg"]![0]!["col"]![0]!.ToJsonString(), (int)post["bri"]!, (int)post["seg"]![0]!["fx"]!);
+
+    /// <summary>The warm white the test controller starts with.</summary>
+    static readonly (string Col, int Bri, int Fx) Warm = ("[255,160,40]", 80, 9);
 
     static PlayerState State(int? plates, string health, bool dead) => new("m", plates, health, dead);
 

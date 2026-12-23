@@ -1173,6 +1173,35 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Saving_a_WLED_device_keeps_every_field_of_its_steady_light()
+    {
+        var steady = new SteadyLightSettings { Mode = "health", DeadBrightness = 60 };
+        _config = _config with { Wled = new WledSettings(true, [new WledDevice("d1", "Desk", "wled.lan", [new WledRule("r1", "kill", "on")], steady)]) };
+        var plugin = _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "wled")!;
+
+        _hub.Receive($$"""{"type":"savePlugin","payload":{{plugin.ToJsonString()}}}""");
+
+        var device = Assert.Single(_config.Wled.Devices);
+        Assert.Equal(("d1", "Desk", "wled.lan"), (device.Id, device.Name, device.Host));
+        Assert.Equal("health", device.Steady.Mode);
+        Assert.Equal(steady.Spectrum, device.Steady.Spectrum);
+        Assert.Equal(steady.Health, device.Steady.Health);
+        Assert.Equal(("#FFFFFF", 60), (device.Steady.DeadColor, device.Steady.DeadBrightness));
+        Assert.Equal([new WledRule("r1", "kill", "on")], device.Rules);
+    }
+
+    [Fact]
+    public void A_WLED_device_without_a_steady_light_stays_off()
+    {
+        var plugin = JsonNode.Parse("""{"id":"wled","enabled":true,"devices":[{"id":"d1","name":"Desk","host":"wled.lan","rules":[]}],"rules":[]}""")!;
+
+        var device = Assert.Single(UiHub.WledFrom(plugin.AsObject()).Devices);
+
+        Assert.Equal("off", device.Steady.Mode);
+        Assert.Equal(SteadyLightSettings.Default.Spectrum, device.Steady.Spectrum);
+    }
+
+    [Fact]
     public void Done_without_dragging_keeps_the_position()
     {
         _config = _config with { MatchNote = new MatchNoteSettings(X: 0.25, Y: 0.75) };

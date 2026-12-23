@@ -12,7 +12,8 @@ public interface IEventSink
 /// Fans each Game Event out to all Event Sinks. Every sink has its own queue and worker, so a slow or
 /// failing sink never blocks detection or the other sinks; failures are logged. Events reach each sink in order.
 /// The Player's state (<see cref="IPlayerStateSink"/>) travels in the same queue and reaches those sinks in the order
-/// it was confirmed; the last state is kept for a sink that takes over during a Match.
+/// it was confirmed; the last state is kept for a sink that takes over during a Match. Sinks that hold something per
+/// device (OBS, WLED) deliver one after the other, so a replacement never paints the same lights twice.
 /// </summary>
 public sealed class EventDispatcher
 {
@@ -21,6 +22,7 @@ public sealed class EventDispatcher
     List<(Channel<Item> Queue, Task Worker, IEventSink Sink)> _sinks;
     readonly List<Task> _replaced = []; // workers of replaced sinks, still delivering their queues
     Task _obsDelivery = Task.CompletedTask;
+    Task _wledDelivery = Task.CompletedTask;
     PlayerState? _state; // the last state, for a sink that takes over during the Match; dropped with match_ended
 
     /// <summary>One queue entry: a Game Event or the Player's state.</summary>
@@ -71,13 +73,25 @@ public sealed class EventDispatcher
     {
         lock (_lock)
         {
-            var started = Start(sinks);
-            foreach (var (queue, worker, _) in _sinks)
+            var replaced = _sinks;
+            var next = sinks.ToList();
+            foreach (var (queue, worker, _) in replaced)
             {
                 queue.Writer.TryComplete();
                 _replaced.Add(worker);
             }
-            _sinks = started;
+            // A replaced WLED sink hands the lights of a controller no new sink serves with a steady light back once its
+            // queue is empty. The chain below runs before the sinks that take over deliver (they wait for it), so the
+            // lights are not painted twice; it is kept when the new settings have no WLED sink at all.
+            List<Task> handovers = [];
+            foreach (var (worker, sink) in replaced.Where(r => r.Item3 is WledSink).Select(r => (r.Worker, (WledSink)r.Item3)))
+            {
+                var handover = HandoverAsync(sink, worker, next);
+                handovers.Add(handover);
+                _replaced.Add(handover); // the app waits for it when it closes
+            }
+            _wledDelivery = handovers.Count > 0 ? Task.WhenAll([_wledDelivery, .. handovers]) : _wledDelivery;
+            _sinks = Start(next);
             // A sink that takes over during a Match is told the current state first, before any later event.
             if (_state is { } state)
                 foreach (var (queue, _, sink) in _sinks)
@@ -98,22 +112,35 @@ public sealed class EventDispatcher
     List<(Channel<Item>, Task, IEventSink)> Start(IEnumerable<IEventSink> sinks)
     {
         List<Task> obsDeliveries = [];
+        List<Task> wledDeliveries = [];
         List<(Channel<Item>, Task, IEventSink)> workers = [];
         foreach (var sink in sinks)
         {
             var queue = Channel.CreateUnbounded<Item>(new UnboundedChannelOptions { SingleReader = true });
-            // An old OBS queue may still contain the end of the Match the new queue is about to replace.
-            var previous = sink is ObsSink ? _obsDelivery : Task.CompletedTask;
+            // An old OBS queue may still contain the end of the Match the new queue is about to replace; a WLED queue
+            // may still be painting the same controller.
+            var previous = sink is ObsSink ? _obsDelivery : sink is WledSink ? _wledDelivery : Task.CompletedTask;
             var delivery = Task.Run(async () =>
             {
                 await previous.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 await DeliverAsync(sink, queue.Reader);
             });
             if (sink is ObsSink) obsDeliveries.Add(delivery);
+            if (sink is WledSink) wledDeliveries.Add(delivery);
             workers.Add((queue, DisposeAfterDeliveryAsync(sink, delivery), sink));
         }
         if (obsDeliveries.Count > 0) _obsDelivery = Task.WhenAll(obsDeliveries);
+        if (wledDeliveries.Count > 0) _wledDelivery = Task.WhenAll(wledDeliveries);
         return workers;
+    }
+
+    /// <summary>Once a replaced WLED sink has delivered everything it had: the lights of its controller go back to what
+    /// they were, unless a sink that takes over serves the same controller with a steady light.</summary>
+    async Task HandoverAsync(WledSink sink, Task worker, IReadOnlyList<IEventSink> successors)
+    {
+        await worker.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        try { await sink.ReplacedAsync(successors); }
+        catch (Exception e) { _log.LogWarning(e, "Event Sink {Sink} did not bring the lights back", sink); }
     }
 
     async Task DeliverAsync(IEventSink sink, ChannelReader<Item> items)

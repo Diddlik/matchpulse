@@ -205,20 +205,319 @@ public sealed class WledSoundTests
         finally { File.Delete(path); }
     }
 
-    /// <summary>A WLED controller: GET /json/state returns a warm white state, POSTs are recorded.</summary>
-    sealed class Controller : HttpMessageHandler
+    // ---------- The steady light: the Player's own status during a REDSEC Match ----------
+
+    static int _hosts = 8;
+
+    /// <summary>The steady light of a controller is kept per address, so every test has one of its own.</summary>
+    internal static string NewHost() => $"10.0.{++_hosts}.{_hosts}";
+
+    static WledDevice SteadyDevice(string host, string mode = "spectrum", params WledRule[] rules) =>
+        new("d1", "Desk", host, rules, new SteadyLightSettings { Mode = mode });
+
+    static GameEvent Match(string type, string game) => new(type, "m1", 2, Start, new Dictionary<string, string> { ["game"] = game });
+
+    /// <summary>The Player's state, as the Event Dispatcher sends it to a sink that shows it.</summary>
+    internal static Task Show(WledSink sink, int? plates, string health, bool dead = false) =>
+        ((IPlayerStateSink)sink).SendStateAsync(new PlayerState("m1", plates, health, dead), default);
+
+    static PlayerState State(int? plates, string health, bool dead = false) => new("m1", plates, health, dead);
+
+    /// <summary>The colour, brightness and effect of a POST.</summary>
+    static (string Col, int Bri, int Fx) Light(JsonNode post) =>
+        (post["seg"]![0]!["col"]![0]!.ToJsonString(), (int)post["bri"]!, (int)post["seg"]![0]!["fx"]!);
+
+    /// <summary>The warm white the test controller starts with.</summary>
+    static readonly (string Col, int Bri, int Fx) Warm = ("[255,160,40]", 80, 9);
+
+    static async Task Until(Func<bool> done)
     {
+        for (var i = 0; i < 100 && !done(); i++) await Task.Delay(20);
+    }
+
+    [Theory]
+    [InlineData("full", 0)]
+    [InlineData("full", 1)]
+    [InlineData("full", 2)]
+    [InlineData("middle", 0)]
+    [InlineData("middle", 1)]
+    [InlineData("middle", 2)]
+    [InlineData("critical", 0)]
+    [InlineData("critical", 1)]
+    [InlineData("critical", 2)]
+    public void Every_health_and_plate_combination_has_its_own_spectrum_colour(string health, int plates)
+    {
+        var steady = new SteadyLightSettings { Mode = "spectrum" };
+        var index = Array.IndexOf(SteadyLightSettings.HealthLevels, health);
+
+        Assert.Equal(steady.Spectrum[index * 3 + plates], steady.Show(State(plates, health))!.Value.Color);
+    }
+
+    [Fact]
+    public void The_spectrum_and_the_health_colours_are_all_different()
+    {
+        var steady = SteadyLightSettings.Default;
+
+        Assert.Equal(9, steady.Spectrum.Distinct().Count());
+        Assert.Equal(3, steady.Health.Distinct().Count());
+    }
+
+    [Fact]
+    public void The_health_mode_ignores_the_plates()
+    {
+        var steady = new SteadyLightSettings { Mode = "health" };
+
+        Assert.All(new[] { 0, 1, 2 }, plates => Assert.Equal(steady.Health[1], steady.Show(State(plates, "middle"))!.Value.Color));
+    }
+
+    [Fact]
+    public void The_steady_light_is_off_unless_it_is_set()
+    {
+        Assert.Equal("off", SteadyLightSettings.Default.Mode);
+        Assert.Null(new WledDevice("d1", "Desk", "10.0.9.1").Steady.Show(State(2, "full")));
+        Assert.Null(new SteadyLightSettings { Mode = "spectrum", Spectrum = [] }.Show(State(2, "full")));
+    }
+
+    [Fact]
+    public void Death_shows_the_dead_colour_dimmed_and_unknown_health_shows_nothing()
+    {
+        var steady = new SteadyLightSettings { Mode = "spectrum" };
+
+        Assert.Equal(("#FFFFFF", 40), steady.Show(State(null, null, dead: true))!.Value);
+        Assert.Null(steady.Show(State(null, null)));  // nothing known yet
+        Assert.Null(steady.Show(State(1, null)));     // plates only: the colour from before stays
+    }
+
+    [Fact]
+    public async Task The_steady_light_shows_the_state_and_the_end_of_the_Match_returns_the_lights()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        Assert.Empty(controller.Posted); // the lights are only saved, nothing is painted before the first state
+        await Show(sink, 2, "full");
+        await Show(sink, 0, "critical");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[122,16,16]", 255, 0), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task A_state_during_a_flash_is_shown_after_the_flash()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.3)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Show(sink, 0, "critical"); // during the flash: remembered, not shown
+        await Until(() => later.Count > 0);
+        await Task.Delay(100);
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,0,0]", 255, 1), ("[122,16,16]", 255, 0)], controller.Posted.Select(Light));
+        Assert.Null(Assert.Single(later));
+    }
+
+    [Fact]
+    public async Task A_flash_before_the_first_colour_returns_the_lights_from_before_the_Match()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.3)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await sink.SendAsync(Event("kill"), default);
+        await Until(() => later.Count > 0);
+
+        Assert.Equal([("[255,0,0]", 255, 1), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task A_Match_that_starts_during_a_flash_uses_the_lights_that_flash_saved()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", DurationSeconds: 0.5)));
+
+        await sink.SendAsync(Event("kill"), default); // outside a Match: the warm white is saved
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full"); // during the flash: remembered
+        await Task.Delay(700);
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.Equal(1, controller.StateReads); // the Match took over the save of the flash, it did not read again
+        Assert.Equal([("[255,0,0]", 255, 1), ("[34,197,94]", 255, 0), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task A_save_that_failed_is_read_again_before_the_first_colour_is_shown()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { ReadFails = true };
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        Assert.Empty(controller.Posted);
+        controller.ReadFails = false;
+        await Show(sink, 2, "full");
+
+        Assert.Equal(2, controller.StateReads); // read again before anything is painted
+        Assert.Equal(("[34,197,94]", 255, 0), Light(Assert.Single(controller.Posted)));
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Equal(Warm, Light(controller.Posted.Last())); // the lights before the Match, not the steady colour
+    }
+
+    [Fact]
+    public async Task The_end_of_the_Match_during_a_flash_restores_and_no_late_send_comes()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", DurationSeconds: 0.5)));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(700); // the flash is over by now
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,0,0]", 255, 1), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task After_a_death_the_lights_stay_dimmed_until_the_health_is_read_again()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await Show(sink, null, null, dead: true);
+        await Show(sink, 1, null);   // the plates are known again, the health is not: no new colour
+        await Show(sink, 1, "middle");
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,255,255]", 40, 0), ("[179,143,0]", 255, 0)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task A_sink_built_during_a_Match_ends_it_with_the_lights_from_before()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var first = new WledSink(new HttpClient(controller), SteadyDevice(host));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        var second = new WledSink(new HttpClient(controller), SteadyDevice(host));
+
+        await second.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.Equal([("[34,197,94]", 255, 0), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Preset_color_on_and_off_are_skipped_while_the_steady_light_runs()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        WledDevice Device() => SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "preset", Preset: 3),
+            new WledRule("r2", "death", "off"), new WledRule("r3", "health_full", "color", "#00FF00"));
+
+        var sink = new WledSink(new HttpClient(controller), Device());
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await sink.SendAsync(Event("death"), default);
+        await sink.SendAsync(Event("health_full"), default);
+
+        Assert.Equal([("[34,197,94]", 255, 0)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Outside_a_Match_the_same_rules_run_as_before()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host, "spectrum",
+            new WledRule("r1", "match_ended", "preset", Preset: 3), new WledRule("r2", "death", "off")));
+
+        await sink.SendAsync(Event("match_ended"), default); // no REDSEC Match was running
+        await sink.SendAsync(Event("death"), default);
+
+        Assert.Equal(["""{"on":true,"ps":3}""", """{"on":false}"""], controller.Posted.Select(p => p.ToJsonString()));
+    }
+
+    [Fact]
+    public async Task A_multiplayer_Match_keeps_the_rules_and_sends_no_steady_colour()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host, "spectrum", new WledRule("r1", "match_started", "color", "#00FF00")));
+
+        await sink.SendAsync(Match("match_started", "multiplayer"), default);
+
+        Assert.Equal(0, controller.StateReads);
+        Assert.Equal(("[0,255,0]", 255, 0), Light(Assert.Single(controller.Posted)));
+    }
+
+    [Fact]
+    public async Task A_new_sink_during_a_Match_shows_the_state_that_is_current_then()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var first = new WledSink(new HttpClient(controller), SteadyDevice(host));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        var second = new WledSink(new HttpClient(controller), SteadyDevice(host)); // rebuilt by a settings change
+
+        await Show(second, 0, "middle");
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[122,92,0]", 255, 0)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public void A_device_without_rules_gets_a_sink_only_when_its_steady_light_is_on()
+    {
+        var wled = new WledSettings(true,
+        [
+            new WledDevice("d1", "Desk", "10.0.9.1"),
+            new WledDevice("d2", "Room", "10.0.9.2", null, new SteadyLightSettings { Mode = "health" }),
+        ]);
+        using var http = new HttpClient();
+
+        Assert.Equal(["WLED Room (10.0.9.2)"], Program.Sinks(new Config([], Wled: wled), http).Select(s => s.ToString()));
+        Assert.Empty(Program.Sinks(new Config([], Wled: wled with { Devices = [.. wled.Devices.Take(1)] }), http));
+        Assert.Empty(Program.Sinks(new Config([], Wled: wled with { Enabled = false }), http));
+    }
+
+    /// <summary>A WLED controller: GET /json/state returns a warm white state, POSTs are recorded. Reads and writes can
+    /// be told to fail, and the address is free, because the steady light of a controller is kept per address.</summary>
+    internal sealed class Controller(string host = "192.168.1.50") : HttpMessageHandler
+    {
+        public string Host { get; } = host;
         public bool Down { get; init; }
+        public bool ReadFails { get; set; }
+        public bool WriteFails { get; set; }
         public List<JsonNode> Posted { get; } = [];
         public int StateReads { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (Down) throw new HttpRequestException("No route to host.");
-            Assert.StartsWith("http://192.168.1.50/json", request.RequestUri!.ToString());
+            Assert.StartsWith($"http://{Host}/json", request.RequestUri!.ToString());
             if (request.Method == HttpMethod.Get)
             {
                 StateReads++;
+                if (ReadFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent("""{"on":true,"bri":80,"ps":-1,"seg":[{"id":0,"col":[[255,160,40],[0,0,0],[0,0,0]],"fx":9,"sx":128,"pal":0}]}"""),
@@ -227,6 +526,7 @@ public sealed class WledSoundTests
             var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))!;
             if (request.Content.Headers.ContentLength is null) // like WLED on an ESP8266: no chunked bodies
                 return new HttpResponseMessage(HttpStatusCode.BadRequest);
+            if (WriteFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             lock (Posted) Posted.Add(body);
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"success":true}""") };
         }
