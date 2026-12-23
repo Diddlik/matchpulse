@@ -118,3 +118,51 @@ Found after the first pass, decided with the Player:
 - The Score Popup stays visible under a Jammer (`2026-11-19 20-47-23` at about 1:50: Knockdown Badge, then Kill Badge, while the counter bar is gone). Fixture: `fixtures/clips/kill_jammer_1119-2047`.
 - Decision: the Kill Badge is the primary Kill Cue. The Kill Marker is only a helper signal, the Kill Feed is not used (its colours depend on game settings), and in REDSEC the kill counter flash is a fallback for a missed Kill Badge. No template for the badges exists yet; ticket 02 cuts it.
 - English 1920×1080 REDSEC recordings (MP4, third-party gameplay) were added to `samples/` for ticket 07.
+
+## Addendum: Armour Plates (ticket MP-C290CA170DB7)
+
+The Player's armour in REDSEC is a bar of up to two purple blocks above the green health bar, in the Player's row at the bottom left (the last row of the squad list, always directly above the item counters). The blocks and the bar are matched by colour share, no templates. All regions are fractions of a 2560×1440 frame of the own recordings (German); measured at 10 checks per second with the fixture clips.
+
+| Cue | Region (x, y, w, h) | Colour band (HSV, OpenCV units) | Threshold |
+|---|---|---|---|
+| Left plate block | 0.2640, 0.9140, 0.0400, 0.0055 | H 133–152, S 80–255, V 120–255 | share ≥ 0.4 |
+| Right plate block | 0.3130, 0.9140, 0.0400, 0.0055 | as the left block | share ≥ 0.4 |
+| Health bar (plate bar on screen?) | 0.2640, 0.9255, 0.0890, 0.0055 | H 55–72, S 140–255, V 140–255 | share ≥ 0.03 |
+
+Bar geometry in pixels at 2560×1440: purple bar y ≈ 1316–1325, blocks x ≈ 672–788 and 797–911 with a ≈ 7 px gap; green bar y ≈ 1332–1341. K = 3 for the plate value (the first value is only learned; a change needs 3 consecutive checks), no K for the health check itself.
+
+Measured shares per state (source clip and time):
+
+- **Two plates (both blocks filled):** `kill_direct_1108-2157` at 2.0 s, `jammer-start_1114-1211` throughout, `victory_1108-2157` at 0–1.5 s: both blocks 1.000.
+- **One plate (left filled, right grey):** `kill_then-wipe-credit_1105-2139` at 3.0 s, `knock_squad-finishes_1108-2157` at 0–4.8 s: left 1.000, right 0.000.
+- **Zero plates (both grey, health bar visible):** `kill_jammer_1119-2047` at 2.0 s (both 0.000, health 0.491), `defeat_1108-2311` after 0.4 s.
+- **Empty block share:** at most 0.003 in every clip; filled blocks 1.000, so the threshold 0.4 sits in a wide gap. A partly drained block over a bright orange background reads ≈ 0.46 (`kill_knock-then-finish_1105-2236` at 0.9–1.1 s), so 0.4 counts it as present; below ≈ 0.4 a plate reads as empty.
+- **Colour variation:** over bright backgrounds the purple loses saturation down to ≈ 120 (`kill_finish-downed_1105-2236` at 1.3 s, hue 140–147), which is why the band starts at S 80. The health green measures H 60–70 (not the 60–63 of one clip alone).
+- **No HUD:** `death-spectate_1106-2253` throughout (the knocked-down state hides the whole panel: all shares 0.000), `defeat_1108-2311` after 0.9 s (death screen), and a dead Player's row shows grey bars (share 0.000). The health bar is the check: ≤ 0.015 while hidden, ≥ 0.05 while shown (it drops to 0.05 on a heavy hit in `kill_direct_1108-2157`); the threshold 0.03 sits in that measured gap, so a bar on its last health sliver still reads as visible and a hidden HUD never does.
+- **Jammer:** the squad panel stays visible under a Jammer (`jammer-start_1114-1211`, `kill_jammer_1119-2047`); only the counter bar and Kill Feed vanish. `kill_jammer_1119-2047` at 0.7–1.0 s shows the health bar re-rendering (0.004–0.015) while the plates are already gone.
+
+Transitions found in the clips (the `.expected.json` were updated after looking at the frames): `kill_jammer_1119-2047` plates_zero at ≈ 1.1 s (2 → 0 under fire), `kill_knock-then-finish_1105-2236` plates_one at ≈ 0.9 s, `knock_scope-no-marker_1125-2228` plates_one at ≈ 1.8 s, `knock_squad-finishes_1108-2157` plates_zero at ≈ 5.2 s (health stays ≈ 92 %). `defeat_1108-2311` shows 1 → 0 at 0.2–0.4 s, before the first value could be learned, so it sends nothing.
+
+Native 1920×1080 measurement (third-party English recordings, `fixtures/clips/en_*.mkv`, source: the 1920×1080 59.94 fps MP4 uploads named in their `.expected.json`; measured per second, blocks at the bar's own position x 304–392 and 398–486, y 984–996, health bar x 304–486, y 998–1008):
+
+| State | Source and time | Left block | Right block | Health bar (pale band) |
+|---|---|---|---|---|
+| Two plates | `en_knock-then-kill_redsec-en2` at 2.0–3.0 s | 0.82–0.83 | 0.81–0.82 | 0.71–0.80 |
+| Two plates | `en_squad-credit_redsec-en2` at 4.0 s | 0.81 | 0.77 | 0.48 |
+| One plate (left partly drained, right empty) | `en_match-start_redsec-en2` at 6–8 s | 0.56–0.66 | 0.00 | 0.33–0.69 |
+| Zero plates / dead | `en_victory_redsec-en1` at ≥ 2 s (spectating, grey bars) | 0.00 | 0.00 | 0.00 |
+| HUD gone | `en_defeat_redsec-en2` at ≥ 3 s (death screen) | 0.00 | 0.00 | 0.00 |
+| HUD gone | `en_match-start_redsec-en2` at 0–5 s (intro, smoke) | 0.00 | 0.00 | ≤ 0.005 |
+
+Block shares there use the same purple band as the own recordings (the blocks match it at their own position, H 140–150). The health bar is a pale green: core pixels H 48–59, edge pixels down to ≈ 100, S 25–90, V 235–253 (an earlier measurement of V 190–226 was wrong; the band H 40–100, S 25–90, V 150–255 was taken from these pixels). Its saturation is far below the vivid green of the German recordings (S 163–238), so each layout gets its own band and the detector reads both: visible when either health bar shows, a block counts when its purple share in either layout clears 0.4.
+
+The squad panel sits at relative x 0.158–0.253 in these clips, not at the 0.2625–0.356 of the own 2560×1440 recordings (the frames are full-size 16:9, no pillarbox), so each pair of cue regions reads 0.000 in the other layout's frames: the native regions in every German clip and the own regions in every `en_*` clip (measured at every documented state above), and the vivid green band reads 0.00 on the `en_*` clips. The hidden/shown gap holds for both checks: ≤ 0.015 vivid and ≤ 0.005 pale while hidden, ≥ 0.05 vivid and ≥ 0.33 pale while shown, so the threshold 0.03 applies to both. The `en_*` clips therefore only learn their first value and send no plate event (their `.expected.json` contain none). Whether a user's own 1920×1080 game places the panel like the own recordings (proportional, as `Clip_at_1920x1080_yields_the_same_Game_Events` assumes) or like these uploads could not be told from third-party footage; the dual read covers both.
+
+Test material: `fixtures/plates/plates-two.png`, `plates-one.png`, `plates-zero.png` — the plate and health bars only, no Player name, cut from `kill_direct_1108-2157` at 2 s, `kill_then-wipe-credit_1105-2139` at 3 s and `kill_jammer_1119-2047` at 2 s. For the native layout: `fixtures/plates/en-plates-two.png` and `en-plates-one.png`, cut at the panel position from `en_knock-then-kill_redsec-en2` at 2.5 s and `en_match-start_redsec-en2` at 7 s. No `en_*` frame shows zero plates with the health bar visible (the scan over every second of all five clips found none), so the test composites its zero state from the measured grey right block of `en-plates-one.png` onto the left one.
+
+Gaps and limits:
+
+- No clip (German or English) shows a confirmed 0 → 1 or 1 → 2 change inside a running Match; those directions are only covered synthetically (`PlateDetectionTests`).
+- Grey blocks mean "empty" (seen on a living Player in `kill_jammer_1119-2047`); whether the downed state also greys them could not be told, because the knocked-down Player has no panel at all.
+- While spectating, the Player's own row keeps grey bars and the count pauses at the first spectate-label check. Outside the German game language there is no label (as for the death event), so spectated Squad plates could be read — an accepted limit until English footage shows more.
+- No Jammer state is documented for the `en_*` clips; the Jammer behaviour above is measured on the German clips only.

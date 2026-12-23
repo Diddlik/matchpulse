@@ -60,6 +60,10 @@ _Avoid_: down, knock
 The Player being eliminated from the Match (spectating the Squad afterwards). Being knocked down alone is not a Death.
 _Avoid_: elimination
 
+**Plates** (armour plates):
+The Player's armour in REDSEC, shown as up to two blocks above the health bar. A confirmed change of the block count is reported as `plates_zero`, `plates_one` or `plates_two`; the first value of a Match is only learned, not sent.
+_Avoid_: shield, vest, armour points
+
 **Cue**:
 A visual element on screen whose presence tells MatchPulse that something happened or that the game is in a certain state.
 _Avoid_: marker, template, indicator
