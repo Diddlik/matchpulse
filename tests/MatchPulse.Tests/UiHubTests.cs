@@ -35,21 +35,22 @@ public sealed class WledHubTests : IDisposable
     static string? PluginStatus(UiHub hub) =>
         (string?)hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "wled")!["status"];
 
+    static WledConnectionOptions Fast() => new()
+    {
+        InitialBackoff = TimeSpan.FromMilliseconds(50), MaxBackoff = TimeSpan.FromMilliseconds(200), BackoffJitter = 0,
+        StableConnectionTime = TimeSpan.FromMilliseconds(200), ConnectTimeout = TimeSpan.FromSeconds(30),
+        KeepAliveInterval = TimeSpan.FromSeconds(1), KeepAliveTimeout = TimeSpan.FromSeconds(2),
+        ResponseTimeout = TimeSpan.FromMilliseconds(300), SendTimeout = TimeSpan.FromMilliseconds(500),
+    };
+
     [Fact]
     public async Task The_connection_state_reports_connected_and_error_and_only_real_changes()
     {
         using var fake = new FakeWled();
         using var http = new HttpClient();
-        await using var connections = new WledConnections(NullLogger.Instance, http, new WledConnectionOptions
-        {
-            InitialBackoff = TimeSpan.FromMilliseconds(50), MaxBackoff = TimeSpan.FromMilliseconds(200), BackoffJitter = 0,
-            StableConnectionTime = TimeSpan.FromMilliseconds(200), ConnectTimeout = TimeSpan.FromSeconds(30),
-            KeepAliveInterval = TimeSpan.FromSeconds(1), KeepAliveTimeout = TimeSpan.FromSeconds(2),
-            ResponseTimeout = TimeSpan.FromMilliseconds(300), SendTimeout = TimeSpan.FromMilliseconds(500),
-        });
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
         _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", fake.Host)) };
         _hub.Wled = connections;
-        _hub.TrackWledConnections(connections);
         connections.Configure(_config.Wled);
         // The window's list of plugins only shows the devices the settings have.
         var devices = _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "wled")!["devices"]!;
@@ -58,17 +59,20 @@ public sealed class WledHubTests : IDisposable
         // Connecting changes nothing; the first WebSocket state reports "connected".
         await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected");
         await WledTestHelpers.Until(() => PluginStatus(_hub) == "connected");
+        int statusesBeforeSwitch;
+        lock (_posted) statusesBeforeSwitch = _posted.Count(p => p.Type == "pluginStatus");
+
+        // Switching WebSocket -> HTTP -> WebSocket sends no extra pluginStatus messages.
+        fake.WebSocketEnabled = false;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => connections.StateOf(fake.Host) == WledConnectionState.ConnectedHttp);
+        fake.WebSocketEnabled = true;
+        await WledTestHelpers.Until(() => connections.StateOf(fake.Host) == WledConnectionState.ConnectedWebSocket);
+        lock (_posted) Assert.Equal(statusesBeforeSwitch, _posted.Count(p => p.Type == "pluginStatus"));
 
         // Down: the WebSocket attempts drop without an answer until the connection counts it disconnected.
-        // One command then fails at the connection and reports the device as an error, as a Game Event would.
         fake.Outage = true;
         fake.DropConnections();
-        await WledTestHelpers.UntilAsync(async () =>
-        {
-            try { await connections.For(fake.Host)!.SendAsync(new JsonObject { ["on"] = true }, default); }
-            catch (WledUnavailableException) { return true; }
-            return false;
-        });
         await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "error");
         Assert.Equal("error", PluginStatus(_hub));
 
@@ -84,22 +88,80 @@ public sealed class WledHubTests : IDisposable
     {
         using var fake = new FakeWled();
         using var http = new HttpClient();
-        await using var connections = new WledConnections(NullLogger.Instance, http, new WledConnectionOptions
-        {
-            InitialBackoff = TimeSpan.FromMilliseconds(50), MaxBackoff = TimeSpan.FromMilliseconds(200), BackoffJitter = 0,
-            StableConnectionTime = TimeSpan.FromMilliseconds(200), ConnectTimeout = TimeSpan.FromSeconds(30),
-            KeepAliveInterval = TimeSpan.FromSeconds(1), KeepAliveTimeout = TimeSpan.FromSeconds(2),
-            ResponseTimeout = TimeSpan.FromMilliseconds(300), SendTimeout = TimeSpan.FromMilliseconds(500),
-        });
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
         _config = new Config([]) with { Wled = Settings(
             new WledDevice("d1", "Desk", fake.Host),
             new WledDevice("d2", "Living", $"http://{fake.Host.ToUpperInvariant()}/")) };
         _hub.Wled = connections;
-        _hub.TrackWledConnections(connections);
         connections.Configure(_config.Wled);
 
         await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected" && DeviceStatus(_hub, "d2") == "connected");
         Assert.Same(connections.For(fake.Host), connections.For($"HTTP://{fake.Host.ToUpperInvariant()}/"));
+    }
+
+    [Fact]
+    public async Task Configure_syncs_new_changed_and_removed_devices()
+    {
+        using var up = new FakeWled();
+        using var down = new FakeWled { Outage = true };
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", up.Host)) };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected");
+
+        // Adding a second device on the already-connected host immediately sets it connected.
+        _config = new Config([]) with { Wled = Settings(
+            new WledDevice("d1", "Desk", up.Host),
+            new WledDevice("d2", "Shelf", up.Host)) };
+        connections.Configure(_config.Wled);
+        Assert.Equal("connected", DeviceStatus(_hub, "d2"));
+
+        // Changing d2's host to an unreachable controller transitions it to error.
+        _config = new Config([]) with { Wled = Settings(
+            new WledDevice("d1", "Desk", up.Host),
+            new WledDevice("d2", "Shelf", down.Host)) };
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d2") == "error");
+        Assert.Equal("error", PluginStatus(_hub));
+
+        // Removing the unreachable device brings the plugin back to connected.
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", up.Host)) };
+        connections.Configure(_config.Wled);
+        Assert.Equal("connected", PluginStatus(_hub));
+    }
+
+    [Fact]
+    public async Task Rule_failed_stays_visible_across_WebSocket_HTTP_transitions_and_Configure()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var device = new WledDevice("d1", "Desk", fake.Host);
+        _config = new Config([]) with { Wled = Settings(device) };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected");
+
+        var conn = connections.For(fake.Host)!;
+        var sink = new WledSink(conn, conn.BaseUrl, device);
+        _hub.Delivered(sink, new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
+        Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
+
+        // Transition WebSocket -> HTTP -> WebSocket: ruleFailed stays intact with its error message.
+        fake.WebSocketEnabled = false;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => conn.State == WledConnectionState.ConnectedHttp);
+        fake.WebSocketEnabled = true;
+        await WledTestHelpers.Until(() => conn.State == WledConnectionState.ConnectedWebSocket);
+        Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
+
+        // Re-configuring with the same host also keeps ruleFailed.
+        connections.Configure(_config.Wled);
+        Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
+        var err = (string?)_hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "wled")!["devices"]![0]!["lastError"];
+        Assert.Contains("400 Bad Request", err);
     }
 
     static WledSink Device() => new(new WledHttpClient(new HttpClient(), "wled.local"),
@@ -116,24 +178,59 @@ public sealed class WledHubTests : IDisposable
     [Fact]
     public async Task A_command_the_connection_overtook_is_no_error_while_the_connection_is_up()
     {
-        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", "wled.local")) };
-
-        // A manager that knows the controller as up: the overtook command is not a connection problem and not a
-        // failed rule either, so the status stays as it is.
+        using var fake = new FakeWled();
         using var http = new HttpClient();
-        await using var connections = new WledConnections(NullLogger.Instance, http);
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var device = new WledDevice("d1", "Desk", fake.Host);
+        _config = new Config([]) with { Wled = Settings(device) };
         _hub.Wled = connections;
-        connections.Configure(new WledSettings(true, [new WledDevice("d1", "Desk", "http://localhost:1/json")])); // no controller there, but the connection exists
-        _hub.Delivered(Device(), new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected");
+
+        var problems = new List<string>();
+        _hub.Problem += (key, _) => problems.Add(key);
+        var conn = connections.For(fake.Host)!;
+        var sink = new WledSink(conn, conn.BaseUrl, device);
+
+        // Overtaken command throws WledUnavailableException while connected: stays "connected", no problem raised.
+        _hub.Delivered(sink, new WledUnavailableException(fake.Host));
+        Assert.Equal("connected", DeviceStatus(_hub, "d1"));
+        Assert.Empty(problems);
+
+        // Same when already ruleFailed: stays "ruleFailed".
+        _hub.Delivered(sink, new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
+        Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
+        _hub.Delivered(sink, new WledUnavailableException(fake.Host));
         Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
 
-        // Without a manager (the replay mode, plain HTTP): "not reachable" stays a connection problem.
+        // Without a manager (replay mode, plain HTTP): "not reachable" yields "error".
         _hub.Wled = null;
-        _hub.Delivered(Device(), new WledUnavailableException("wled.local"));
+        _hub.Delivered(sink, new WledUnavailableException(fake.Host));
         Assert.Equal("error", DeviceStatus(_hub, "d1"));
-        // A failed rule stays visible while it is the last report.
-        _hub.Delivered(Device(), new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
-        Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
+    }
+
+    [Fact]
+    public async Task Play_button_uses_WebSocket_when_enabled_and_HTTP_when_disabled()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var device = new WledDevice("d1", "Desk", fake.Host, [new WledRule("r1", "kill", "on")]);
+        _config = new Config([]) with { Wled = new WledSettings(true, [device]) };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() => connections.StateOf(fake.Host) == WledConnectionState.ConnectedWebSocket);
+
+        _hub.Receive("""{"type":"testRule","payload":{"id":"wled","ruleId":"r1"}}""");
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 1);
+        Assert.Equal("ws", fake.Commands[0].Via);
+
+        // Disabled plugin: connection is removed, Play falls back to plain HTTP.
+        _config = new Config([]) with { Wled = new WledSettings(false, [device]) };
+        connections.Configure(_config.Wled);
+        _hub.Receive("""{"type":"testRule","payload":{"id":"wled","ruleId":"r1"}}""");
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 2);
+        Assert.Equal("http", fake.Commands[1].Via);
     }
 }
 

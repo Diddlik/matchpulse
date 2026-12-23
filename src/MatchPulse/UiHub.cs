@@ -35,6 +35,7 @@ public sealed class UiHub : IEventSink
         ["wled"] = ("disconnected", null), ["hue"] = ("disconnected", null), ["sound"] = ("ready", null), ["overlay"] = ("disconnected", null) };
     // Per device of the WLED and Hue plugins, by device id; the plugin's entry above is the worst of them.
     readonly Dictionary<string, Dictionary<string, (string Status, string? Error)>> _devices = new() { ["wled"] = [], ["hue"] = [] };
+    readonly Dictionary<string, string> _wledHosts = []; // WLED device id -> last normalized address
     readonly Dictionary<string, (JsonArray Rooms, JsonArray Scenes)> _hueLists = []; // per Hue Bridge id, from its last test
     static readonly HttpClient PluginHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
 
@@ -76,13 +77,28 @@ public sealed class UiHub : IEventSink
     public Func<IReadOnlyList<NoteMonitor>> Monitors { get; set; } = () => [];
 
     /// <summary>The kept WLED connections (null in tests and the replay): their state messages drive the WLED
-    /// plugin's status, and the play button of a rule goes over them. Set once by the tray app, before its
-    /// first <c>Configure</c>; the status of every configured device is then reported on the next change.</summary>
-    public WledConnections? Wled { get; set; }
-
-    /// <summary>The tray app lets the hub follow the connections: every connection it makes reports its state
-    /// changes to <see cref="WledStateChanged"/>. Set before the first <see cref="WledConnections.Configure"/>.</summary>
-    public void TrackWledConnections(WledConnections connections) => connections.StateChanged += WledStateChanged;
+    /// plugin's status, and the play button of a rule goes over them.</summary>
+    public WledConnections? Wled
+    {
+        get => _wled;
+        set
+        {
+            if (ReferenceEquals(_wled, value)) return;
+            if (_wled is not null)
+            {
+                _wled.StateChanged -= WledStateChanged;
+                _wled.Configured -= SyncWledStatus;
+            }
+            _wled = value;
+            if (value is not null)
+            {
+                value.StateChanged += WledStateChanged;
+                value.Configured += SyncWledStatus;
+                SyncWledStatus();
+            }
+        }
+    }
+    WledConnections? _wled;
 
     /// <summary>Where ffmpeg and winget are (null: not installed), runs <c>winget install Gyan.FFmpeg</c> in a visible
     /// console, returning its exit code, and downloads ffmpeg without winget (the fallback). Replaced in tests.</summary>
@@ -258,7 +274,14 @@ public sealed class UiHub : IEventSink
     public void Delivered(IEventSink sink, Exception? error)
     {
         if (sink is ObsSink) { PluginResult("obs", error); return; }
-        if (sink is WledSink wled) { PluginResult("wled", error, wled.Device.Id); return; }
+        if (sink is WledSink wled)
+        {
+            // When the manager tracks this device, connection status comes from StateChanged, not from a failed send
+            // (a command overtaken by a newer one also throws WledUnavailableException while connected).
+            if (error is WledUnavailableException && _wled?.For(wled.Device.Host) is not null) return;
+            PluginResult("wled", error, wled.Device.Id);
+            return;
+        }
         if (sink is HueSink hue) { PluginResult("hue", error, hue.Bridge.Id); return; }
         if (sink is SoundSink) { PluginResult("sound", error); return; }
         if (sink is MqttSink mqtt)
@@ -600,37 +623,144 @@ public sealed class UiHub : IEventSink
     /// WebSocket and HTTP. A failed rule stays visible while the connection is up.</summary>
     internal void WledStateChanged(WledConnection connection, WledConnectionState state)
     {
-        var status = state switch
+        if (_config() is not { } config || !config.Wled.Enabled) return;
+        // The connection may already be further (messages can arrive out of order): take its state as it is now.
+        var current = connection.State;
+        var status = current switch
         {
             WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp => "connected",
             WledConnectionState.Disconnected => "error",
             _ => null, // still trying: the last report stands
         };
         if (status is null) return;
-        // The connection may already be further (messages can arrive out of order): take its state as it is now.
-        status = connection.State switch
+        List<(LogLevel Level, string Message)> logs = [];
+        bool changed = false;
+        bool newError = false;
+        (string Status, string? Error) pluginState = default;
+        JsonObject? devices = null;
+        lock (_lock)
         {
-            WledConnectionState.Disconnected => "error",
-            WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp => "connected",
-            _ => status,
-        };
-        foreach (var device in _config().Wled.Devices.Where(d => d.Host.Trim() != "" && Wled?.For(d.Host) == connection))
-        {
-            string? before;
-            lock (_lock) before = _devices["wled"].GetValueOrDefault(device.Id).Status;
-            if (before == status) continue;
-            if (status == "error")
+            var map = _devices["wled"];
+            foreach (var device in config.Wled.Devices.Where(d => d.Host.Trim() != "" && _wled?.For(d.Host) == connection))
             {
-                Logged(DateTimeOffset.Now, LogLevel.Warning, $"WLED {device.Name} at {device.Host} not reachable");
-                PluginResult("wled", new WledUnavailableException(device.Host), device.Id);
+                _wledHosts[device.Id] = connection.BaseUrl;
+                var before = map.GetValueOrDefault(device.Id).Status;
+                if (status == "connected")
+                {
+                    if (before is "connected" or "ruleFailed") continue; // keep a failed rule visible while connected
+                    map[device.Id] = ("connected", null);
+                    logs.Add((LogLevel.Information, $"WLED {device.Name} reached at {device.Host}"));
+                    changed = true;
+                }
+                else
+                {
+                    if (before == "error") continue;
+                    var err = PluginMessage("wled", new WledUnavailableException(device.Host));
+                    map[device.Id] = ("error", err);
+                    logs.Add((LogLevel.Warning, $"WLED {device.Name} at {device.Host} not reachable"));
+                    changed = true;
+                    newError = true;
+                }
+            }
+            if (changed)
+            {
+                pluginState = RecomputeWledPluginLocked(config.Wled, out devices);
+            }
+        }
+        foreach (var (level, message) in logs) Logged(DateTimeOffset.Now, level, message);
+        if (changed) Send("pluginStatus", new JsonObject { ["id"] = "wled", ["status"] = pluginState.Status, ["lastError"] = pluginState.Error, ["devices"] = devices });
+        if (newError) Problem?.Invoke("WledFailed", "plugins");
+    }
+
+    /// <summary>Reconciles WLED device statuses after <see cref="WledConnections.Configure"/> so newly added,
+    /// changed or removed devices match their connection's current state without waiting for the next transition.</summary>
+    internal void SyncWledStatus()
+    {
+        if (_config() is not { } config || _wled is not { } connections) return;
+        List<(LogLevel Level, string Message)> logs = [];
+        bool changed = false;
+        bool newError = false;
+        (string Status, string? Error) pluginState = default;
+        JsonObject? devices = null;
+        lock (_lock)
+        {
+            var map = _devices["wled"];
+            var beforePlugin = _plugins["wled"];
+            var ids = config.Wled.Devices.Select(d => d.Id).ToHashSet();
+            foreach (var oldId in map.Keys.Where(id => !ids.Contains(id)).ToList()) { map.Remove(oldId); changed = true; }
+            foreach (var oldId in _wledHosts.Keys.Where(id => !ids.Contains(id)).ToList()) _wledHosts.Remove(oldId);
+            if (!config.Wled.Enabled)
+            {
+                if (map.Count > 0) { map.Clear(); changed = true; }
+                _wledHosts.Clear();
+                pluginState = _plugins["wled"] = ("disconnected", null);
+                devices = new JsonObject([.. config.Wled.Devices.Select(d => KeyValuePair.Create(d.Id, (JsonNode?)new JsonObject { ["status"] = "disconnected", ["lastError"] = null }))]);
+                changed |= pluginState != beforePlugin;
             }
             else
             {
-                Logged(DateTimeOffset.Now, LogLevel.Information, $"WLED {device.Name} reached at {device.Host}");
-                // A rule failed while the connection is up: keep it visible instead of switching to "connected".
-                PluginResult("wled", before == "ruleFailed" ? new WledUnavailableException(device.Host) : null, device.Id);
+                foreach (var device in config.Wled.Devices)
+                {
+                    var connection = device.Host.Trim() != "" ? connections.For(device.Host) : null;
+                    var address = connection?.BaseUrl;
+                    var hostChanged = !string.Equals(_wledHosts.GetValueOrDefault(device.Id), address, StringComparison.OrdinalIgnoreCase);
+                    if (connection is null)
+                    {
+                        _wledHosts.Remove(device.Id);
+                        if (map.Remove(device.Id)) changed = true;
+                        continue;
+                    }
+                    _wledHosts[device.Id] = address!;
+                    var before = map.GetValueOrDefault(device.Id);
+                    var status = connection.State switch
+                    {
+                        WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp => "connected",
+                        WledConnectionState.Disconnected => "error",
+                        _ => null,
+                    };
+                    if (status == "connected")
+                    {
+                        if (!hostChanged && before.Status is "connected" or "ruleFailed") continue;
+                        map[device.Id] = ("connected", null);
+                        logs.Add((LogLevel.Information, $"WLED {device.Name} reached at {device.Host}"));
+                        changed = true;
+                    }
+                    else if (status == "error")
+                    {
+                        if (!hostChanged && before.Status == "error") continue;
+                        var err = PluginMessage("wled", new WledUnavailableException(device.Host));
+                        map[device.Id] = ("error", err);
+                        logs.Add((LogLevel.Warning, $"WLED {device.Name} at {device.Host} not reachable"));
+                        changed = true;
+                        if (before.Status != "error") newError = true;
+                    }
+                    else if (hostChanged && map.Remove(device.Id))
+                    {
+                        changed = true;
+                    }
+                }
+                pluginState = RecomputeWledPluginLocked(config.Wled, out devices);
+                changed |= pluginState != beforePlugin;
             }
         }
+        foreach (var (level, message) in logs) Logged(DateTimeOffset.Now, level, message);
+        if (changed) Send("pluginStatus", new JsonObject { ["id"] = "wled", ["status"] = pluginState.Status, ["lastError"] = pluginState.Error, ["devices"] = devices });
+        if (newError) Problem?.Invoke("WledFailed", "plugins");
+    }
+
+    (string Status, string? Error) RecomputeWledPluginLocked(WledSettings wled, out JsonObject devices)
+    {
+        var map = _devices["wled"];
+        var all = wled.Devices.Select(d => (d.Id, d.Name, State: map.GetValueOrDefault(d.Id))).ToList();
+        var bad = all.Where(d => d.State.Status is "error" or "ruleFailed").OrderBy(d => d.State.Status).FirstOrDefault(); // "error" first
+        var pluginState = _plugins["wled"] = bad.Name is not null ? (bad.State.Status, $"{bad.Name}: {bad.State.Error}")
+            : (all.Count > 0 && all.All(d => d.State.Status == "connected") ? "connected" : "disconnected", null);
+        devices = new JsonObject([.. all.Select(d => KeyValuePair.Create(d.Id, (JsonNode?)new JsonObject
+        {
+            ["status"] = d.State.Status ?? "disconnected",
+            ["lastError"] = d.State.Error,
+        }))]);
+        return pluginState;
     }
 
     /// <summary>The plugin page's play button: runs one rule now, whatever its event.</summary>
@@ -646,9 +776,15 @@ public sealed class UiHub : IEventSink
             {
                 deviceId = device.Id;
                 // Over the kept connection when there is one, otherwise over plain HTTP like the Test button.
-                var sink = Wled?.For(device.Host) is { } connection
-                    ? new WledSink(connection, connection.BaseUrl, device, (_, e) => PluginResult("wled", e, device.Id), PluginHttp)
-                    : new WledSink(PluginHttp, device, (_, e) => PluginResult("wled", e, device.Id));
+                var connection = _wled?.For(device.Host);
+                void OnLater(IEventSink _, Exception? e)
+                {
+                    if (e is WledUnavailableException && connection is not null) return;
+                    PluginResult("wled", e, device.Id);
+                }
+                var sink = connection is not null
+                    ? new WledSink(connection, connection.BaseUrl, device, OnLater, PluginHttp)
+                    : new WledSink(PluginHttp, device, OnLater);
                 await sink.RunAsync(device.Rules.First(r => r.Id == ruleId), CancellationToken.None);
             }
             else if (plugin == "hue" && config.Hue.Bridges.FirstOrDefault(b => b.Rules.Any(r => r.Id == ruleId)) is { } bridge)
@@ -662,6 +798,9 @@ public sealed class UiHub : IEventSink
         catch (Exception e)
         {
             Logged(DateTimeOffset.Now, LogLevel.Warning, $"{plugin} rule test failed: {e.Message}");
+            if (plugin == "wled" && e is WledUnavailableException && deviceId is not null
+                && config.Wled.Devices.FirstOrDefault(d => d.Id == deviceId) is { } dev && _wled?.For(dev.Host) is not null)
+                return;
             PluginResult(plugin, e, deviceId);
         }
     }
@@ -860,12 +999,10 @@ public sealed class UiHub : IEventSink
             // Reached, but a rule failed (OBS answered with an error code, WLED with an HTTP status, Hue with an error other
             // than "not paired"): not a connection problem.
             // OBS: also a file that could not be moved or deleted, or ffmpeg failing.
-            // WLED: a command the connection overtook also throws "not reachable" while the controller is up;
-            // it is not a failed rule then, and a controller counted as unreachable is not one either.
             var ruleFailed = id switch
             {
                 "obs" => error is not null && !ObsUnreachable(error),
-                "wled" => error is HttpRequestException { StatusCode: not null } && !WledIsUnreachable(error),
+                "wled" => error is HttpRequestException { StatusCode: not null },
                 _ => error is HueException { Type: not (1 or 101) },
             };
             state = (error is null ? (id is "sound" or "overlay" ? "ready" : "connected") : ruleFailed ? "ruleFailed" : "error",
@@ -876,30 +1013,24 @@ public sealed class UiHub : IEventSink
                 var map = _devices[id];
                 map[device] = state;
                 var config = _config();
-                var all = (id == "hue" ? config.Hue.Bridges.Select(b => (b.Id, b.Name)) : config.Wled.Devices.Select(d => (d.Id, d.Name)))
-                    .Select(d => (d.Name, State: map.GetValueOrDefault(d.Id))).ToList();
-                var bad = all.Where(d => d.State.Status is "error" or "ruleFailed").OrderBy(d => d.State.Status).FirstOrDefault(); // "error" first
-                state = _plugins[id] = bad.Name is not null ? (bad.State.Status, $"{bad.Name}: {bad.State.Error}")
-                    : (all.Count > 0 && all.All(d => d.State.Status == "connected") ? "connected" : "disconnected", null);
-                devices = id == "hue" ? new JsonObject([.. config.Hue.Bridges.Select(b => KeyValuePair.Create(b.Id, (JsonNode?)HueState(b)))])
-                    : new JsonObject([.. map.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)new JsonObject { ["status"] = kv.Value.Status, ["lastError"] = kv.Value.Error }))]);
+                if (id == "wled")
+                {
+                    state = RecomputeWledPluginLocked(config.Wled, out devices);
+                }
+                else
+                {
+                    var all = config.Hue.Bridges.Select(b => (b.Id, b.Name, State: map.GetValueOrDefault(b.Id))).ToList();
+                    var bad = all.Where(d => d.State.Status is "error" or "ruleFailed").OrderBy(d => d.State.Status).FirstOrDefault(); // "error" first
+                    state = _plugins[id] = bad.Name is not null ? (bad.State.Status, $"{bad.Name}: {bad.State.Error}")
+                        : (all.Count > 0 && all.All(d => d.State.Status == "connected") ? "connected" : "disconnected", null);
+                    devices = new JsonObject([.. config.Hue.Bridges.Select(b => KeyValuePair.Create(b.Id, (JsonNode?)HueState(b)))]);
+                }
             }
         }
         Send("pluginStatus", new JsonObject { ["id"] = id, ["status"] = state.Status, ["lastError"] = state.Error, ["devices"] = devices });
         if (newFailure && id is not ("homeassistant" or "overlay"))
             Problem?.Invoke(id switch { "obs" => "ObsFailed", "mqtt" => "MqttFailed", "wled" => "WledFailed", "hue" => "HueFailed", _ => "SoundFailed" }, "plugins");
     }
-
-    /// <summary>A WLED failure means the controller is not reachable: an HTTP error without a status, or "not
-    /// reachable" from a connection that says the controller is unreachable (a command a newer one overtook is
-    /// not a failed rule while the connection is up).</summary>
-    bool WledIsUnreachable(Exception? error) => error switch
-    {
-        null => false,
-        WledUnavailableException unavailable => Wled?.StateOf(unavailable.Host) == WledConnectionState.Disconnected,
-        HttpRequestException { StatusCode: null } => true,
-        _ => false,
-    };
 
     static bool ObsUnreachable(Exception e) => e switch
     {

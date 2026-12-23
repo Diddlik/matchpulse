@@ -66,12 +66,18 @@ static class Program
         // The WLED plugin keeps its connections across the run; they close before the HttpClient below.
         var wled = new WledConnections(log, http);
         wled.Configure(config.Wled);
-        var dispatcher = new EventDispatcher(Sinks(config, http, wled: wled), log);
-        using var stop = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
-        GameWatcher.Run(() => config, dispatcher.Dispatch, log, stop.Token);
-        dispatcher.CompleteAsync().GetAwaiter().GetResult();
-        wled.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        try
+        {
+            var dispatcher = new EventDispatcher(Sinks(config, http, wled: wled), log);
+            using var stop = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+            GameWatcher.Run(() => config, dispatcher.Dispatch, log, stop.Token);
+            dispatcher.CompleteAsync().GetAwaiter().GetResult();
+        }
+        finally
+        {
+            wled.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(5));
+        }
         return 0;
     }
 

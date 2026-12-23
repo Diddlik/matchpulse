@@ -7,101 +7,6 @@ using Microsoft.Extensions.Logging;
 
 namespace MatchPulse;
 
-/// <summary>
-/// Keeps one <see cref="WledConnection"/> per controller address across settings saves and rebuilt Event Sinks:
-/// devices that share a normalized address (<see cref="WledHttpClient.BaseUrl"/>, case-insensitive) share the
-/// connection, addresses that stay keep their instance, and addresses that are gone or disabled are closed in
-/// the background, so a settings save never waits for a connection to wind down. An address that cannot be
-/// turned into a connection (an invalid host) is logged once and skipped, so the other devices still connect.
-/// The <see cref="HttpClient"/> stays the caller's and is never disposed here.
-/// </summary>
-public sealed class WledConnections(ILogger log, HttpClient http, WledConnectionOptions? options = null) : IAsyncDisposable
-{
-    readonly ILogger _log = log;
-    readonly HttpClient _http = http;
-    readonly WledConnectionOptions _options = options ?? new();
-    readonly Lock _lock = new();
-    readonly Dictionary<string, WledConnection> _connections = new(StringComparer.OrdinalIgnoreCase);
-    readonly HashSet<string> _invalidLogged = [];
-
-    /// <summary>Raised when a connection changed its state; carries the connection itself.</summary>
-    public event Action<WledConnection, WledConnectionState>? StateChanged;
-
-    /// <summary>Brings the connections in line with the settings and returns the connection for a device's
-    /// address (null when the plugin is off, the device has no address or its host is invalid).</summary>
-    public WledConnection? Configure(WledSettings settings)
-    {
-        var wanted = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // address -> the device's host
-        if (settings.Enabled)
-            foreach (var device in settings.Devices)
-                if (device.Host.Trim() != "" && TryAddress(device.Host, out var address)) wanted[address] = device.Host;
-        WledConnection? found = null;
-        List<WledConnection> removed = [];
-        lock (_lock)
-        {
-            removed = [.. _connections.Where(c => !wanted.ContainsKey(c.Key)).Select(c => c.Value)];
-            foreach (var connection in removed) _connections.Remove(connection.BaseUrl);
-            foreach (var (address, host) in wanted)
-            {
-                if (_connections.TryGetValue(address, out var existing)) found ??= existing;
-                else if (TryConnect(host, address, out var connection)) found ??= connection;
-            }
-        }
-        // Closing in the background: the caller does not wait for a connection to stop.
-        foreach (var connection in removed) _ = DisposeAsync(connection);
-        return found;
-    }
-
-    bool TryConnect(string host, string address, out WledConnection? connection)
-    {
-        connection = null;
-        try { _connections[address] = connection = new WledConnection(_http, host, _log, _options); }
-        catch (Exception e) when (e is UriFormatException or ArgumentException)
-        {
-            // An invalid host must not stop the other devices; one warning per address is enough.
-            if (_invalidLogged.Add(address.ToLowerInvariant()))
-                _log.LogWarning(e, "WLED host {Host} is not a valid address; the device is skipped", host);
-            return false;
-        }
-        var own = connection;
-        own.StateChanged += state => StateChanged?.Invoke(own, state);
-        return true;
-    }
-
-    /// <summary>The connection of a device address, or null when it has none.</summary>
-    public WledConnection? For(string host)
-    {
-        if (!TryAddress(host, out var address)) return null;
-        lock (_lock) return _connections.GetValueOrDefault(address);
-    }
-
-    /// <summary>The state of a device address, or null when it has no connection.</summary>
-    public WledConnectionState? StateOf(string host) => For(host)?.State;
-
-    static string Address(string host) => WledHttpClient.BaseUrl(host.Trim());
-
-    static bool TryAddress(string host, out string address)
-    {
-        address = "";
-        try { address = Address(host); return true; }
-        catch (Exception e) when (e is UriFormatException or ArgumentException) { return false; }
-    }
-
-    static async Task DisposeAsync(WledConnection connection)
-    {
-        try { await connection.DisposeAsync(); }
-        catch (Exception) { } // a connection reports its own errors; closing one never throws
-    }
-
-    /// <summary>Closes every connection, waiting for all of them; the HttpClient stays the caller's.</summary>
-    public async ValueTask DisposeAsync()
-    {
-        WledConnection[] all;
-        lock (_lock) { all = [.. _connections.Values]; _connections.Clear(); }
-        await Task.WhenAll([.. all.Select(DisposeAsync)]);
-    }
-}
-
 /// <summary>How far a <see cref="WledConnection"/> is with its controller.</summary>
 public enum WledConnectionState
 {
@@ -155,7 +60,8 @@ public sealed record WledConnectionOptions
     /// or the socket is aborted and the connection rebuilt.</summary>
     public TimeSpan ResponseTimeout { get; init; } = TimeSpan.FromSeconds(3);
 
-    /// <summary>Each single send attempt (the WebSocket one and the HTTP retry) may take this long.</summary>
+    /// <summary>Each single send attempt (the WebSocket one and the HTTP retry) and each read of <c>/json/state</c>
+    /// may take this long.</summary>
     public TimeSpan SendTimeout { get; init; } = TimeSpan.FromSeconds(2);
 
     /// <summary>Commands whose JSON is longer than this many UTF-8 bytes go over HTTP, because the WebSocket
@@ -165,10 +71,6 @@ public sealed record WledConnectionOptions
     /// <summary>A state message only fills the cache when it arrived this long after the last own command,
     /// so the answer to a command that just changed the state cannot be read as the state before it.</summary>
     public TimeSpan CacheLockout { get; init; } = TimeSpan.FromMilliseconds(500);
-
-    /// <summary>A read of <c>/json/state</c> may take this long; a device that does not answer within it is
-    /// treated as not reachable (the read throws <see cref="WledUnavailableException"/>).</summary>
-    public TimeSpan ReadTimeout { get; init; } = TimeSpan.FromSeconds(3);
 }
 
 /// <summary>
@@ -200,7 +102,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     readonly Uri _wsUri;
     readonly WledConnectionOptions _options;
     readonly CancellationTokenSource _stopping = new();
-    SemaphoreSlim? _sendGate = new(1, 1);
+    readonly SemaphoreSlim _sendGate = new(1, 1); // never disposed: avoids ObjectDisposedException racing with DisposeAsync
     readonly Random _jitter = new();
 
     // Everything below is guarded by _gateLock, so sends, the receive loop, the response timer and Dispose
@@ -209,6 +111,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     WledConnectionState _state = WledConnectionState.Connecting;
     ClientWebSocket? _socket;          // the running session's socket; null while no session runs
     CancellationTokenSource? _responseTimer;
+    readonly List<TaskCompletionSource<bool>> _wsAcks = []; // callers awaiting confirmation of a WebSocket command
     WledState? _cachedState;
     DateTimeOffset _cachedAt;
     DateTimeOffset _lastCommandAt = DateTimeOffset.MinValue;
@@ -217,9 +120,9 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     long _stateVersion;                // counts state messages seen over the WebSocket
     bool _errorLogged;                 // while the controller is not reachable, one warning is enough
     bool _disposed;
-    volatile bool _disposedReleasing;  // true while Dispose unwinds: waiters on the gate are released (see SendAsync)
+    volatile bool _closedByConfigure;
     volatile bool _inBackoff;          // true while the loop waits out a reconnect backoff; tests watch this
-    CancellationTokenSource? _earlyRetry; // cuts a running reconnect wait short once (see SetState)
+    CancellationTokenSource? _earlyRetry; // cuts a running reconnect wait short once (see FromUnreachable)
     readonly Task _loop; // the one and only background loop; started after every field it touches is assigned
 
     public WledConnection(HttpClient http, string host, ILogger log, WledConnectionOptions? options = null)
@@ -249,6 +152,11 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     /// <summary>True while the loop waits out a reconnect backoff; lets tests tell "waiting" from "about to wait".</summary>
     internal bool InBackoff => _inBackoff;
 
+    /// <summary>True when <see cref="WledConnections.Configure"/> closed this connection because the device was removed or disabled.</summary>
+    internal bool ClosedByConfigure => _closedByConfigure;
+
+    internal void MarkRemovedByConfigure() => _closedByConfigure = true;
+
     /// <summary>The normalized address of the controller, like the HTTP transport's key (<see cref="WledHttpClient.BaseUrl"/>).</summary>
     internal string BaseUrl => _baseUrl;
 
@@ -256,61 +164,93 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     /// changed the state.</summary>
     public event Action<WledConnectionState>? StateChanged;
 
-    /// <summary>True when the state is up: the WebSocket or, while it is down, HTTP.</summary>
-    bool Up => State is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp;
-
-    /// <summary>Releases the send gate repeatedly while a Dispose is unwinding, so commands still waiting on it
-    /// wake up and fail as not reachable. A sender that takes the gate in between will fail on its own, so the
-    /// releasing stops then.</summary>
-    Task ReleaseGateForWaitersAsync() => Task.Run(async () =>
+    /// <summary>Waits until the connection is up again (WebSocket or HTTP) or the token is canceled; throws
+    /// <see cref="WledUnavailableException"/> when the connection is disposed.</summary>
+    internal async Task WaitUntilUpAsync(CancellationToken cancellationToken)
     {
-        while (_disposedReleasing)
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnStateChanged(WledConnectionState next)
         {
-            try { _sendGate!.Release(); }
-            catch (SemaphoreFullException) { return; } // the gate is full again: no waiter left that needs a release
-            await Task.Delay(10);
+            if (next is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp)
+                tcs.TrySetResult();
         }
-    });
-
-    /// <summary>Waits until the connection is up again or the token is canceled; ends also when the connection is
-    /// disposed. Used by a flash whose restore failed, to try again after the reconnect.</summary>
-    public async Task WaitUntilUpAsync(CancellationToken cancellationToken)
-    {
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopping.Token);
-        while (true)
+        StateChanged += OnStateChanged;
+        try
         {
-            linked.Token.ThrowIfCancellationRequested();
-            if (Up) return;
-            await Task.Delay(50, linked.Token);
+            CancellationToken stopToken;
+            lock (_gateLock)
+            {
+                if (_disposed) throw new WledUnavailableException(_host);
+                if (_state is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp) return;
+                stopToken = _stopping.Token;
+            }
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopToken);
+            using var registration = linked.Token.Register(() => tcs.TrySetCanceled(linked.Token));
+            try
+            {
+                await tcs.Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new WledUnavailableException(_host);
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new WledUnavailableException(_host);
+            }
+        }
+        finally
+        {
+            StateChanged -= OnStateChanged;
         }
     }
 
     public async Task SendAsync(JsonObject state, CancellationToken cancellationToken)
     {
-        // Disconnected fails before waiting on the gate, so commands do not pile up behind a dead controller.
-        // The same holds after Dispose: commands still waiting on the gate are released and fail like these.
-        if (!Up) throw new WledUnavailableException(_host);
+        _ = await SendCoreAsync(state, cancellationToken, trackWsDelivery: false).ConfigureAwait(false);
+    }
+
+    /// <summary>Sends <paramref name="state"/> and, when it went over the WebSocket, waits until the controller
+    /// answers (or the socket drops / <see cref="WledConnectionOptions.ResponseTimeout"/> aborts it). Throws
+    /// <see cref="WledUnavailableException"/> if the socket failed before an answer arrived.</summary>
+    internal async Task SendWithDeliveryCheckAsync(JsonObject state, CancellationToken cancellationToken)
+    {
+        var ack = await SendCoreAsync(state, cancellationToken, trackWsDelivery: true).ConfigureAwait(false);
+        if (ack is not null && !await ack.Task.ConfigureAwait(false))
+            throw new WledUnavailableException(_host);
+    }
+
+    async Task<TaskCompletionSource<bool>?> SendCoreAsync(JsonObject state, CancellationToken cancellationToken, bool trackWsDelivery)
+    {
+        // Disconnected or disposed fails before waiting on the gate, so commands do not pile up behind a dead controller.
         int seq;
-        SemaphoreSlim gate;
+        CancellationToken stopToken;
         lock (_gateLock)
         {
-            if (_disposed) throw new WledUnavailableException(_host);
+            if (_disposed || _state == WledConnectionState.Disconnected) throw new WledUnavailableException(_host);
             seq = ++_commandSeq;
-            gate = _sendGate!;
-            // Dispose while this command waits on the gate: hand the gate on to the waiter at once, so the
-            // command fails as not reachable instead of running behind the connection's end.
-            if (_disposedReleasing) _ = ReleaseGateForWaitersAsync();
+            stopToken = _stopping.Token;
         }
-        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            using var gateWait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopToken);
+            await _sendGate.WaitAsync(gateWait.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new WledUnavailableException(_host);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new WledUnavailableException(_host);
+        }
         try
         {
             lock (_gateLock)
             {
-                // A Dispose in between ended the connection while the command waited on the gate.
-                if (_disposed) throw new WledUnavailableException(_host);
+                if (_disposed || _state == WledConnectionState.Disconnected) throw new WledUnavailableException(_host);
+                _lastCommandAt = DateTimeOffset.UtcNow; // from now on the cache counts as stale
             }
-            if (!Up) throw new WledUnavailableException(_host);
-            lock (_gateLock) _lastCommandAt = DateTimeOffset.UtcNow; // from now on the cache counts as stale
             string json = state.ToJsonString();
             if (Encoding.UTF8.GetByteCount(json) <= _options.MaxWebSocketMessageBytes)
             {
@@ -319,7 +259,8 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                 var reply = new JsonObject();
                 foreach (var (key, value) in state) if (key != "v") reply[key] = value is null ? null : value.DeepClone();
                 reply["v"] = true;
-                if (await SendOverWebSocketAsync(reply.ToJsonString(), seq)) return;
+                var (sent, ack) = await SendOverWebSocketAsync(reply.ToJsonString(), seq, trackWsDelivery).ConfigureAwait(false);
+                if (sent) return ack;
             }
             // A regular HTTP command runs serialized like every other one, also while newer commands wait behind
             // it; only the retry after a failed WebSocket send gives up on an overtaken command (that check sits
@@ -329,60 +270,55 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             sendDeadline.CancelAfter(_options.SendTimeout);
             try
             {
-                await _api.SendAsync(state, sendDeadline.Token);
+                await _api.SendAsync(state, sendDeadline.Token).ConfigureAwait(false);
                 ClearFailure();
+                return null;
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
                 // A send the caller itself canceled is the caller's decision, not a connection failure.
-                if (e is OperationCanceledException) LogFailure(new TimeoutException($"Sending the command to WLED {_host} over HTTP timed out after {_options.SendTimeout.TotalMilliseconds:0} ms."));
-                else LogFailure(e);
+                if (FromUnreachable(e, "Sending the command to") is { } unavailable) throw unavailable;
+                LogFailure(e);
                 throw;
             }
         }
         finally
         {
-            lock (_gateLock)
-            {
-                _commandDone++; // a read only caches an answer that overlaps no command
-                // A Dispose in between may already have released the gate for every waiting sender; releasing
-                // one that is already free again would exceed its count.
-                if (!_gateDisposed && gate.CurrentCount == 0) gate.Release();
-            }
+            lock (_gateLock) _commandDone++; // a read only caches an answer that overlaps no command
+            _sendGate.Release();
         }
     }
 
     public async Task<WledState?> ReadStateAsync(CancellationToken cancellationToken)
     {
-        if (!Up) throw new WledUnavailableException(_host);
-        lock (_gateLock) if (_disposed) throw new WledUnavailableException(_host);
         int seq;
         long version;
         int done;
         lock (_gateLock)
         {
+            if (_disposed || _state == WledConnectionState.Disconnected) throw new WledUnavailableException(_host);
             seq = _commandSeq;
             version = _stateVersion;
             done = _commandDone;
             // The cache counts only while the WebSocket is up, no command runs and its state message arrived
             // after the lockout that follows the last own command.
-            if (State == WledConnectionState.ConnectedWebSocket && _sendGate?.CurrentCount == 1
+            if (_state == WledConnectionState.ConnectedWebSocket && _sendGate.CurrentCount == 1
                 && _cachedState is not null && _cachedAt - _lastCommandAt >= _options.CacheLockout)
                 return _cachedState;
         }
-        // Its own limit: a device that does not answer within it is treated as not reachable, also when the
+        // Bounded by SendTimeout: a device that does not answer within it is treated as not reachable, also when the
         // caller waits without a token (a flash reads before it flashes).
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(_options.ReadTimeout);
+        deadline.CancelAfter(_options.SendTimeout);
         WledState? state;
-        try { state = await _api.ReadStateAsync(deadline.Token); }
+        try { state = await _api.ReadStateAsync(deadline.Token).ConfigureAwait(false); }
         catch (Exception e)
         {
-            // A cancel of the caller passes on as it is; a limit of the read or a failed HTTP request is the
-            // controller not answering.
+            // A cancel of the caller passes on as it is; a timeout or a failed HTTP request without a status code
+            // means the controller did not answer.
             if (cancellationToken.IsCancellationRequested) throw;
-            var unavailable = FromUnreachable(e);
-            if (unavailable is not null) throw unavailable;
+            if (FromUnreachable(e, "Reading the state from") is { } unavailable) throw unavailable;
+            LogFailure(e);
             throw;
         }
         ClearFailure();
@@ -392,7 +328,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             // still runs (the send gate is free), no newer state message arrived and no command waits for its
             // answer. Otherwise the answer may predate a command the read overlapped — also a long-running HTTP
             // POST — and caching it would keep a state from before that command.
-            if (!_disposed && _sendGate?.CurrentCount == 1 && _commandSeq == seq && _commandDone == done
+            if (!_disposed && _sendGate.CurrentCount == 1 && _commandSeq == seq && _commandDone == done
                 && _stateVersion == version && _responseTimer is null && state is not null)
             {
                 _cachedState = state;
@@ -406,18 +342,36 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     /// that failed is not a connection problem); a timeout or an error without a status code means the
     /// controller did not answer at all — it throws <see cref="WledUnavailableException"/> with the cause and
     /// drops the connection straight to <see cref="WledConnectionState.Disconnected"/> when the WebSocket is
-    /// not up, so the next command fails at once instead of hitting its own timeout. Null for anything else.</summary>
-    WledUnavailableException? FromUnreachable(Exception e)
+    /// not up, shortening a running backoff wait once so the loop retries promptly. Null for anything else.</summary>
+    WledUnavailableException? FromUnreachable(Exception e, string operation)
     {
         if (e is HttpRequestException { StatusCode: not null }) return null;
         if (e is not (HttpRequestException or OperationCanceledException or TaskCanceledException or IOException or SocketException or WebSocketException)) return null;
-        var timedOut = e is OperationCanceledException or TaskCanceledException;
-        LogFailure(timedOut ? new TimeoutException($"WLED {_host} did not answer within {_options.ReadTimeout.TotalMilliseconds:0} ms.") : e);
-        var unavailable = new WledUnavailableException(_host, e);
-        if (State is WledConnectionState.ConnectedWebSocket or WledConnectionState.Connecting) return unavailable; // there the connection loop owns the state and probes HTTP itself
-        SetState(WledConnectionState.Disconnected);
-        _earlyRetry?.Cancel(); // the loop may start its next attempt now, without waiting out the backoff
-        return unavailable;
+        var cause = e is OperationCanceledException
+            ? new TimeoutException($"{operation} WLED {_host} over HTTP timed out after {_options.SendTimeout.TotalMilliseconds:0} ms.", e)
+            : e;
+        LogFailure(cause);
+        bool switched = false;
+        CancellationTokenSource? retry = null;
+        lock (_gateLock)
+        {
+            if (!_disposed && _state != WledConnectionState.ConnectedWebSocket)
+            {
+                if (_state != WledConnectionState.Disconnected)
+                {
+                    var previous = _state;
+                    _state = WledConnectionState.Disconnected;
+                    switched = true;
+                    _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, previous, WledConnectionState.Disconnected);
+                }
+                retry = _earlyRetry;
+                _earlyRetry = null; // shorten the current backoff wait at most once
+            }
+        }
+        if (switched) StateChanged?.Invoke(WledConnectionState.Disconnected);
+        try { retry?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        return new WledUnavailableException(_host, cause);
     }
 
     /// <summary>A command or a read went through: the next failure is logged again (after a controller came back,
@@ -427,27 +381,40 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         lock (_gateLock) _errorLogged = false;
     }
 
-    /// <summary>Sends one command over the current socket; false when there is none or the send fails.</summary>
-    async Task<bool> SendOverWebSocketAsync(string json, int seq)
+    /// <summary>Sends one command over the current socket; returns (false, null) when there is none or the send fails.</summary>
+    async Task<(bool Sent, TaskCompletionSource<bool>? Ack)> SendOverWebSocketAsync(string json, int seq, bool trackWsDelivery)
     {
         ClientWebSocket? socket;
-        lock (_gateLock) socket = _state == WledConnectionState.ConnectedWebSocket && !_disposed ? _socket : null;
-        if (socket is null) return false;
+        TaskCompletionSource<bool>? ack = null;
+        lock (_gateLock)
+        {
+            if (_state != WledConnectionState.ConnectedWebSocket || _disposed || _socket is null) return (false, null);
+            socket = _socket;
+            if (trackWsDelivery)
+            {
+                ack = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _wsAcks.Add(ack);
+            }
+            ArmResponseTimer(socket);
+        }
         try
         {
-            ArmResponseTimer(socket);
             // The caller's token must not reach ClientWebSocket.SendAsync: canceling there would destroy the socket.
             using var sendDeadline = new CancellationTokenSource();
             sendDeadline.CancelAfter(_options.SendTimeout);
-            await socket.SendAsync(Encoding.UTF8.GetBytes(json), WebSocketMessageType.Text, true, sendDeadline.Token);
-            return true;
+            await socket.SendAsync(Encoding.UTF8.GetBytes(json), WebSocketMessageType.Text, true, sendDeadline.Token).ConfigureAwait(false);
+            return (true, ack);
         }
         catch (Exception e)
         {
             LogFailure(e);
             // A newer command meanwhile overtook this one; its result matters, not this send.
-            lock (_gateLock) if (_disposed || _commandSeq != seq) throw new WledUnavailableException(_host);
-            return false;
+            lock (_gateLock)
+            {
+                if (ack is not null) _wsAcks.Remove(ack);
+                if (_disposed || _commandSeq != seq) throw new WledUnavailableException(_host, e);
+            }
+            return (false, null);
         }
     }
 
@@ -460,7 +427,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             DateTimeOffset? connectedAt;
             try
             {
-                connectedAt = await RunSessionAsync();
+                connectedAt = await RunSessionAsync().ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
             {
@@ -479,16 +446,31 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             if (connectedAt is { } at && DateTimeOffset.UtcNow - at >= _options.StableConnectionTime)
                 backoff = _options.InitialBackoff;
             // Probe HTTP before the next attempt: the connection keeps working over HTTP, or counts as disconnected.
-            SetState(await ProbeAsync() ? WledConnectionState.ConnectedHttp : WledConnectionState.Disconnected);
+            SetState(await ProbeAsync().ConfigureAwait(false) ? WledConnectionState.ConnectedHttp : WledConnectionState.Disconnected);
             if (_disposed || _stopping.IsCancellationRequested) break;
             var wait = ComputeBackoffWait(backoff, _options.BackoffJitter, _jitter.NextDouble(), _options.MaxBackoff);
-            _inBackoff = true; // Dispose must be able to end the wait; tests watch for it
-            var retry = _earlyRetry = new CancellationTokenSource();
-            using var waitDeadline = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token, retry.Token);
-            try { await Task.Delay(wait, waitDeadline.Token); }
+            var retry = new CancellationTokenSource();
+            lock (_gateLock)
+            {
+                _inBackoff = true; // Dispose must be able to end the wait; tests watch for it
+                _earlyRetry = retry;
+            }
+            try
+            {
+                using var waitDeadline = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token, retry.Token);
+                await Task.Delay(wait, waitDeadline.Token).ConfigureAwait(false);
+            }
             catch (OperationCanceledException) when (_stopping.IsCancellationRequested) { break; }
-            // Otherwise the retry came early (a command found the controller not reachable): the attempt follows now.
-            finally { _inBackoff = false; retry.Dispose(); if (ReferenceEquals(_earlyRetry, retry)) _earlyRetry = null; }
+            catch (OperationCanceledException) { } // early retry triggered by unreachable HTTP call; keep backoff level
+            finally
+            {
+                lock (_gateLock)
+                {
+                    _inBackoff = false;
+                    if (ReferenceEquals(_earlyRetry, retry)) _earlyRetry = null;
+                }
+                retry.Dispose();
+            }
             backoff = TimeSpan.FromMilliseconds(Math.Min(backoff.TotalMilliseconds * 2, _options.MaxBackoff.TotalMilliseconds));
         }
     }
@@ -523,13 +505,17 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             deadline.CancelAfter(_options.ConnectTimeout);
             // Aborting ends a blocked receive at once; the token alone would not reach a receive in progress.
             using var connectGuard = deadline.Token.Register(() => socket.Abort());
-            await socket.ConnectAsync(_wsUri, deadline.Token);
-            await socket.SendAsync(Encoding.UTF8.GetBytes("""{"v":true}"""), WebSocketMessageType.Text, true, deadline.Token);
+            await socket.ConnectAsync(_wsUri, deadline.Token).ConfigureAwait(false);
+            await socket.SendAsync(Encoding.UTF8.GetBytes("""{"v":true}"""), WebSocketMessageType.Text, true, deadline.Token).ConfigureAwait(false);
             while (true)
             {
                 if (connectedAt is null) deadline.Token.ThrowIfCancellationRequested(); // no state within the connect limit
-                var node = await ReceiveMessageAsync(socket);
-                StopResponseTimer(); // any message counts as the answer a command waits for
+                var node = await ReceiveMessageAsync(socket).ConfigureAwait(false);
+                lock (_gateLock)
+                {
+                    StopResponseTimer(); // any message counts as the answer a command waits for
+                    CompleteWsAcks(true);
+                }
                 if (node is JsonObject { } obj && obj["state"] is JsonObject)
                 {
                     CacheState(node);
@@ -549,11 +535,21 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         }
         finally
         {
+            bool reconnecting = false;
             lock (_gateLock)
             {
                 _socket = null;
                 StopResponseTimer();
+                // Transition out of ConnectedWebSocket BEFORE releasing waiters so they never observe a stale state.
+                if (connectedAt is not null && !_disposed && !_stopping.IsCancellationRequested && _state == WledConnectionState.ConnectedWebSocket)
+                {
+                    _state = WledConnectionState.Reconnecting;
+                    reconnecting = true;
+                    _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, WledConnectionState.ConnectedWebSocket, WledConnectionState.Reconnecting);
+                }
+                CompleteWsAcks(false);
             }
+            if (reconnecting) StateChanged?.Invoke(WledConnectionState.Reconnecting);
             socket.Dispose();
         }
         return connectedAt;
@@ -567,13 +563,13 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         using var message = new MemoryStream();
         while (true)
         {
-            var result = await socket.ReceiveAsync(buffer, _stopping.Token);
+            var result = await socket.ReceiveAsync(buffer, _stopping.Token).ConfigureAwait(false);
             if (result.MessageType == WebSocketMessageType.Close)
                 throw new IOException($"WLED closed the WebSocket ({socket.CloseStatus}).");
             if (result.MessageType == WebSocketMessageType.Binary)
             {
                 // A binary message is dropped whole, at its own fragment boundary, never parsed half-built.
-                while (!result.EndOfMessage) result = await socket.ReceiveAsync(buffer, _stopping.Token);
+                while (!result.EndOfMessage) result = await socket.ReceiveAsync(buffer, _stopping.Token).ConfigureAwait(false);
                 continue;
             }
             message.Write(buffer, 0, result.Count);
@@ -594,31 +590,37 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         }
     }
 
-    /// <summary>Starts the answer timer for a command; any received message stops it, expiry aborts the socket.</summary>
+    /// <summary>Starts the answer timer for a command; any received message stops it, expiry aborts the socket.
+    /// Must be called under <see cref="_gateLock"/>.</summary>
     void ArmResponseTimer(ClientWebSocket socket)
     {
-        lock (_gateLock)
-        {
-            // The deadline of the oldest pending command stands: further commands must not push it back, or a
-            // stream of commands to a silent controller would keep a dead socket alive forever.
-            if (_responseTimer is not null) return;
-            var timer = new CancellationTokenSource();
-            _responseTimer = timer;
-            _ = WaitAndAbortAsync(timer, socket);
-        }
+        // The deadline of the oldest pending command stands: further commands must not push it back, or a
+        // stream of commands to a silent controller would keep a dead socket alive forever.
+        if (_responseTimer is not null) return;
+        var timer = new CancellationTokenSource();
+        _responseTimer = timer;
+        _ = WaitAndAbortAsync(timer, socket);
     }
 
+    /// <summary>Must be called under <see cref="_gateLock"/>.</summary>
     void StopResponseTimer()
     {
         _responseTimer?.Cancel();
         _responseTimer = null;
     }
 
+    /// <summary>Must be called under <see cref="_gateLock"/>.</summary>
+    void CompleteWsAcks(bool delivered)
+    {
+        foreach (var ack in _wsAcks) ack.TrySetResult(delivered);
+        _wsAcks.Clear();
+    }
+
     async Task WaitAndAbortAsync(CancellationTokenSource timer, ClientWebSocket socket)
     {
         try
         {
-            await Task.Delay(_options.ResponseTimeout, timer.Token);
+            await Task.Delay(_options.ResponseTimeout, timer.Token).ConfigureAwait(false);
             lock (_gateLock) if (ReferenceEquals(_responseTimer, timer)) socket.Abort(); // no answer came: rebuild the connection
         }
         catch (OperationCanceledException)
@@ -633,7 +635,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
             timeout.CancelAfter(_options.ResponseTimeout);
-            _ = await _api.ReadInfoAsync(timeout.Token);
+            _ = await _api.ReadInfoAsync(timeout.Token).ConfigureAwait(false);
             return true;
         }
         catch (Exception) { return false; } // the probe only decides the state; its error is not the connection error
@@ -644,9 +646,11 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         bool changed;
         lock (_gateLock)
         {
-            if (_state == next) return;
+            if (_disposed || _state == next) return;
             var previous = _state;
             _state = next;
+            if (next is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp)
+                _errorLogged = false;
             changed = true;
             _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, previous, next);
         }
@@ -655,8 +659,8 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     }
 
     /// <summary>Logs a failure; while the controller is not reachable one warning is enough, whatever text the
-    /// failures carry (they alternate between timeouts and socket errors). After a command or read went through
-    /// (<see cref="ClearFailure"/>) the next failure is logged again.</summary>
+    /// failures carry (they alternate between timeouts and socket errors). After a connection comes back or a
+    /// command or read succeeds (<see cref="ClearFailure"/>) the next failure is logged again.</summary>
     void LogFailure(Exception error)
     {
         lock (_gateLock)
@@ -667,25 +671,19 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         }
     }
 
-    bool _gateDisposed;
-
     public async ValueTask DisposeAsync()
     {
         lock (_gateLock)
         {
             if (_disposed) return;
             _disposed = true;
-            _disposedReleasing = true; // SendAsync wakes the commands waiting on the gate while Dispose unwinds
-            _responseTimer?.Cancel();
-            _responseTimer = null;
+            StopResponseTimer();
             _socket?.Abort(); // ends the connect, the handshake send and the receive loop at once
+            CompleteWsAcks(false);
         }
         _stopping.Cancel();
-        try { await _loop; }
+        try { await _loop.ConfigureAwait(false); }
         catch (Exception) { } // the loop reports its own errors; Dispose never throws
-        _disposedReleasing = false;
-        // Commands still waiting on the gate were released while disposing and fail as not reachable; the
-        // senders that already left the gate release it themselves (see SendAsync), so it is never disposed here.
         _stopping.Dispose();
     }
 }

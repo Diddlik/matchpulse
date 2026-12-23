@@ -487,22 +487,91 @@ public sealed class WledConnectionTests
     [Fact]
     public async Task The_read_limit_makes_a_silent_device_not_reachable()
     {
-        // The device answers no HTTP request at all (the port stays bound, like an outage): the read must end
-        // as "not reachable" on its own limit, not on the caller's.
-        using var fake = new FakeWled();
+        // The device accepts HTTP but does not answer /json/state within SendTimeout: the read fails as
+        // WledUnavailableException and a caller cancellation still propagates as OperationCanceledException.
+        using var fake = new FakeWled { WebSocketEnabled = false, HttpGetDelay = TimeSpan.FromSeconds(5) };
         using var http = new HttpClient();
         var log = new LogCollector();
         await using var connection = new WledConnection(http, fake.Host, log,
-            Fast() with { ReadTimeout = TimeSpan.FromMilliseconds(200) });
+            Fast() with { SendTimeout = TimeSpan.FromMilliseconds(200) });
+        await Until(() => connection.State == WledConnectionState.ConnectedHttp);
+
+        // Caller cancellation propagates unchanged.
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connection.ReadStateAsync(cts.Token));
+
+        // Connection timeout becomes WledUnavailableException and switches immediately to Disconnected.
+        var ex = await Assert.ThrowsAsync<WledUnavailableException>(() => connection.ReadStateAsync(default));
+        Assert.IsType<TimeoutException>(ex.InnerException);
+        Assert.Equal(WledConnectionState.Disconnected, connection.State);
+        Assert.Contains(log.Lines, l => l.Level == LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task HTTP_send_timeout_switches_to_Disconnected_and_subsequent_commands_fail_immediately()
+    {
+        using var fake = new FakeWled { WebSocketEnabled = false, HttpPostDelay = TimeSpan.FromSeconds(5) };
+        using var http = new HttpClient();
+        var log = new LogCollector();
+        await using var connection = new WledConnection(http, fake.Host, log,
+            Fast() with { InitialBackoff = TimeSpan.FromSeconds(30), MaxBackoff = TimeSpan.FromSeconds(30), SendTimeout = TimeSpan.FromMilliseconds(200) });
+        await Until(() => connection.State == WledConnectionState.ConnectedHttp);
+
+        var attemptsBefore = fake.WsAttempts;
+        var first = await Assert.ThrowsAsync<WledUnavailableException>(() => connection.SendAsync(new JsonObject { ["on"] = true }, default));
+        Assert.IsType<TimeoutException>(first.InnerException);
+        Assert.Equal(WledConnectionState.Disconnected, connection.State);
+
+        // Subsequent commands fail immediately instead of waiting for SendTimeout.
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < 5; i++)
+            await Assert.ThrowsAsync<WledUnavailableException>(() => connection.SendAsync(new JsonObject { ["on"] = true }, default));
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(150), $"Expected immediate failure, took {sw.Elapsed}.");
+
+        // Early retry runs without waiting 30s.
+        await Until(() => fake.WsAttempts > attemptsBefore);
+    }
+
+    [Fact]
+    public async Task HTTP_status_error_is_preserved_and_does_not_disconnect()
+    {
+        using var fake = new FakeWled { WebSocketEnabled = false, HttpPostStatus = System.Net.HttpStatusCode.BadRequest };
+        using var http = new HttpClient();
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(), Fast());
+        await Until(() => connection.State == WledConnectionState.ConnectedHttp);
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => connection.SendAsync(new JsonObject { ["on"] = true }, default));
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, ex.StatusCode);
+        Assert.Equal(WledConnectionState.ConnectedHttp, connection.State);
+    }
+
+    [Fact]
+    public async Task Alternating_failures_log_once_per_outage_and_reset_after_reconnect()
+    {
+        using var fake = new FakeWled { Outage = true };
+        using var http = new HttpClient();
+        var log = new LogCollector();
+        await using var connection = new WledConnection(http, fake.Host, log, Fast());
+
+        await Until(() => connection.State == WledConnectionState.Disconnected);
+        await Until(() => fake.WsAttempts >= 3);
+        int warningsFirstOutage;
+        lock (log.Lines) warningsFirstOutage = log.Lines.Count(l => l.Level == LogLevel.Warning);
+        Assert.Equal(1, warningsFirstOutage);
+
+        // Recover: warning limit resets on reconnect.
+        fake.Outage = false;
         await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
 
-        // Until the connection notices, reads still run over the bound port and get their (delayed) answer;
-        // once it is down, a read fails at once as not reachable.
-        fake.Outage = true; // the WebSocket dies and HTTP stops answering too
+        // A second outage logs one warning again.
+        fake.Outage = true;
         fake.DropConnections();
         await Until(() => connection.State == WledConnectionState.Disconnected);
-        await Assert.ThrowsAsync<WledUnavailableException>(() => connection.ReadStateAsync(default));
-        Assert.Contains(log.Lines, l => l.Level == LogLevel.Warning);
+        await Until(() => fake.WsAttempts >= 5);
+        int warningsSecondOutage;
+        lock (log.Lines) warningsSecondOutage = log.Lines.Count(l => l.Level == LogLevel.Warning);
+        Assert.Equal(2, warningsSecondOutage);
     }
 
     // ---------- the manager of the kept connections ----------
@@ -522,17 +591,19 @@ public sealed class WledConnectionTests
             new WledDevice("d1", "Desk", fake.Host),
             new WledDevice("d2", "Living", $"http://{fake.Host.ToUpperInvariant()}/"), // the same address in another spelling
         ]);
-        var first = connections.Configure(settings);
-        var second = connections.Configure(settings);
+        connections.Configure(settings);
+        var first = connections.For(fake.Host);
+        connections.Configure(settings);
+        var second = connections.For(fake.Host);
         Assert.NotNull(first);
         Assert.Same(first, second);
-        Assert.Same(first, connections.For(fake.Host));
         Assert.Same(first, connections.For($"HTTP://{fake.Host}/json"));
         await Until(() => first!.State == WledConnectionState.ConnectedWebSocket);
         Assert.Equal(1, fake.WsAttempts); // one connection, so one connect attempt
 
         // Configuring again with the same addresses keeps the instance: no new connection, no new attempt.
-        Assert.Same(first, connections.Configure(settings));
+        connections.Configure(settings);
+        Assert.Same(first, connections.For(fake.Host));
         Assert.Equal(1, fake.WsAttempts);
         Assert.Equal(WledConnectionState.ConnectedWebSocket, connections.StateOf(fake.Host));
     }
@@ -544,24 +615,48 @@ public sealed class WledConnectionTests
         using var http = new HttpClient();
         await using var connections = new WledConnections(new LogCollector(), http, Fast());
 
-        var connection = connections.Configure(Settings((fake.Host, true)));
+        connections.Configure(Settings((fake.Host, true)));
+        var connection = connections.For(fake.Host);
         Assert.NotNull(connection);
         await Until(() => connection!.State == WledConnectionState.ConnectedWebSocket);
 
         // Configure returns at once even while the connection is still closing in the background.
         var start = DateTime.UtcNow;
-        Assert.Null(connections.Configure(new WledSettings(true, [])));
+        connections.Configure(new WledSettings(true, []));
         Assert.True(DateTime.UtcNow - start < TimeSpan.FromSeconds(5), "Configure waited for the closing connection.");
         Assert.Null(connections.For(fake.Host));
-        await DisposeWithLimit(connection!); // the background close had ended by now
+        Assert.True(connection!.ClosedByConfigure);
+        await DisposeWithLimit(connection);
         await Assert.ThrowsAsync<WledUnavailableException>(() => connection.SendAsync(new JsonObject { ["on"] = true }, default));
 
         // Disabled: no connections at all.
-        connection = connections.Configure(Settings((fake.Host, true)));
+        connections.Configure(Settings((fake.Host, true)));
+        connection = connections.For(fake.Host);
         Assert.NotNull(connection);
-        Assert.Null(connections.Configure(new WledSettings(false, [new WledDevice("d1", "Desk", fake.Host)])));
+        connections.Configure(new WledSettings(false, [new WledDevice("d1", "Desk", fake.Host)]));
         Assert.Null(connections.For(fake.Host));
-        await DisposeWithLimit(connection!);
+        Assert.True(connection!.ClosedByConfigure);
+        await DisposeWithLimit(connection);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_waits_for_background_closes_started_by_Configure()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        var connections = new WledConnections(new LogCollector(), http, Fast());
+
+        connections.Configure(Settings((fake.Host, true)));
+        var connection = connections.For(fake.Host);
+        Assert.NotNull(connection);
+        await Until(() => connection!.State == WledConnectionState.ConnectedWebSocket);
+
+        connections.Configure(new WledSettings(true, []));
+        Assert.Null(connections.For(fake.Host));
+        await DisposeWithLimit(connections);
+
+        // After DisposeAsync returns, the background-closed connection must already reject commands.
+        await Assert.ThrowsAsync<WledUnavailableException>(() => connection!.SendAsync(new JsonObject { ["on"] = true }, default));
     }
 
     [Fact]
@@ -573,11 +668,11 @@ public sealed class WledConnectionTests
         await using var connections = new WledConnections(log, http, Fast());
 
         // "not a host" normalizes to an address no Uri accepts.
-        Assert.NotNull(connections.Configure(new WledSettings(true,
+        connections.Configure(new WledSettings(true,
         [
             new WledDevice("bad", "Broken", "not a host"),
             new WledDevice("good", "Desk", fake.Host),
-        ])));
+        ]));
         Assert.NotNull(connections.For(fake.Host));
         Assert.Null(connections.For("not a host"));
         await WledTestHelpers.Until(() => { lock (log.Lines) return log.Lines.Any(l => l.Level == LogLevel.Warning && l.Message.Contains("not a valid address")); });

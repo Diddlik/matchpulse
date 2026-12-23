@@ -67,6 +67,12 @@ sealed class FakeWled : IDisposable
     /// traffic (like an HTTP read) happens in between; the request itself is recorded immediately.</summary>
     public TimeSpan HttpPostDelay { get; set; }
 
+    /// <summary>Delays the answer to <c>GET /json/state</c> by this long, after incrementing <see cref="StateReads"/>.</summary>
+    public TimeSpan HttpGetDelay { get; set; }
+
+    /// <summary>When set, <c>POST /json/state</c> answers with this HTTP status instead of 200 OK.</summary>
+    public HttpStatusCode? HttpPostStatus { get; set; }
+
     /// <summary>When set, the state the controller switches to when the delayed POST answer finally arrives,
     /// like a device applying a command slowly.</summary>
     public JsonObject? StateAfterPost { get; set; }
@@ -183,9 +189,19 @@ sealed class FakeWled : IDisposable
     {
         string answer;
         if (method == "GET" && path == "/json/info") { InfoReads++; answer = "{\"name\":\"Fake\",\"ver\":\"test\"}"; }
-        else if (method == "GET" && path == "/json/state") { lock (Commands) StateReads++; answer = FullState().ToJsonString(); }
+        else if (method == "GET" && path == "/json/state")
+        {
+            lock (Commands) StateReads++;
+            if (HttpGetDelay > TimeSpan.Zero) await Task.Delay(HttpGetDelay);
+            answer = FullState().ToJsonString();
+        }
         else if (method == "POST" && path == "/json/state")
         {
+            if (HttpPostStatus is { } status)
+            {
+                await WriteAsync(stream, $"HTTP/1.1 {(int)status} {status}\r\nContent-Type: application/json\r\nConnection: close\r\n", """{"error":"bad request"}""");
+                return;
+            }
             if (JsonNode.Parse(body) is JsonObject command) lock (Commands) Commands.Add(("http", command));
             if (HttpPostDelay > TimeSpan.Zero) await Task.Delay(HttpPostDelay);
             if (StateAfterPost is { } applied) State = (JsonObject)applied.DeepClone()!;

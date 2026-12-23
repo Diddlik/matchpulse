@@ -53,7 +53,6 @@ sealed class TrayApp : ApplicationContext
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _wled = new WledConnections(log, _http);
         _hub = new UiHub(() => Config, Apply, c => Program.Sinks(c, _http, wled: _wled), Path.GetDirectoryName(configPath)!) { Wled = _wled };
-        _hub.TrackWledConnections(_wled); // the hub's WLED status follows the connection states from here on
         _hub.WindowRequested += page => _ui.Post(_ => ShowLiveWindow(), null);
         _hub.Monitors = Monitors;
         _hub.MatchNotePreview += open => _ui.Post(_ => ShowNotePreview(open), null);
@@ -532,7 +531,7 @@ sealed class TrayApp : ApplicationContext
         _overlay.Dispose();
         // On a worker thread with a limit: closing a connection waits for its loop, and waiting on the UI thread
         // directly could deadlock until the limit runs out.
-        Task.Run(_wled.DisposeAsync).Wait(TimeSpan.FromSeconds(5));
+        Task.Run(() => _wled.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(5));
         _http.Dispose();
         _download.Dispose();
         base.ExitThreadCore();
