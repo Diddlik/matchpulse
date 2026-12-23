@@ -122,14 +122,14 @@ public sealed class WledSink : IEventSink
         }
         int flash;
         int sentAfterFlash;
-        int outageAtFlash;
+        int lossAtFlash;
         try
         {
             // Save the state only when no flash is running, so back-to-back kills restore what was there before the first.
             WledState? savedState = null;
             if (save)
                 savedState = await transport.ReadStateAsync(cancellationToken).ConfigureAwait(false);
-            outageAtFlash = transport is WledConnection c ? c.OutageGeneration : 0;
+            lossAtFlash = transport is WledConnection c ? c.ConnectionLossGeneration : 0;
             await transport.SendAsync(Solid(rule.Color, rule.Effect), cancellationToken).ConfigureAwait(false);
             // Claim ownership only after the flash actually went out: a failed send must never replace a running
             // flash's restore or schedule an unchecked restore of its own.
@@ -153,10 +153,10 @@ public sealed class WledSink : IEventSink
             }
             settled?.TrySetResult();
         }
-        _ = Task.Run(() => RestoreAfterDelayAsync(slot, flash, rule, sentAfterFlash, outageAtFlash));
+        _ = Task.Run(() => RestoreAfterDelayAsync(slot, flash, rule, sentAfterFlash, lossAtFlash));
     }
 
-    async Task RestoreAfterDelayAsync(Flashing slot, int flash, WledRule rule, int sentBefore, int outageAtFlash)
+    async Task RestoreAfterDelayAsync(Flashing slot, int flash, WledRule rule, int sentBefore, int lossAtFlash)
     {
         await Task.Delay(TimeSpan.FromSeconds(rule.DurationSeconds)).ConfigureAwait(false);
         await WaitForInFlightFlashesAsync(slot).ConfigureAwait(false);
@@ -169,10 +169,10 @@ public sealed class WledSink : IEventSink
         }
         if (restore is null) return;
         var body = Restorable(restore);
-        // An outage happened and already recovered before the timer ran out: check that the device still shows
-        // this flash instead of restoring blindly.
-        if (transport is WledConnection conn && conn.OutageGeneration != outageAtFlash
-            && conn.State is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp)
+        // A connection loss (including a WebSocket drop with direct HTTP fallback) happened before the timer ran
+        // out: check that the device still shows this flash instead of restoring blindly.
+        if (transport is WledConnection conn && conn.ConnectionLossGeneration != lossAtFlash
+            && conn.State != WledConnectionState.Disconnected)
         {
             await RetryRestoreAsync(conn, slot, flash, rule, body, sentBefore).ConfigureAwait(false);
             return;
@@ -180,7 +180,7 @@ public sealed class WledSink : IEventSink
         try
         {
             if (transport is WledConnection connection)
-                await connection.SendWithDeliveryCheckAsync(body, CancellationToken.None).ConfigureAwait(false);
+                await connection.SendWithDeliveryCheckAsync(body, lossAtFlash, CancellationToken.None).ConfigureAwait(false);
             else
                 await transport.SendAsync(body, CancellationToken.None).ConfigureAwait(false);
             lock (slot) if (flash == slot.Latest && slot.Sent == sentBefore) slot.Restore = null;

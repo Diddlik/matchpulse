@@ -513,6 +513,125 @@ public sealed class WledIntegrationTests
         Assert.Equal(2, fake.Commands.Count); // flash and "off" only; no old restore
         Assert.Equal(false, (bool?)fake.Commands[1].Body["on"]);
     }
+
+    /// <summary>When the WebSocket drops and falls back directly to HTTP with a different light state (never
+    /// reporting Disconnected), no restore is sent and the saved state is cleared.</summary>
+    [Fact]
+    public async Task No_restore_is_sent_after_WebSocket_fallback_to_HTTP_when_device_state_changed()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var device = new WledDevice("d1", "d1", fake.Host, [new WledRule("r1", "kill", "flash", "#00FF00", "strobe", 0.6)]);
+        connections.Configure(Settings(device));
+        var connection = connections.For(fake.Host);
+        Assert.NotNull(connection);
+        var states = new List<WledConnectionState>();
+        connection!.StateChanged += s => { lock (states) states.Add(s); };
+        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        var later = new List<Exception?>();
+        var sink = new WledSink(connection, connection.BaseUrl, device, (_, e) => later.Add(e), http);
+
+        await sink.SendAsync(Kill(1), default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 1);
+        var readsBefore = fake.StateReads;
+
+        // WebSocket drops directly to HTTP with a different light state before the flash timer expires.
+        fake.WebSocketEnabled = false;
+        fake.State = new JsonObject { ["on"] = true, ["bri"] = 42 };
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedHttp);
+
+        await WledTestHelpers.Until(() => fake.StateReads > readsBefore);
+        await Task.Delay(200);
+
+        lock (states) Assert.DoesNotContain(WledConnectionState.Disconnected, states);
+        Assert.Single(fake.Commands); // flash only; no restore sent
+
+        // slot.Restore was cleared: a subsequent flash reads and restores the new state (42).
+        await sink.RunAsync(device.Rules[0], default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 3);
+        Assert.Equal(42, (int?)fake.Commands.Last().Body["bri"]);
+    }
+
+    /// <summary>When the WebSocket drops and falls back directly to HTTP while the controller still shows the
+    /// flash (never reporting Disconnected), the saved state is restored once over HTTP.</summary>
+    [Fact]
+    public async Task A_restore_after_WebSocket_fallback_to_HTTP_is_sent_once_when_device_still_shows_the_flash()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var device = new WledDevice("d1", "d1", fake.Host, [new WledRule("r1", "kill", "flash", "#00FF00", "strobe", 0.6)]);
+        connections.Configure(Settings(device));
+        var connection = connections.For(fake.Host);
+        Assert.NotNull(connection);
+        var states = new List<WledConnectionState>();
+        connection!.StateChanged += s => { lock (states) states.Add(s); };
+        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        var later = new List<Exception?>();
+        var sink = new WledSink(connection, connection.BaseUrl, device, (_, e) => later.Add(e), http);
+
+        await sink.SendAsync(Kill(1), default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 1);
+
+        // WebSocket drops directly to HTTP while the controller still shows the flash state.
+        fake.State = FlashState();
+        fake.WebSocketEnabled = false;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedHttp);
+
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 2 && later.Count >= 1);
+        await Task.Delay(200);
+
+        lock (states) Assert.DoesNotContain(WledConnectionState.Disconnected, states);
+        Assert.Equal(2, fake.Commands.Count);
+        Assert.Equal("http", fake.Commands[1].Via);
+        Assert.Equal(128, (int?)fake.Commands[1].Body["bri"]);
+        Assert.Null(Assert.Single(later));
+    }
+
+    /// <summary>When the WebSocket drops and falls back directly to HTTP and a newer command succeeds before
+    /// the flash timer expires, no old restore is sent.</summary>
+    [Fact]
+    public async Task No_restore_is_sent_after_WebSocket_fallback_to_HTTP_when_a_newer_command_succeeded()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var device = new WledDevice("d1", "d1", fake.Host,
+        [
+            new WledRule("r1", "kill", "flash", "#00FF00", "strobe", 0.6),
+            new WledRule("r2", "death", "off"),
+        ]);
+        connections.Configure(Settings(device));
+        var connection = connections.For(fake.Host);
+        Assert.NotNull(connection);
+        var states = new List<WledConnectionState>();
+        connection!.StateChanged += s => { lock (states) states.Add(s); };
+        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        var later = new List<Exception?>();
+        var sink = new WledSink(connection, connection.BaseUrl, device, (_, e) => later.Add(e), http);
+
+        await sink.SendAsync(Kill(1), default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 1);
+
+        // WebSocket drops directly to HTTP while the controller still shows the flash state.
+        fake.State = FlashState();
+        fake.WebSocketEnabled = false;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedHttp);
+
+        await sink.RunAsync(device.Rules[1], default);
+        await Task.Delay(800);
+
+        lock (states) Assert.DoesNotContain(WledConnectionState.Disconnected, states);
+        Assert.Equal(2, fake.Commands.Count); // flash and "off" only; no old restore
+        Assert.Equal(false, (bool?)fake.Commands[1].Body["on"]);
+    }
 }
 
 public class EventDispatcherTests

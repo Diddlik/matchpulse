@@ -119,7 +119,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     int _commandDone;                  // counts finished commands; a read caches only when this stood still
     long _stateVersion;                // counts state messages seen over the WebSocket
     bool _errorLogged;                 // while the controller is not reachable, one warning is enough
-    int _outageGeneration;             // incremented each time the state transitions to Disconnected
+    int _connectionLossGeneration;     // incremented each time the state transitions to Disconnected or Reconnecting
     bool _disposed;
     volatile bool _closedByConfigure;
     volatile bool _inBackoff;          // true while the loop waits out a reconnect backoff; tests watch this
@@ -156,10 +156,11 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     /// <summary>True when <see cref="WledConnections.Configure"/> closed this connection because the device was removed or disabled.</summary>
     internal bool ClosedByConfigure => _closedByConfigure;
 
-    /// <summary>Incremented every time the connection transitions to <see cref="WledConnectionState.Disconnected"/>.</summary>
-    internal int OutageGeneration
+    /// <summary>Incremented every time the connection transitions to <see cref="WledConnectionState.Disconnected"/>
+    /// or <see cref="WledConnectionState.Reconnecting"/>.</summary>
+    internal int ConnectionLossGeneration
     {
-        get { lock (_gateLock) return _outageGeneration; }
+        get { lock (_gateLock) return _connectionLossGeneration; }
     }
 
     internal void MarkRemovedByConfigure() => _closedByConfigure = true;
@@ -219,15 +220,16 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
 
     /// <summary>Sends <paramref name="state"/> and, when it went over the WebSocket, waits until the controller
     /// answers (or the socket drops / <see cref="WledConnectionOptions.ResponseTimeout"/> aborts it). Throws
-    /// <see cref="WledUnavailableException"/> if the socket failed before an answer arrived.</summary>
-    internal async Task SendWithDeliveryCheckAsync(JsonObject state, CancellationToken cancellationToken)
+    /// <see cref="WledUnavailableException"/> if the connection loss generation changed since
+    /// <paramref name="expectedLossGeneration"/> or if the socket failed before an answer arrived.</summary>
+    internal async Task SendWithDeliveryCheckAsync(JsonObject state, int expectedLossGeneration, CancellationToken cancellationToken)
     {
-        var ack = await SendCoreAsync(state, cancellationToken, trackWsDelivery: true).ConfigureAwait(false);
+        var ack = await SendCoreAsync(state, cancellationToken, trackWsDelivery: true, expectedLossGeneration).ConfigureAwait(false);
         if (ack is not null && !await ack.Task.ConfigureAwait(false))
             throw new WledUnavailableException(_host);
     }
 
-    async Task<TaskCompletionSource<bool>?> SendCoreAsync(JsonObject state, CancellationToken cancellationToken, bool trackWsDelivery)
+    async Task<TaskCompletionSource<bool>?> SendCoreAsync(JsonObject state, CancellationToken cancellationToken, bool trackWsDelivery, int? expectedLossGeneration = null)
     {
         // Disconnected or disposed fails before waiting on the gate, so commands do not pile up behind a dead controller.
         int seq;
@@ -235,6 +237,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         lock (_gateLock)
         {
             if (_disposed || _state == WledConnectionState.Disconnected) throw new WledUnavailableException(_host);
+            if (expectedLossGeneration is { } gen && _connectionLossGeneration != gen) throw new WledUnavailableException(_host);
             seq = ++_commandSeq;
             stopToken = _stopping.Token;
         }
@@ -256,6 +259,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             lock (_gateLock)
             {
                 if (_disposed || _state == WledConnectionState.Disconnected) throw new WledUnavailableException(_host);
+                if (expectedLossGeneration is { } gen && _connectionLossGeneration != gen) throw new WledUnavailableException(_host);
                 _lastCommandAt = DateTimeOffset.UtcNow; // from now on the cache counts as stale
             }
             string json = state.ToJsonString();
@@ -266,7 +270,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                 var reply = new JsonObject();
                 foreach (var (key, value) in state) if (key != "v") reply[key] = value is null ? null : value.DeepClone();
                 reply["v"] = true;
-                var (sent, ack) = await SendOverWebSocketAsync(reply.ToJsonString(), seq, trackWsDelivery).ConfigureAwait(false);
+                var (sent, ack) = await SendOverWebSocketAsync(reply.ToJsonString(), seq, trackWsDelivery, expectedLossGeneration).ConfigureAwait(false);
                 if (sent) return ack;
             }
             // A regular HTTP command runs serialized like every other one, also while newer commands wait behind
@@ -368,7 +372,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                 {
                     var previous = _state;
                     _state = WledConnectionState.Disconnected;
-                    _outageGeneration++;
+                    _connectionLossGeneration++;
                     switched = true;
                     _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, previous, WledConnectionState.Disconnected);
                 }
@@ -390,12 +394,13 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     }
 
     /// <summary>Sends one command over the current socket; returns (false, null) when there is none or the send fails.</summary>
-    async Task<(bool Sent, TaskCompletionSource<bool>? Ack)> SendOverWebSocketAsync(string json, int seq, bool trackWsDelivery)
+    async Task<(bool Sent, TaskCompletionSource<bool>? Ack)> SendOverWebSocketAsync(string json, int seq, bool trackWsDelivery, int? expectedLossGeneration = null)
     {
         ClientWebSocket? socket;
         TaskCompletionSource<bool>? ack = null;
         lock (_gateLock)
         {
+            if (expectedLossGeneration is { } gen && _connectionLossGeneration != gen) throw new WledUnavailableException(_host);
             if (_state != WledConnectionState.ConnectedWebSocket || _disposed || _socket is null) return (false, null);
             socket = _socket;
             if (trackWsDelivery)
@@ -416,6 +421,28 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         catch (Exception e)
         {
             LogFailure(e);
+            if (trackWsDelivery)
+            {
+                bool reconnecting = false;
+                lock (_gateLock)
+                {
+                    if (ack is not null) _wsAcks.Remove(ack);
+                    if (!_disposed && ReferenceEquals(_socket, socket))
+                    {
+                        try { socket.Abort(); }
+                        catch (ObjectDisposedException) { }
+                        if (_state == WledConnectionState.ConnectedWebSocket)
+                        {
+                            _state = WledConnectionState.Reconnecting;
+                            _connectionLossGeneration++;
+                            reconnecting = true;
+                            _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, WledConnectionState.ConnectedWebSocket, WledConnectionState.Reconnecting);
+                        }
+                    }
+                }
+                if (reconnecting) StateChanged?.Invoke(WledConnectionState.Reconnecting);
+                throw new WledUnavailableException(_host, e);
+            }
             // A newer command meanwhile overtook this one; its result matters, not this send.
             lock (_gateLock)
             {
@@ -471,7 +498,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                 {
                     var previous = _state;
                     _state = nextState;
-                    if (nextState == WledConnectionState.Disconnected) _outageGeneration++;
+                    if (nextState == WledConnectionState.Disconnected) _connectionLossGeneration++;
                     if (nextState == WledConnectionState.ConnectedHttp) _errorLogged = false;
                     stateChanged = true;
                     _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, previous, nextState);
@@ -569,6 +596,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                 if (connectedAt is not null && !_disposed && !_stopping.IsCancellationRequested && _state == WledConnectionState.ConnectedWebSocket)
                 {
                     _state = WledConnectionState.Reconnecting;
+                    _connectionLossGeneration++;
                     reconnecting = true;
                     _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, WledConnectionState.ConnectedWebSocket, WledConnectionState.Reconnecting);
                 }
@@ -674,7 +702,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             if (_disposed || _state == next) return;
             var previous = _state;
             _state = next;
-            if (next == WledConnectionState.Disconnected) _outageGeneration++;
+            if (next is WledConnectionState.Disconnected or WledConnectionState.Reconnecting) _connectionLossGeneration++;
             if (next is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp)
                 _errorLogged = false;
             changed = true;
