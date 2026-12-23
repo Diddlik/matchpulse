@@ -625,12 +625,15 @@ public sealed class UiHub : IEventSink
             {
                 var name = await WledSink.TestAsync(PluginHttp, device.Host, CancellationToken.None);
                 if (!IsWledTestCurrent(device.Id, testedAddress, seq)) continue;
-                var protocol = await ProbeWledProtocolAsync(device.Host);
+                RecordWledContactIfCurrent(device.Id, testedAddress, seq, device.Host);
+                var protocol = await ProbeWledProtocolAsync(device.Id, testedAddress, seq, device.Host);
                 var protocolLabel = protocol == "websocket" ? "WebSocket" : "HTTP";
                 CommitWledTestResult(device.Id, testedAddress, seq, protocol, null, LogLevel.Information, $"WLED {name} reached at {device.Host} ({protocolLabel})");
             }
             catch (Exception e)
             {
+                if (WledConnection.IsHttpResponseException(e))
+                    RecordWledContactIfCurrent(device.Id, testedAddress, seq, device.Host);
                 CommitWledTestResult(device.Id, testedAddress, seq, null, e, LogLevel.Warning, $"WLED test at {device.Host} failed: {e.Message}");
             }
         }
@@ -640,6 +643,20 @@ public sealed class UiHub : IEventSink
     {
         lock (_lock)
             return TryGetCurrentWledTestDeviceLocked(deviceId, testedAddress, seq, out _);
+    }
+
+    bool IsWledTestCurrentEnabled(string deviceId, string testedAddress, long seq)
+    {
+        lock (_lock)
+            return TryGetCurrentWledTestDeviceLocked(deviceId, testedAddress, seq, out _) && _config().Wled.Enabled;
+    }
+
+    void RecordWledContactIfCurrent(string deviceId, string testedAddress, long seq, string host)
+    {
+        if (!IsWledTestCurrentEnabled(deviceId, testedAddress, seq)) return;
+        var connection = _wled?.For(host);
+        if (connection is null || !IsWledTestCurrentEnabled(deviceId, testedAddress, seq)) return;
+        connection.RecordContact();
     }
 
     bool TryGetCurrentWledTestDeviceLocked(string deviceId, string testedAddress, long seq, out WledDevice device)
@@ -686,13 +703,13 @@ public sealed class UiHub : IEventSink
         if (newFailure) Problem?.Invoke("WledFailed", "plugins");
     }
 
-    async Task<string> ProbeWledProtocolAsync(string host)
+    async Task<string> ProbeWledProtocolAsync(string deviceId, string testedAddress, long seq, string host)
     {
         var connection = _wled?.For(host);
         if (connection?.State == WledConnectionState.ConnectedWebSocket)
             return "websocket";
 
-        return await WledConnection.ProbeWebSocketAsync(host, WledTestWebSocketTimeout).ConfigureAwait(false)
+        return await WledConnection.ProbeWebSocketAsync(host, WledTestWebSocketTimeout, () => RecordWledContactIfCurrent(deviceId, testedAddress, seq, host)).ConfigureAwait(false)
             ? "websocket"
             : "http";
     }

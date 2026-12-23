@@ -65,6 +65,12 @@ sealed class FakeWled : IDisposable
     /// <summary>Optional hook awaited on every <c>GET /json/info</c> request before answering.</summary>
     public Func<Task>? OnInfoRequest { get; set; }
 
+    /// <summary>When set, <c>GET /json/info</c> answers with this HTTP status instead of 200 OK.</summary>
+    public HttpStatusCode? InfoStatus { get; set; }
+
+    /// <summary>Optional hook awaited on every metadata request (<c>/json/effects</c>, <c>/json/palettes</c>, <c>/presets.json</c>) before answering.</summary>
+    public Func<string, Task>? OnMetadataRequest { get; set; }
+
     /// <summary>Delays the first state message of every WebSocket by this long, to hold a handshake open.</summary>
     public TimeSpan HandshakeDelay { get; set; }
 
@@ -223,6 +229,11 @@ sealed class FakeWled : IDisposable
             if (OnInfoRequest is { } onInfo) await onInfo();
             if (Outage) return;
             InfoReads++;
+            if (InfoStatus is { } infoStatus)
+            {
+                await WriteAsync(stream, $"HTTP/1.1 {(int)infoStatus} {infoStatus}\r\nContent-Type: application/json\r\nConnection: close\r\n", """{"error":"info"}""");
+                return;
+            }
             answer = "{\"name\":\"Fake\",\"ver\":\"test\"}";
         }
         else if (method == "GET" && path is "/json/effects" or "/json/palettes" or "/presets.json")
@@ -238,6 +249,8 @@ sealed class FakeWled : IDisposable
             }
             try
             {
+                if (OnMetadataRequest is { } onMeta) await onMeta(path);
+                if (Outage) return;
                 if (MetadataDelay > TimeSpan.Zero) await Task.Delay(MetadataDelay);
                 var (status, payload) = path switch
                 {

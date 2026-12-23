@@ -379,7 +379,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             // A cancel of the caller passes on as it is; a timeout or a failed HTTP request without a status code
             // means the controller did not answer.
             if (cancellationToken.IsCancellationRequested) throw;
-            if (e is HttpRequestException { StatusCode: not null } or JsonException) RecordContact();
+            if (IsHttpResponseException(e)) RecordContact();
             if (FromUnreachable(e, "Reading the state from") is { } unavailable) throw unavailable;
             LogFailure(e);
             throw;
@@ -666,7 +666,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
 
     /// <summary>Opens a short-lived WebSocket to <paramref name="host"/>, sends <c>{"v":true}</c> and returns true
     /// only if a valid WLED state message arrives before <paramref name="timeout"/> elapses.</summary>
-    internal static async Task<bool> ProbeWebSocketAsync(string host, TimeSpan timeout)
+    internal static async Task<bool> ProbeWebSocketAsync(string host, TimeSpan timeout, Action? onMessage = null)
     {
         Uri uri;
         try { uri = new Uri(WebSocketUrl(host)); }
@@ -682,7 +682,8 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             while (true)
             {
                 deadline.Token.ThrowIfCancellationRequested();
-                var node = await ReceiveMessageAsync(socket, deadline.Token).ConfigureAwait(false);
+                var node = await ReceiveMessageAsync(socket, deadline.Token, onBinary: onMessage).ConfigureAwait(false);
+                onMessage?.Invoke();
                 if (IsStateMessage(node))
                 {
                     abortGuard.Dispose();
@@ -793,12 +794,18 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         catch (Exception) { return false; } // the probe only decides the state; its error is not the connection error
     }
 
-    void RecordContact()
+    /// <summary>True when an exception came from an actual HTTP response sent by the controller (error status,
+    /// malformed JSON, or unsupported content type), as opposed to a timeout or connection failure.</summary>
+    internal static bool IsHttpResponseException(Exception e) =>
+        e is HttpRequestException { StatusCode: not null } or JsonException or NotSupportedException;
+
+    internal void RecordContact()
     {
         var now = DateTimeOffset.UtcNow;
         lock (_gateLock)
         {
-            if (_disposed) return;
+            if (_disposed || _closedByConfigure) return;
+            if (_lastContactAt is { } prev && now < prev) now = prev;
             _lastContactAt = now;
         }
         ContactChanged?.Invoke(now);

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 
@@ -153,6 +154,7 @@ public sealed class WledMetadata : IAsyncDisposable
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
             deadline.CancelAfter(_timeout);
             var node = await fetch(deadline.Token).ConfigureAwait(false);
+            if (!_cts.IsCancellationRequested) _connection.RecordContact();
             return parse(node);
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested)
@@ -161,6 +163,8 @@ public sealed class WledMetadata : IAsyncDisposable
         }
         catch (Exception e)
         {
+            if (!_cts.IsCancellationRequested && WledConnection.IsHttpResponseException(e))
+                _connection.RecordContact();
             _log.LogDebug(e, "WLED {Host}: could not load {Part}", _host, name);
             return null;
         }
