@@ -621,7 +621,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                     StopResponseTimer(); // any message counts as the answer a command waits for
                     CompleteWsAcks(true);
                 }
-                if (node is JsonObject { } obj && obj["state"] is JsonObject)
+                if (IsStateMessage(node))
                 {
                     CacheState(node);
                     connectedAt ??= DateTimeOffset.UtcNow;
@@ -661,28 +661,72 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         return connectedAt;
     }
 
+    static bool IsStateMessage([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] JsonNode? node) =>
+        node is JsonObject obj && obj["state"] is JsonObject;
+
+    /// <summary>Opens a short-lived WebSocket to <paramref name="host"/>, sends <c>{"v":true}</c> and returns true
+    /// only if a valid WLED state message arrives before <paramref name="timeout"/> elapses.</summary>
+    internal static async Task<bool> ProbeWebSocketAsync(string host, TimeSpan timeout)
+    {
+        Uri uri;
+        try { uri = new Uri(WebSocketUrl(host)); }
+        catch (Exception e) when (e is UriFormatException or ArgumentException) { return false; }
+
+        using var socket = new ClientWebSocket();
+        using var deadline = new CancellationTokenSource(timeout);
+        using var abortGuard = deadline.Token.Register(() => { try { socket.Abort(); } catch (ObjectDisposedException) { } });
+        try
+        {
+            await socket.ConnectAsync(uri, deadline.Token).ConfigureAwait(false);
+            await socket.SendAsync(Encoding.UTF8.GetBytes("""{"v":true}"""), WebSocketMessageType.Text, true, deadline.Token).ConfigureAwait(false);
+            while (true)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                var node = await ReceiveMessageAsync(socket, deadline.Token).ConfigureAwait(false);
+                if (IsStateMessage(node))
+                {
+                    abortGuard.Dispose();
+                    try
+                    {
+                        using var closeTimeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+                        await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", closeTimeout.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception) { }
+                    return true;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Receives one whole text message as JSON; null for binary messages and broken JSON. State messages of
     /// any size are accepted; only the outgoing limit applies to commands.</summary>
-    async Task<JsonNode?> ReceiveMessageAsync(ClientWebSocket socket)
+    Task<JsonNode?> ReceiveMessageAsync(ClientWebSocket socket) =>
+        ReceiveMessageAsync(socket, _stopping.Token, RecordContact, LogFailure);
+
+    static async Task<JsonNode?> ReceiveMessageAsync(ClientWebSocket socket, CancellationToken cancellationToken, Action? onBinary = null, Action<JsonException>? onJsonError = null)
     {
         var buffer = new byte[8192];
         using var message = new MemoryStream();
         while (true)
         {
-            var result = await socket.ReceiveAsync(buffer, _stopping.Token).ConfigureAwait(false);
+            var result = await socket.ReceiveAsync(buffer, cancellationToken).ConfigureAwait(false);
             if (result.MessageType == WebSocketMessageType.Close)
                 throw new IOException($"WLED closed the WebSocket ({socket.CloseStatus}).");
             if (result.MessageType == WebSocketMessageType.Binary)
             {
                 // A binary message is dropped whole, at its own fragment boundary, never parsed half-built.
-                while (!result.EndOfMessage) result = await socket.ReceiveAsync(buffer, _stopping.Token).ConfigureAwait(false);
-                RecordContact();
+                while (!result.EndOfMessage) result = await socket.ReceiveAsync(buffer, cancellationToken).ConfigureAwait(false);
+                onBinary?.Invoke();
                 continue;
             }
             message.Write(buffer, 0, result.Count);
             if (!result.EndOfMessage) continue;
             try { return JsonNode.Parse(message.ToArray()); }
-            catch (JsonException e) { LogFailure(e); return null; }
+            catch (JsonException e) { onJsonError?.Invoke(e); return null; }
         }
     }
 

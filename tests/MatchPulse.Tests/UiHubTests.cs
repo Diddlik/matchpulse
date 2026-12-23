@@ -504,6 +504,180 @@ public sealed class WledHubTests : IDisposable
         Assert.False(savedJson.ContainsKey("testProtocol"));
         Assert.False(savedJson.ContainsKey("presets"));
     }
+
+    [Fact]
+    public async Task Address_change_resets_testProtocol_in_snapshot_and_sends_null_via_wledConnection()
+    {
+        using var wsFake = new FakeWled();
+        using var httpFake = new FakeWled { WebSocketEnabled = false };
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", wsFake.Host)) };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() => connections.StateOf(wsFake.Host) == WledConnectionState.ConnectedWebSocket);
+
+        // First test establishes testProtocol = "websocket".
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d1")["testProtocol"] == "websocket");
+
+        int postedBefore;
+        lock (_posted) postedBefore = _posted.Count;
+
+        // Change address via Configure: snapshot resets to null and wledConnection sends explicit testProtocol: null.
+        _config = _config with { Wled = Settings(new WledDevice("d1", "Desk", httpFake.Host)) };
+        connections.Configure(_config.Wled);
+        Assert.Null(WledDeviceJson(_hub, "d1")["testProtocol"]);
+        lock (_posted)
+        {
+            Assert.Contains(_posted.Skip(postedBefore), p => p.Type == "wledConnection"
+                && p.Payload?["devices"]?["d1"] is JsonObject obj
+                && obj.ContainsKey("testProtocol") && obj["testProtocol"] is null);
+        }
+
+        // Also test via savePlugin without a kept connection (Wled == null).
+        _hub.Wled = null;
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d1")["testProtocol"] == "http");
+
+        lock (_posted) postedBefore = _posted.Count;
+        var savePayload = new JsonObject
+        {
+            ["id"] = "wled",
+            ["enabled"] = true,
+            ["devices"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "d1",
+                ["name"] = "Desk",
+                ["host"] = wsFake.Host,
+                ["rules"] = new JsonArray(),
+            }),
+        };
+        _hub.Receive(new JsonObject { ["type"] = "savePlugin", ["payload"] = savePayload }.ToJsonString());
+        Assert.Null(WledDeviceJson(_hub, "d1")["testProtocol"]);
+        lock (_posted)
+        {
+            Assert.Contains(_posted.Skip(postedBefore), p => p.Type == "wledConnection"
+                && p.Payload?["devices"]?["d1"] is JsonObject obj
+                && obj.ContainsKey("testProtocol") && obj["testProtocol"] is null);
+        }
+    }
+
+    [Fact]
+    public async Task In_flight_WLED_test_is_discarded_when_address_changes_before_completion()
+    {
+        var oldInfoEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOldInfo = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var oldFake = new FakeWled
+        {
+            OnInfoRequest = async () =>
+            {
+                oldInfoEntered.TrySetResult();
+                await releaseOldInfo.Task;
+            },
+        };
+        using var newFake = new FakeWled { WebSocketEnabled = false };
+        _hub.WledTestWebSocketTimeout = TimeSpan.FromMilliseconds(300);
+
+        // Case 1: Late success from the old address must not overwrite testProtocol or status.
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", oldFake.Host)) };
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
+        await oldInfoEntered.Task;
+
+        var saveNew = new JsonObject
+        {
+            ["id"] = "wled",
+            ["enabled"] = true,
+            ["devices"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "d1",
+                ["name"] = "Desk",
+                ["host"] = newFake.Host,
+                ["rules"] = new JsonArray(),
+            }),
+        };
+        int postedAfterChange;
+        _hub.Receive(new JsonObject { ["type"] = "savePlugin", ["payload"] = saveNew }.ToJsonString());
+        lock (_posted) postedAfterChange = _posted.Count;
+
+        releaseOldInfo.TrySetResult();
+        await Task.Delay(250);
+        Assert.Null(WledDeviceJson(_hub, "d1")["testProtocol"]);
+        Assert.Equal("disconnected", DeviceStatus(_hub, "d1"));
+        lock (_posted)
+        {
+            Assert.DoesNotContain(_posted.Skip(postedAfterChange), p => p.Type == "pluginStatus" || p.Type == "wledConnection");
+        }
+
+        // Test the new address so it has testProtocol = "http" and status = "connected".
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d1")["testProtocol"] == "http" && DeviceStatus(_hub, "d1") == "connected");
+
+        // Case 2: Late failure from an old address must not mark the new address as error or clear its testProtocol.
+        var oldFailEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOldFail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var failingOld = new FakeWled
+        {
+            OnInfoRequest = async () =>
+            {
+                oldFailEntered.TrySetResult();
+                await releaseOldFail.Task;
+            },
+        };
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", failingOld.Host)) };
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
+        await oldFailEntered.Task;
+
+        _hub.Receive(new JsonObject { ["type"] = "savePlugin", ["payload"] = saveNew }.ToJsonString());
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d1")["testProtocol"] == "http" && DeviceStatus(_hub, "d1") == "connected");
+
+        lock (_posted) postedAfterChange = _posted.Count;
+        failingOld.Outage = true;
+        releaseOldFail.TrySetResult();
+        await Task.Delay(250);
+
+        Assert.Equal("connected", DeviceStatus(_hub, "d1"));
+        Assert.Equal("http", (string?)WledDeviceJson(_hub, "d1")["testProtocol"]);
+        lock (_posted)
+        {
+            Assert.DoesNotContain(_posted.Skip(postedAfterChange), p => p.Type == "pluginStatus" || p.Type == "wledConnection");
+        }
+    }
+
+    [Fact]
+    public async Task Separate_WebSocket_probe_requires_a_valid_WLED_state_message_within_timeout()
+    {
+        _hub.WledTestWebSocketTimeout = TimeSpan.FromMilliseconds(350);
+
+        // 1. Upgrades (101) but sends no state within timeout -> succeeds with HTTP.
+        using var silentFake = new FakeWled { SendWsState = false };
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d-silent", "Silent", silentFake.Host)) };
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d-silent"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d-silent")["testProtocol"] == "http");
+        Assert.Equal("connected", DeviceStatus(_hub, "d-silent"));
+
+        // 2. Upgrades (101) and sends non-state JSON without a state message -> succeeds with HTTP.
+        using var nonStateFake = new FakeWled { SendWsState = false, InitialWsText = """{"success":true}""" };
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d-nonstate", "NonState", nonStateFake.Host)) };
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d-nonstate"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d-nonstate")["testProtocol"] == "http");
+        Assert.Equal("connected", DeviceStatus(_hub, "d-nonstate"));
+
+        // 3. Upgrades (101) and sends malformed JSON without a state message -> succeeds with HTTP.
+        using var brokenFake = new FakeWled { SendWsState = false, InitialWsText = "{broken json" };
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d-broken", "Broken", brokenFake.Host)) };
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d-broken"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d-broken")["testProtocol"] == "http");
+        Assert.Equal("connected", DeviceStatus(_hub, "d-broken"));
+
+        // 4. Upgrades (101), sends a non-state message first, then a valid state message -> succeeds with WebSocket.
+        using var validAfterNoiseFake = new FakeWled { SendWsState = true, InitialWsText = """{"success":true}""" };
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d-valid", "Valid", validAfterNoiseFake.Host)) };
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d-valid"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d-valid")["testProtocol"] == "websocket");
+        Assert.Equal("connected", DeviceStatus(_hub, "d-valid"));
+    }
 }
 
 // The main window's host side: messages in, state and messages out. No WebView2 involved.

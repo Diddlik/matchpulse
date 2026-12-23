@@ -56,6 +56,15 @@ sealed class FakeWled : IDisposable
     /// <summary>True sends the state once per WebSocket and then ignores every command: answers never arrive.</summary>
     public bool SilentAfterState { get; set; }
 
+    /// <summary>False suppresses WLED state messages on connect and on <c>{"v":true}</c> requests.</summary>
+    public bool SendWsState { get; set; } = true;
+
+    /// <summary>Optional raw text frame sent right after the WebSocket upgrades (before any state message).</summary>
+    public string? InitialWsText { get; set; }
+
+    /// <summary>Optional hook awaited on every <c>GET /json/info</c> request before answering.</summary>
+    public Func<Task>? OnInfoRequest { get; set; }
+
     /// <summary>Delays the first state message of every WebSocket by this long, to hold a handshake open.</summary>
     public TimeSpan HandshakeDelay { get; set; }
 
@@ -209,7 +218,13 @@ sealed class FakeWled : IDisposable
     async Task ServeHttpAsync(NetworkStream stream, string method, string path, string body)
     {
         string answer;
-        if (method == "GET" && path == "/json/info") { InfoReads++; answer = "{\"name\":\"Fake\",\"ver\":\"test\"}"; }
+        if (method == "GET" && path == "/json/info")
+        {
+            if (OnInfoRequest is { } onInfo) await onInfo();
+            if (Outage) return;
+            InfoReads++;
+            answer = "{\"name\":\"Fake\",\"ver\":\"test\"}";
+        }
         else if (method == "GET" && path is "/json/effects" or "/json/palettes" or "/presets.json")
         {
             var current = Interlocked.Increment(ref _metadataInFlight);
@@ -283,13 +298,14 @@ sealed class FakeWled : IDisposable
         try
         {
             if (HandshakeDelay > TimeSpan.Zero) await Task.Delay(HandshakeDelay);
-            await SendAsync(ws, FullState()); // the first state lets the handshake finish, even when answers stay silent
+            if (InitialWsText is { } initialText) await SendTextAsync(ws, initialText);
+            if (SendWsState) await SendAsync(ws, FullState()); // the first state lets the handshake finish, even when answers stay silent
             while (await ReceiveAsync(ws) is { } message)
             {
                 // A message with only "v" asks for the state (handshake or a command copy); anything else is a command.
                 if (message is JsonObject { } obj && obj.AsObject().All(p => p.Key == "v"))
                 {
-                    if (!SilentAfterState) // answers may stay silent
+                    if (!SilentAfterState && SendWsState) // answers may stay silent
                     {
                         if (WsReplyDelay > TimeSpan.Zero) await Task.Delay(WsReplyDelay);
                         await SendAsync(ws, FullState());
@@ -334,7 +350,10 @@ sealed class FakeWled : IDisposable
     }
 
     static Task SendAsync(WebSocket ws, JsonNode message) =>
-        ws.SendAsync(Encoding.UTF8.GetBytes(message.ToJsonString()), WebSocketMessageType.Text, true, CancellationToken.None);
+        SendTextAsync(ws, message.ToJsonString());
+
+    static Task SendTextAsync(WebSocket ws, string text) =>
+        ws.SendAsync(Encoding.UTF8.GetBytes(text), WebSocketMessageType.Text, true, CancellationToken.None);
 
     static async Task<JsonNode?> ReceiveAsync(WebSocket ws)
     {

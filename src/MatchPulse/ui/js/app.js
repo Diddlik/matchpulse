@@ -1017,7 +1017,7 @@
     mq: (v, el) => editPlug((p) => { p.config[el.dataset.key] = el.dataset.key === 'password' ? v : v.trim(); }, 'mqtt'),
     mqNum: (v, el) => editPlug((p) => { p.config[el.dataset.key] = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'mqtt'),
     ha: (v, el) => editPlug((p) => { p.config[el.dataset.key] = v.trim(); }, 'homeassistant'),
-    wl: (v, el) => editPlug((p) => { wlDev(p)[el.dataset.key] = v.trim(); if (el.dataset.key === 'host' && p.id === 'hue') wlDev(p).paired = false; }), // a new address needs pairing again
+    wl: (v, el) => editPlug((p) => { const d = wlDev(p); const next = v.trim(); if (el.dataset.key === 'host' && p.id === 'wled' && d.host !== next) d.testProtocol = null; d[el.dataset.key] = next; if (el.dataset.key === 'host' && p.id === 'hue') d.paired = false; }), // a new address needs pairing again
     wlColor: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).color = v.toUpperCase(); }),
     wlEffect: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).effect = v; }),
     wlDuration: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).durationSeconds = Math.min(30, Math.max(0.1, Number(v) || 1.5)); }),

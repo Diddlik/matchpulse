@@ -49,6 +49,7 @@
       const out = Object.assign({}, base);
       if (p.enabled !== undefined) out.enabled = p.enabled;
       if (p.rules !== undefined) out.rules = p.rules;
+      if (p.devices !== undefined) out.devices = p.devices;
       if (p.config) {
         const config = Object.assign({}, base.config);
         Object.keys(p.config).forEach((k) => {
@@ -85,15 +86,23 @@
       later(() => { db.ffmpegFound = true; db.ffInstalling = false; handlers.checkFfmpeg(); }, 2000);
     },
     openFfmpegDownload: () => log('INFO', 'ffmpeg download page requested'),
-    testPlugin: ({ id, device }) => later(() => {
+    testPlugin: ({ id, device }) => {
+      const startPlug = db.plugins.find((x) => x.id === id);
+      const pendingWled = id === 'wled' && startPlug
+        ? (startPlug.devices || []).filter((d) => !device || d.id === device).map((d) => ({ id: d.id, host: (d.host || '').trim() }))
+        : null;
+      later(() => {
       const p = db.plugins.find((x) => x.id === id); if (!p) return;
       if (id === 'wled') {
-        const targets = (p.devices || []).filter((d) => !device || d.id === device);
         const statusDevices = {};
         const connDevices = {};
         const now = nowIso();
-        targets.forEach((d) => {
-          const ok = !!(d.host && d.host.trim());
+        let anySent = false;
+        (pendingWled || []).forEach(({ id: devId, host: testedHost }) => {
+          const d = (p.devices || []).find((x) => x.id === devId);
+          if (!d || (d.host || '').trim() !== testedHost) return;
+          anySent = true;
+          const ok = !!testedHost;
           const proto = !ok ? null : (d.protocol || 'websocket');
           d.status = ok ? 'connected' : 'error';
           d.lastError = ok ? null : 'The WLED controller is not reachable.';
@@ -103,6 +112,7 @@
           statusDevices[d.id] = { status: d.status, lastError: d.lastError };
           connDevices[d.id] = { connection: d.connection || null, protocol: d.protocol || null, lastContactAt: d.lastContactAt || null, testProtocol: proto };
         });
+        if (!anySent) return;
         const anyErr = (p.devices || []).some((d) => d.status === 'error');
         p.status = anyErr ? 'error' : 'connected';
         emitCopy({ type: 'pluginStatus', payload: { id: 'wled', status: p.status, lastError: null, devices: statusDevices } });
@@ -113,7 +123,7 @@
       p.status = ok ? (id === 'obs' ? 'connected' : 'ready') : 'error';
       log(ok ? 'INFO' : 'WARN', id === 'obs' ? 'OBS WebSocket ' + (ok ? 'connected' : 'connection failed') + ' (' + p.config.host + ':' + p.config.port + ')' : 'Audio control ready');
       emitCopy({ type: 'pluginStatus', payload: { id, status: p.status } });
-    }, 500),
+    }, 500); },
     setLiveMonitor: ({ enabled }) => { db.settings.liveMonitor = enabled; log('INFO', enabled ? 'Live monitor on: kill images are captured' : 'Live monitor off'); },
     openLiveWindow: () => log('INFO', 'Live monitor window requested'),
     askLivePreview: () => {},
