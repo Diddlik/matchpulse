@@ -71,6 +71,10 @@ public sealed record WledConnectionOptions
     /// <summary>A state message only fills the cache when it arrived this long after the last own command,
     /// so the answer to a command that just changed the state cannot be read as the state before it.</summary>
     public TimeSpan CacheLockout { get; init; } = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>Each metadata HTTP request (<c>/json/effects</c>, <c>/json/palettes</c>, <c>/presets.json</c>)
+    /// may take this long before it counts as failed for this connect.</summary>
+    public TimeSpan MetadataTimeout { get; init; } = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>
@@ -118,6 +122,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     int _commandSeq;                   // counts arriving commands, so a send can tell whether it was overtaken
     int _commandDone;                  // counts finished commands; a read caches only when this stood still
     long _stateVersion;                // counts state messages seen over the WebSocket
+    DateTimeOffset? _lastContactAt;    // last time any data or HTTP response arrived from the controller
     bool _errorLogged;                 // while the controller is not reachable, one warning is enough
     int _connectionLossGeneration;     // incremented each time the state transitions to Disconnected or Reconnecting
     bool _disposed;
@@ -150,6 +155,12 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         get { lock (_gateLock) return _state; }
     }
 
+    /// <summary>The last time data or an HTTP response was received from the controller, or null before any contact.</summary>
+    public DateTimeOffset? LastContactAt
+    {
+        get { lock (_gateLock) return _lastContactAt; }
+    }
+
     /// <summary>True while the loop waits out a reconnect backoff; lets tests tell "waiting" from "about to wait".</summary>
     internal bool InBackoff => _inBackoff;
 
@@ -171,6 +182,9 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     /// <summary>Raised after the state changed, with the new state, outside the lock; raised on whichever thread
     /// changed the state.</summary>
     public event Action<WledConnectionState>? StateChanged;
+
+    /// <summary>Raised after <see cref="LastContactAt"/> updated, outside the lock.</summary>
+    public event Action<DateTimeOffset>? ContactChanged;
 
     /// <summary>Waits until the connection is up again (WebSocket or HTTP) or the token is canceled; throws
     /// <see cref="WledUnavailableException"/> when the connection is disposed.</summary>
@@ -312,12 +326,14 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             try
             {
                 await _api.SendAsync(state, sendDeadline.Token).ConfigureAwait(false);
+                RecordContact();
                 ClearFailure();
                 onSucceeded?.Invoke();
                 return (true, null);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
+                if (e is HttpRequestException { StatusCode: not null }) RecordContact();
                 // A send the caller itself canceled is the caller's decision, not a connection failure.
                 if (FromUnreachable(e, "Sending the command to") is { } unavailable) throw unavailable;
                 LogFailure(e);
@@ -353,12 +369,17 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(_options.SendTimeout);
         WledState? state;
-        try { state = await _api.ReadStateAsync(deadline.Token).ConfigureAwait(false); }
+        try
+        {
+            state = await _api.ReadStateAsync(deadline.Token).ConfigureAwait(false);
+            RecordContact();
+        }
         catch (Exception e)
         {
             // A cancel of the caller passes on as it is; a timeout or a failed HTTP request without a status code
             // means the controller did not answer.
             if (cancellationToken.IsCancellationRequested) throw;
+            if (e is HttpRequestException { StatusCode: not null } or JsonException) RecordContact();
             if (FromUnreachable(e, "Reading the state from") is { } unavailable) throw unavailable;
             LogFailure(e);
             throw;
@@ -594,6 +615,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             {
                 if (connectedAt is null) deadline.Token.ThrowIfCancellationRequested(); // no state within the connect limit
                 var node = await ReceiveMessageAsync(socket).ConfigureAwait(false);
+                RecordContact();
                 lock (_gateLock)
                 {
                     StopResponseTimer(); // any message counts as the answer a command waits for
@@ -654,6 +676,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             {
                 // A binary message is dropped whole, at its own fragment boundary, never parsed half-built.
                 while (!result.EndOfMessage) result = await socket.ReceiveAsync(buffer, _stopping.Token).ConfigureAwait(false);
+                RecordContact();
                 continue;
             }
             message.Write(buffer, 0, result.Count);
@@ -720,9 +743,21 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
             timeout.CancelAfter(_options.ResponseTimeout);
             _ = await _api.ReadInfoAsync(timeout.Token).ConfigureAwait(false);
+            RecordContact();
             return true;
         }
         catch (Exception) { return false; } // the probe only decides the state; its error is not the connection error
+    }
+
+    void RecordContact()
+    {
+        var now = DateTimeOffset.UtcNow;
+        lock (_gateLock)
+        {
+            if (_disposed) return;
+            _lastContactAt = now;
+        }
+        ContactChanged?.Invoke(now);
     }
 
     void SetState(WledConnectionState next)

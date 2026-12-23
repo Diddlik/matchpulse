@@ -72,7 +72,7 @@
     savePlugin: (p) => {
       const was = db.plugins.find((x) => x.id === p.id);
       const patch = { id: p.id };
-      ['enabled', 'rules', 'config'].forEach((k) => { if (p[k] !== undefined) patch[k] = p[k]; }); // editLegacyObs/legacyBase stay on the host side
+      ['enabled', 'rules', 'config', 'devices'].forEach((k) => { if (p[k] !== undefined) patch[k] = p[k]; }); // editLegacyObs/legacyBase stay on the host side
       db.plugins = db.plugins.map((x) => (x.id === p.id ? (was ? handlers.mergePlugin(was, patch) : patch) : x));
       const now = db.plugins.find((x) => x.id === p.id);
       if (p.id === 'obs' && now && now.config.highlightReel && !(was && was.config.highlightReel)) handlers.checkFfmpeg();
@@ -85,8 +85,30 @@
       later(() => { db.ffmpegFound = true; db.ffInstalling = false; handlers.checkFfmpeg(); }, 2000);
     },
     openFfmpegDownload: () => log('INFO', 'ffmpeg download page requested'),
-    testPlugin: ({ id }) => later(() => {
+    testPlugin: ({ id, device }) => later(() => {
       const p = db.plugins.find((x) => x.id === id); if (!p) return;
+      if (id === 'wled') {
+        const targets = (p.devices || []).filter((d) => !device || d.id === device);
+        const statusDevices = {};
+        const connDevices = {};
+        const now = nowIso();
+        targets.forEach((d) => {
+          const ok = !!(d.host && d.host.trim());
+          const proto = !ok ? null : (d.protocol || 'websocket');
+          d.status = ok ? 'connected' : 'error';
+          d.lastError = ok ? null : 'The WLED controller is not reachable.';
+          d.testProtocol = proto;
+          if (ok) d.lastContactAt = now;
+          log(ok ? 'INFO' : 'WARN', ok ? 'WLED ' + d.name + ' reached at ' + d.host + ' (' + (proto === 'websocket' ? 'WebSocket' : 'HTTP') + ')' : 'WLED test failed (' + (d.host || d.name) + ')');
+          statusDevices[d.id] = { status: d.status, lastError: d.lastError };
+          connDevices[d.id] = { connection: d.connection || null, protocol: d.protocol || null, lastContactAt: d.lastContactAt || null, testProtocol: proto };
+        });
+        const anyErr = (p.devices || []).some((d) => d.status === 'error');
+        p.status = anyErr ? 'error' : 'connected';
+        emitCopy({ type: 'pluginStatus', payload: { id: 'wled', status: p.status, lastError: null, devices: statusDevices } });
+        emitCopy({ type: 'wledConnection', payload: { devices: connDevices } });
+        return;
+      }
       const ok = id !== 'obs' || (p.config.host && p.config.port > 0 && p.config.port < 65536);
       p.status = ok ? (id === 'obs' ? 'connected' : 'ready') : 'error';
       log(ok ? 'INFO' : 'WARN', id === 'obs' ? 'OBS WebSocket ' + (ok ? 'connected' : 'connection failed') + ' (' + p.config.host + ':' + p.config.port + ')' : 'Audio control ready');
@@ -104,6 +126,8 @@
     isMock: true,
     onMessage: (fn) => listeners.push(fn),
     send: (type, payload) => { const h = handlers[type]; if (h) h(copy(payload) || {}); else console.warn('[MP mock] unbekannte Nachricht', type, payload); },
+    // Nur für Tests im Browser: MP_BRIDGE.simulateWledConnection({ d1: { connection: 'reconnecting', protocol: null, lastContactAt: ... } })
+    simulateWledConnection: (devices) => emitCopy({ type: 'wledConnection', payload: { devices } }),
     // Nur für Tests im Browser: MP_BRIDGE.simulateKill() in der Konsole.
     simulateKill: () => {
       const m = db.match; const seq = db.events.filter((e) => m && e.matchId === m.matchId).length + 1;

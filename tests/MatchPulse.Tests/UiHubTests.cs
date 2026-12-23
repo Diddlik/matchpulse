@@ -232,6 +232,278 @@ public sealed class WledHubTests : IDisposable
         await WledTestHelpers.Until(() => fake.Commands.Count >= 2);
         Assert.Equal("http", fake.Commands[1].Via);
     }
+
+    static JsonObject WledDeviceJson(UiHub hub, string id) =>
+        hub.Snapshot()["plugins"]!.AsArray()
+            .First(p => (string?)p!["id"] == "wled")!["devices"]!.AsArray()
+            .First(d => (string?)d!["id"] == id)!.AsObject();
+
+    [Fact]
+    public async Task Snapshot_includes_connection_protocol_lastContactAt_and_presets_while_Hue_stays_unchanged()
+    {
+        using var wsFake = new FakeWled();
+        using var httpFake = new FakeWled { WebSocketEnabled = false };
+        using var downFake = new FakeWled { Outage = true };
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        _config = new Config([]) with
+        {
+            Wled = Settings(
+                new WledDevice("d-ws", "WS", wsFake.Host),
+                new WledDevice("d-http", "HTTP", httpFake.Host),
+                new WledDevice("d-down", "Down", downFake.Host)),
+            Hue = new HueSettings(false, [new HueBridge("h1", "Bridge", "192.168.1.60", "")]),
+        };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+
+        await WledTestHelpers.Until(() =>
+            (string?)WledDeviceJson(_hub, "d-ws")["connection"] == "websocket"
+            && (string?)WledDeviceJson(_hub, "d-http")["connection"] == "http"
+            && (string?)WledDeviceJson(_hub, "d-down")["connection"] == "disconnected"
+            && WledDeviceJson(_hub, "d-ws")["presets"] is JsonObject);
+
+        var wsDev = WledDeviceJson(_hub, "d-ws");
+        Assert.Equal(("websocket", "websocket"), ((string?)wsDev["connection"], (string?)wsDev["protocol"]));
+        Assert.NotNull(wsDev["lastContactAt"]);
+        Assert.Equal("Rainbow Pulse", (string?)wsDev["presets"]!["3"]);
+
+        var httpDev = WledDeviceJson(_hub, "d-http");
+        Assert.Equal(("http", "http"), ((string?)httpDev["connection"], (string?)httpDev["protocol"]));
+        Assert.NotNull(httpDev["lastContactAt"]);
+
+        var downDev = WledDeviceJson(_hub, "d-down");
+        Assert.Equal("disconnected", (string?)downDev["connection"]);
+        Assert.Null(downDev["protocol"]);
+
+        // Disabled plugin: no active connection -> connection/protocol/lastContactAt are null.
+        _config = _config with { Wled = new WledSettings(false, _config.Wled.Devices) };
+        connections.Configure(_config.Wled);
+        var offDev = WledDeviceJson(_hub, "d-ws");
+        Assert.Null(offDev["connection"]);
+        Assert.Null(offDev["protocol"]);
+        Assert.Null(offDev["lastContactAt"]);
+
+        // Hue devices must not gain any WLED runtime fields.
+        var hueDev = _hub.Snapshot()["plugins"]!.AsArray()
+            .First(p => (string?)p!["id"] == "hue")!["devices"]!.AsArray()
+            .First(d => (string?)d!["id"] == "h1")!.AsObject();
+        Assert.False(hueDev.ContainsKey("connection"));
+        Assert.False(hueDev.ContainsKey("protocol"));
+        Assert.False(hueDev.ContainsKey("lastContactAt"));
+        Assert.False(hueDev.ContainsKey("testProtocol"));
+        Assert.False(hueDev.ContainsKey("presets"));
+    }
+
+    [Fact]
+    public async Task State_changes_send_wledConnection_immediately_without_extra_pluginStatus_and_contacts_are_throttled()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        _hub.WledContactInterval = TimeSpan.FromMilliseconds(350);
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", fake.Host)) };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+
+        // Wait for websocket connection and presets to arrive.
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d1")["connection"] == "websocket"
+            && WledDeviceJson(_hub, "d1")["presets"] is JsonObject);
+
+        List<JsonObject> WledConnMessages()
+        {
+            lock (_posted)
+                return [.. _posted.Where(p => p.Type == "wledConnection").Select(p => p.Payload!["devices"]!["d1"]!.AsObject())];
+        }
+
+        // Configure sent connecting immediately; then websocket.
+        var afterConnect = WledConnMessages();
+        Assert.Contains(afterConnect, m => (string?)m["connection"] == "connecting");
+        Assert.Contains(afterConnect, m => (string?)m["connection"] == "websocket" && (string?)m["protocol"] == "websocket");
+
+        int statusCountBeforeSwitch;
+        lock (_posted) statusCountBeforeSwitch = _posted.Count(p => p.Type == "pluginStatus");
+
+        // Switch websocket -> http -> websocket: wledConnection emits immediately, pluginStatus does not.
+        fake.WebSocketEnabled = false;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => WledConnMessages().Any(m => (string?)m["connection"] == "http"));
+        Assert.Contains(WledConnMessages(), m => (string?)m["connection"] == "reconnecting" && m["protocol"] is null);
+        fake.WebSocketEnabled = true;
+        await WledTestHelpers.Until(() => connections.StateOf(fake.Host) == WledConnectionState.ConnectedWebSocket);
+        lock (_posted) Assert.Equal(statusCountBeforeSwitch, _posted.Count(p => p.Type == "pluginStatus"));
+
+        // Burst of contact-only updates is throttled and the trailing update carries the latest lastContactAt.
+        await Task.Delay(400); // ensure throttle window is open
+        int connCountBeforeBurst = WledConnMessages().Count;
+        var conn = connections.For(fake.Host)!;
+        for (var i = 0; i < 6; i++)
+        {
+            fake.ChangeState(new JsonObject { ["on"] = true, ["bri"] = 100 + i });
+            await Task.Delay(15);
+        }
+        await Task.Delay(50);
+        var duringBurst = WledConnMessages().Skip(connCountBeforeBurst).ToList();
+        Assert.True(duringBurst.Count <= 2, $"Expected throttled contact updates, got {duringBurst.Count}.");
+
+        // Trailing flush catches up with the latest contact time and omits unchanged presets.
+        await Task.Delay(450);
+        var afterBurst = WledConnMessages().Skip(connCountBeforeBurst).ToList();
+        Assert.True(afterBurst.Count >= 1);
+        Assert.True(afterBurst.Count <= 3, $"Expected at most 3 throttled updates for burst, got {afterBurst.Count}.");
+        Assert.Equal(conn.LastContactAt, (DateTimeOffset?)afterBurst.Last()["lastContactAt"]);
+        Assert.All(afterBurst, m => Assert.False(m.ContainsKey("presets")));
+    }
+
+    [Fact]
+    public async Task Test_button_reports_websocket_reuse_ws_probe_http_only_and_failure()
+    {
+        using var wsFake = new FakeWled();
+        using var httpFake = new FakeWled { WebSocketEnabled = false };
+        using var downFake = new FakeWled { Outage = true };
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        _hub.WledTestWebSocketTimeout = TimeSpan.FromMilliseconds(500);
+        _config = new Config([]) with
+        {
+            Wled = Settings(
+                new WledDevice("d-ws", "WS", wsFake.Host),
+                new WledDevice("d-http", "HTTP", httpFake.Host),
+                new WledDevice("d-down", "Down", downFake.Host)),
+        };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+
+        await WledTestHelpers.Until(() => connections.StateOf(wsFake.Host) == WledConnectionState.ConnectedWebSocket);
+        await WledTestHelpers.Until(() => connections.StateOf(httpFake.Host) == WledConnectionState.ConnectedHttp);
+
+        // 1. Open WebSocket is reused without opening a second socket.
+        var wsAttemptsBefore = wsFake.WsAttempts;
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d-ws"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d-ws")["testProtocol"] == "websocket");
+        Assert.Equal(wsAttemptsBefore, wsFake.WsAttempts);
+        Assert.Equal("connected", DeviceStatus(_hub, "d-ws"));
+        lock (_posted) Assert.Contains(_posted, p => p.Type == "log" && ((string?)p.Payload![0]!["message"])?.Contains("(WebSocket)") == true);
+
+        // 2. HTTP-only device still succeeds with testProtocol = "http".
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d-http"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d-http")["testProtocol"] == "http");
+        Assert.Equal("connected", DeviceStatus(_hub, "d-http"));
+        lock (_posted) Assert.Contains(_posted, p => p.Type == "log" && ((string?)p.Payload![0]!["message"])?.Contains("(HTTP)") == true);
+
+        // 3. Unreachable device fails and sets testProtocol to null.
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d-down"}}""");
+        await WledTestHelpers.Until(() =>
+        {
+            lock (_posted) return _posted.Any(p => p.Type == "wledConnection"
+                && p.Payload?["devices"]?["d-down"] is JsonObject obj
+                && obj.ContainsKey("testProtocol") && obj["testProtocol"] is null);
+        });
+        Assert.Equal("error", DeviceStatus(_hub, "d-down"));
+        Assert.Null(WledDeviceJson(_hub, "d-down")["testProtocol"]);
+
+        // 4. When the plugin is disabled (no kept connection), Test probes WebSocket itself.
+        _config = _config with { Wled = new WledSettings(false, [new WledDevice("d-ws", "WS", wsFake.Host)]) };
+        connections.Configure(_config.Wled);
+        wsAttemptsBefore = wsFake.WsAttempts;
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d-ws"}}""");
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d-ws")["testProtocol"] == "websocket");
+        Assert.True(wsFake.WsAttempts > wsAttemptsBefore);
+    }
+
+    [Fact]
+    public async Task Metadata_loads_sequentially_once_isolates_errors_and_retries_only_missing_parts()
+    {
+        using var fake = new FakeWled
+        {
+            MetadataDelay = TimeSpan.FromMilliseconds(40),
+            PalettesJson = "{broken json",
+            PresetsStatus = System.Net.HttpStatusCode.NotFound,
+        };
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var device = new WledDevice("d1", "Desk", fake.Host, [new WledRule("r1", "kill", "on")]);
+        _config = new Config([]) with { Wled = Settings(device) };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+
+        // Wait until first pass tried all three endpoints in strict sequential order.
+        await WledTestHelpers.Until(() => fake.PresetsReads >= 1);
+        await Task.Delay(100);
+        Assert.Equal(1, fake.MaxConcurrentMetadataReads);
+        Assert.Equal(["/json/effects", "/json/palettes", "/presets.json"], fake.MetadataOrder);
+        Assert.Equal(WledConnectionState.ConnectedWebSocket, connections.StateOf(fake.Host));
+        Assert.Equal("connected", DeviceStatus(_hub, "d1"));
+        Assert.NotNull(connections.MetadataFor(fake.Host)?.Effects);
+        Assert.Null(connections.MetadataFor(fake.Host)?.Palettes);
+        Assert.Null(connections.MetadataFor(fake.Host)?.Presets);
+
+        // Commands still work despite metadata failures.
+        _hub.Receive("""{"type":"testRule","payload":{"id":"wled","ruleId":"r1"}}""");
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 1);
+
+        // Fix broken endpoints and reconnect: only missing parts (palettes and presets) are retried.
+        fake.PalettesJson = """["Default","Rainbow"]""";
+        fake.PresetsStatus = null;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() =>
+            connections.MetadataFor(fake.Host)?.Palettes is not null
+            && connections.MetadataFor(fake.Host)?.Presets is not null);
+        Assert.Equal(1, fake.EffectsReads);
+        Assert.Equal(2, fake.PalettesReads);
+        Assert.Equal(2, fake.PresetsReads);
+        Assert.Equal(1, fake.MaxConcurrentMetadataReads);
+
+        // Presets now appear in wledConnection and snapshot.
+        await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d1")["presets"]?["3"] == "Rainbow Pulse");
+        lock (_posted)
+            Assert.Contains(_posted, p => p.Type == "wledConnection"
+                && (string?)p.Payload?["devices"]?["d1"]?["presets"]?["3"] == "Rainbow Pulse");
+
+        // Another reconnect does not re-fetch any already cached metadata.
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => fake.WsAttempts >= 3 && connections.StateOf(fake.Host) == WledConnectionState.ConnectedWebSocket);
+        await Task.Delay(150);
+        Assert.Equal((1, 2, 2), (fake.EffectsReads, fake.PalettesReads, fake.PresetsReads));
+    }
+
+    [Fact]
+    public async Task Saving_snapshot_WLED_plugin_keeps_devices_rules_and_presets_without_runtime_fields()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var device = new WledDevice("d1", "Desk", fake.Host,
+        [
+            new WledRule("r1", "match_ended", "preset", Preset: 3),
+            new WledRule("r2", "kill", "flash", "#FF0000", "blink", 1.5),
+        ]);
+        _config = new Config([]) with { Wled = Settings(device) };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+
+        await WledTestHelpers.Until(() =>
+            (string?)WledDeviceJson(_hub, "d1")["connection"] == "websocket"
+            && WledDeviceJson(_hub, "d1")["presets"] is JsonObject);
+
+        var snapshotPlugin = _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "wled")!.DeepClone().AsObject();
+        _hub.Receive(new JsonObject { ["type"] = "savePlugin", ["payload"] = snapshotPlugin }.ToJsonString());
+
+        var savedDevice = Assert.Single(_config.Wled.Devices);
+        Assert.Equal(("d1", "Desk", fake.Host), (savedDevice.Id, savedDevice.Name, savedDevice.Host));
+        Assert.Equal(2, savedDevice.Rules.Count);
+        Assert.Equal(3, savedDevice.Rules[0].Preset);
+
+        Directory.CreateDirectory(_data);
+        var path = Path.Combine(_data, "config.json");
+        _config.Save(path);
+        var savedJson = JsonNode.Parse(File.ReadAllText(path))!["wled"]!["devices"]![0]!.AsObject();
+        Assert.False(savedJson.ContainsKey("connection"));
+        Assert.False(savedJson.ContainsKey("protocol"));
+        Assert.False(savedJson.ContainsKey("lastContactAt"));
+        Assert.False(savedJson.ContainsKey("testProtocol"));
+        Assert.False(savedJson.ContainsKey("presets"));
+    }
 }
 
 // The main window's host side: messages in, state and messages out. No WebView2 involved.

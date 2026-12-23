@@ -36,8 +36,20 @@ public sealed class UiHub : IEventSink
     // Per device of the WLED and Hue plugins, by device id; the plugin's entry above is the worst of them.
     readonly Dictionary<string, Dictionary<string, (string Status, string? Error)>> _devices = new() { ["wled"] = [], ["hue"] = [] };
     readonly Dictionary<string, string> _wledHosts = []; // WLED device id -> last normalized address
+    readonly Dictionary<string, string?> _wledTestProtocols = []; // WLED device id -> last test protocol ("websocket", "http", or null)
+    readonly Lock _wledSendLock = new(); // serializes wledConnection builds and sends; lock order is always _wledSendLock -> _lock
+    readonly Dictionary<string, IReadOnlyDictionary<int, string>?> _wledSentPresets = []; // guarded by _wledSendLock
+    readonly Lock _wledThrottleLock = new();
+    readonly Dictionary<string, WledContactThrottle> _wledContactThrottles = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, (JsonArray Rooms, JsonArray Scenes)> _hueLists = []; // per Hue Bridge id, from its last test
     static readonly HttpClient PluginHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
+
+    sealed class WledContactThrottle
+    {
+        public DateTimeOffset LastSentAt = DateTimeOffset.MinValue;
+        public bool Pending;
+        public System.Threading.Timer? Timer;
+    }
 
     sealed record SinkHealth(DateTimeOffset? LastSuccessAt, DateTimeOffset? LastFailureAt, string? Code, string? Message);
 
@@ -76,6 +88,12 @@ public sealed class UiHub : IEventSink
     /// <summary>The connected monitors, for the Match Note's monitor list; set by the tray app.</summary>
     public Func<IReadOnlyList<NoteMonitor>> Monitors { get; set; } = () => [];
 
+    /// <summary>Minimum interval between contact-only <c>wledConnection</c> updates per controller address.</summary>
+    internal TimeSpan WledContactInterval { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>Timeout for the short WebSocket probe during a WLED connection test.</summary>
+    internal TimeSpan WledTestWebSocketTimeout { get; set; } = TimeSpan.FromSeconds(3);
+
     /// <summary>The kept WLED connections (null in tests and the replay): their state messages drive the WLED
     /// plugin's status, and the play button of a rule goes over them.</summary>
     public WledConnections? Wled
@@ -86,15 +104,20 @@ public sealed class UiHub : IEventSink
             if (ReferenceEquals(_wled, value)) return;
             if (_wled is not null)
             {
-                _wled.StateChanged -= WledStateChanged;
-                _wled.Configured -= SyncWledStatus;
+                _wled.StateChanged -= OnWledStateChanged;
+                _wled.ContactChanged -= OnWledContactChanged;
+                _wled.MetadataChanged -= OnWledMetadataChanged;
+                _wled.Configured -= OnWledConfigured;
             }
+            ClearWledThrottles();
             _wled = value;
             if (value is not null)
             {
-                value.StateChanged += WledStateChanged;
-                value.Configured += SyncWledStatus;
-                SyncWledStatus();
+                value.StateChanged += OnWledStateChanged;
+                value.ContactChanged += OnWledContactChanged;
+                value.MetadataChanged += OnWledMetadataChanged;
+                value.Configured += OnWledConfigured;
+                OnWledConfigured();
             }
         }
     }
@@ -585,14 +608,287 @@ public sealed class UiHub : IEventSink
             try
             {
                 var name = await WledSink.TestAsync(PluginHttp, device.Host, CancellationToken.None);
-                Logged(DateTimeOffset.Now, LogLevel.Information, $"WLED {name} reached at {device.Host}");
+                var protocol = await ProbeWledProtocolAsync(device.Host);
+                var protocolLabel = protocol == "websocket" ? "WebSocket" : "HTTP";
+                Logged(DateTimeOffset.Now, LogLevel.Information, $"WLED {name} reached at {device.Host} ({protocolLabel})");
+                lock (_lock) _wledTestProtocols[device.Id] = protocol;
                 PluginResult("wled", null, device.Id);
+                SendWledConnectionForDevice(device, protocol);
             }
             catch (Exception e)
             {
                 Logged(DateTimeOffset.Now, LogLevel.Warning, $"WLED test at {device.Host} failed: {e.Message}");
+                lock (_lock) _wledTestProtocols[device.Id] = null;
                 PluginResult("wled", e, device.Id);
+                SendWledConnectionForDevice(device, null);
             }
+    }
+
+    async Task<string> ProbeWledProtocolAsync(string host)
+    {
+        var connection = _wled?.For(host);
+        if (connection?.State == WledConnectionState.ConnectedWebSocket)
+            return "websocket";
+
+        Uri uri;
+        try { uri = new Uri(WledConnection.WebSocketUrl(host)); }
+        catch (Exception e) when (e is UriFormatException or ArgumentException) { return "http"; }
+
+        using var socket = new ClientWebSocket();
+        using var timeout = new CancellationTokenSource(WledTestWebSocketTimeout);
+        using var abortGuard = timeout.Token.Register(() => { try { socket.Abort(); } catch (ObjectDisposedException) { } });
+        try
+        {
+            await socket.ConnectAsync(uri, timeout.Token).ConfigureAwait(false);
+            try { await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", timeout.Token).ConfigureAwait(false); }
+            catch (Exception) { }
+            return "websocket";
+        }
+        catch (Exception)
+        {
+            return "http";
+        }
+    }
+
+    void OnWledStateChanged(WledConnection connection, WledConnectionState state)
+    {
+        SendWledConnectionFor(connection, resetThrottle: true);
+        WledStateChanged(connection, state);
+    }
+
+    void OnWledMetadataChanged(WledConnection connection, WledMetadata metadata) =>
+        SendWledConnectionFor(connection, resetThrottle: true);
+
+    void OnWledConfigured()
+    {
+        SyncWledStatus();
+        CleanupWledConnectionState();
+        SendWledConnectionAll();
+    }
+
+    void OnWledContactChanged(WledConnection connection, DateTimeOffset at)
+    {
+        var config = _config();
+        if (!config.Wled.Enabled || !config.Wled.Devices.Any(d => d.Host.Trim() != "" && _wled?.For(d.Host) == connection))
+            return;
+
+        var now = DateTimeOffset.UtcNow;
+        var interval = WledContactInterval;
+        bool sendNow = false;
+        lock (_wledThrottleLock)
+        {
+            if (!_wledContactThrottles.TryGetValue(connection.BaseUrl, out var throttle))
+                _wledContactThrottles[connection.BaseUrl] = throttle = new WledContactThrottle();
+
+            var elapsed = now - throttle.LastSentAt;
+            if (interval <= TimeSpan.Zero || elapsed >= interval)
+            {
+                throttle.LastSentAt = now;
+                throttle.Pending = false;
+                throttle.Timer?.Dispose();
+                throttle.Timer = null;
+                sendNow = true;
+            }
+            else if (!throttle.Pending)
+            {
+                throttle.Pending = true;
+                var remainingMs = Math.Max(1, (int)Math.Ceiling((interval - elapsed).TotalMilliseconds));
+                throttle.Timer?.Dispose();
+                throttle.Timer = new System.Threading.Timer(_ => FlushWledContact(connection), null, remainingMs, Timeout.Infinite);
+            }
+        }
+        if (sendNow) SendWledConnectionFor(connection, resetThrottle: false);
+    }
+
+    void FlushWledContact(WledConnection connection)
+    {
+        bool shouldSend = false;
+        lock (_wledThrottleLock)
+        {
+            if (_wledContactThrottles.TryGetValue(connection.BaseUrl, out var throttle) && throttle.Pending)
+            {
+                throttle.Pending = false;
+                throttle.LastSentAt = DateTimeOffset.UtcNow;
+                throttle.Timer?.Dispose();
+                throttle.Timer = null;
+                shouldSend = true;
+            }
+        }
+        if (shouldSend) SendWledConnectionFor(connection, resetThrottle: false);
+    }
+
+    void MarkWledThrottleSent(string baseUrl)
+    {
+        lock (_wledThrottleLock)
+        {
+            if (!_wledContactThrottles.TryGetValue(baseUrl, out var throttle))
+                _wledContactThrottles[baseUrl] = throttle = new WledContactThrottle();
+            throttle.LastSentAt = DateTimeOffset.UtcNow;
+            throttle.Pending = false;
+            throttle.Timer?.Dispose();
+            throttle.Timer = null;
+        }
+    }
+
+    void ClearWledThrottles()
+    {
+        lock (_wledThrottleLock)
+        {
+            foreach (var throttle in _wledContactThrottles.Values)
+            {
+                throttle.Pending = false;
+                throttle.Timer?.Dispose();
+                throttle.Timer = null;
+            }
+            _wledContactThrottles.Clear();
+        }
+    }
+
+    void CleanupWledConnectionState()
+    {
+        var config = _config();
+        var activeIds = config.Wled.Devices.Select(d => d.Id).ToHashSet();
+        var activeAddresses = config.Wled.Enabled
+            ? config.Wled.Devices
+                .Where(d => d.Host.Trim() != "")
+                .Select(d => _wled?.For(d.Host)?.BaseUrl)
+                .OfType<string>()
+                .ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : [];
+
+        lock (_wledSendLock)
+        {
+            foreach (var oldId in _wledSentPresets.Keys.Where(id => !activeIds.Contains(id)).ToList())
+                _wledSentPresets.Remove(oldId);
+        }
+        lock (_wledThrottleLock)
+        {
+            foreach (var oldAddr in _wledContactThrottles.Keys.Where(a => !activeAddresses.Contains(a)).ToList())
+            {
+                _wledContactThrottles[oldAddr].Pending = false;
+                _wledContactThrottles[oldAddr].Timer?.Dispose();
+                _wledContactThrottles.Remove(oldAddr);
+            }
+        }
+    }
+
+    void SendWledConnectionFor(WledConnection connection, bool resetThrottle)
+    {
+        if (resetThrottle) MarkWledThrottleSent(connection.BaseUrl);
+        JsonObject? payload = null;
+        lock (_wledSendLock)
+        {
+            var config = _config();
+            var devices = new JsonObject();
+            foreach (var device in config.Wled.Devices)
+            {
+                if (config.Wled.Enabled && device.Host.Trim() != "" && _wled?.For(device.Host) == connection)
+                    devices[device.Id] = BuildWledDeviceConnection(device, config.Wled, includeAllFields: false, includeTestProtocol: false, explicitTestProtocol: null, trackPresetDiff: true);
+            }
+            if (devices.Count > 0)
+                payload = new JsonObject { ["devices"] = devices };
+        }
+        if (payload is not null) Send("wledConnection", payload);
+    }
+
+    void SendWledConnectionAll()
+    {
+        JsonObject? payload = null;
+        lock (_wledSendLock)
+        {
+            var config = _config();
+            if (config.Wled.Devices.Count == 0) return;
+            var devices = new JsonObject();
+            foreach (var device in config.Wled.Devices)
+            {
+                if (config.Wled.Enabled && device.Host.Trim() != "" && _wled?.For(device.Host) is { } conn)
+                    MarkWledThrottleSent(conn.BaseUrl);
+                devices[device.Id] = BuildWledDeviceConnection(device, config.Wled, includeAllFields: false, includeTestProtocol: false, explicitTestProtocol: null, trackPresetDiff: true);
+            }
+            payload = new JsonObject { ["devices"] = devices };
+        }
+        if (payload is not null) Send("wledConnection", payload);
+    }
+
+    void SendWledConnectionForDevice(WledDevice device, string? testProtocol)
+    {
+        JsonObject payload;
+        lock (_wledSendLock)
+        {
+            var config = _config();
+            payload = new JsonObject
+            {
+                ["devices"] = new JsonObject
+                {
+                    [device.Id] = BuildWledDeviceConnection(device, config.Wled, includeAllFields: false, includeTestProtocol: true, explicitTestProtocol: testProtocol, trackPresetDiff: true),
+                },
+            };
+        }
+        Send("wledConnection", payload);
+    }
+
+    static (string? Connection, string? Protocol) MapWledState(WledConnectionState? state) => state switch
+    {
+        WledConnectionState.Connecting => ("connecting", null),
+        WledConnectionState.ConnectedWebSocket => ("websocket", "websocket"),
+        WledConnectionState.ConnectedHttp => ("http", "http"),
+        WledConnectionState.Reconnecting => ("reconnecting", null),
+        WledConnectionState.Disconnected => ("disconnected", null),
+        _ => (null, null),
+    };
+
+    static JsonObject WledPresetsJson(IReadOnlyDictionary<int, string> presets)
+    {
+        var obj = new JsonObject();
+        foreach (var (id, name) in presets.OrderBy(kv => kv.Key))
+            obj[id.ToString(CultureInfo.InvariantCulture)] = name;
+        return obj;
+    }
+
+    static bool PresetsEqual(IReadOnlyDictionary<int, string>? a, IReadOnlyDictionary<int, string>? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null || a.Count != b.Count) return false;
+        foreach (var (k, v) in a)
+            if (!b.TryGetValue(k, out var bv) || !string.Equals(v, bv, StringComparison.Ordinal))
+                return false;
+        return true;
+    }
+
+    JsonObject BuildWledDeviceConnection(WledDevice device, WledSettings settings, bool includeAllFields, bool includeTestProtocol, string? explicitTestProtocol, bool trackPresetDiff)
+    {
+        var conn = settings.Enabled && device.Host.Trim() != "" ? _wled?.For(device.Host) : null;
+        var (connectionName, protocol) = MapWledState(conn?.State);
+        var obj = new JsonObject
+        {
+            ["connection"] = connectionName,
+            ["protocol"] = protocol,
+            ["lastContactAt"] = conn?.LastContactAt,
+        };
+
+        var presets = settings.Enabled && device.Host.Trim() != "" ? _wled?.MetadataFor(device.Host)?.Presets : null;
+        if (includeAllFields)
+        {
+            obj["presets"] = presets is null ? null : WledPresetsJson(presets);
+            string? storedTestProtocol;
+            lock (_lock) storedTestProtocol = _wledTestProtocols.GetValueOrDefault(device.Id);
+            obj["testProtocol"] = storedTestProtocol;
+        }
+        else
+        {
+            if (trackPresetDiff)
+            {
+                var hadBefore = _wledSentPresets.TryGetValue(device.Id, out var prev);
+                if (!PresetsEqual(prev, presets) && (hadBefore || presets is not null))
+                {
+                    _wledSentPresets[device.Id] = presets;
+                    obj["presets"] = presets is null ? null : WledPresetsJson(presets);
+                }
+            }
+            if (includeTestProtocol)
+                obj["testProtocol"] = explicitTestProtocol;
+        }
+        return obj;
     }
 
     /// <summary>Every 30 s: OBS started later shows as connected, a lost connection as an error.
@@ -689,10 +985,12 @@ public sealed class UiHub : IEventSink
             var ids = config.Wled.Devices.Select(d => d.Id).ToHashSet();
             foreach (var oldId in map.Keys.Where(id => !ids.Contains(id)).ToList()) { map.Remove(oldId); changed = true; }
             foreach (var oldId in _wledHosts.Keys.Where(id => !ids.Contains(id)).ToList()) _wledHosts.Remove(oldId);
+            foreach (var oldId in _wledTestProtocols.Keys.Where(id => !ids.Contains(id)).ToList()) _wledTestProtocols.Remove(oldId);
             if (!config.Wled.Enabled)
             {
                 if (map.Count > 0) { map.Clear(); changed = true; }
                 _wledHosts.Clear();
+                _wledTestProtocols.Clear();
                 pluginState = _plugins["wled"] = ("disconnected", null);
                 devices = new JsonObject([.. config.Wled.Devices.Select(d => KeyValuePair.Create(d.Id, (JsonNode?)new JsonObject { ["status"] = "disconnected", ["lastError"] = null }))]);
                 changed |= pluginState != beforePlugin;
@@ -704,6 +1002,7 @@ public sealed class UiHub : IEventSink
                     var connection = device.Host.Trim() != "" ? connections.For(device.Host) : null;
                     var address = connection?.BaseUrl;
                     var hostChanged = !string.Equals(_wledHosts.GetValueOrDefault(device.Id), address, StringComparison.OrdinalIgnoreCase);
+                    if (hostChanged) _wledTestProtocols.Remove(device.Id);
                     if (connection is null)
                     {
                         _wledHosts.Remove(device.Id);
@@ -807,6 +1106,8 @@ public sealed class UiHub : IEventSink
 
     JsonObject WledPlugin(WledSettings w)
     {
+        // Note: WledPlugin is called while holding _lock (from Snapshot()).
+        // Read connection/metadata/testProtocol directly without taking _wledSendLock to keep lock order acyclic.
         lock (_lock)
             return new JsonObject
             {
@@ -815,16 +1116,20 @@ public sealed class UiHub : IEventSink
                 ["status"] = _plugins["wled"].Status,
                 ["lastError"] = _plugins["wled"].Error,
                 ["config"] = new JsonObject(),
-                ["devices"] = new JsonArray([.. w.Devices.Select(d => (JsonNode)new JsonObject
+                ["devices"] = new JsonArray([.. w.Devices.Select(d =>
                 {
-                    ["id"] = d.Id, ["name"] = d.Name, ["host"] = d.Host,
-                    ["status"] = _devices["wled"].GetValueOrDefault(d.Id).Status ?? "disconnected",
-                    ["lastError"] = _devices["wled"].GetValueOrDefault(d.Id).Error,
-                    ["rules"] = new JsonArray([.. d.Rules.Select(r => (JsonNode)new JsonObject
+                    var dev = BuildWledDeviceConnection(d, w, includeAllFields: true, includeTestProtocol: false, explicitTestProtocol: null, trackPresetDiff: false);
+                    dev["id"] = d.Id;
+                    dev["name"] = d.Name;
+                    dev["host"] = d.Host;
+                    dev["status"] = _devices["wled"].GetValueOrDefault(d.Id).Status ?? "disconnected";
+                    dev["lastError"] = _devices["wled"].GetValueOrDefault(d.Id).Error;
+                    dev["rules"] = new JsonArray([.. d.Rules.Select(r => (JsonNode)new JsonObject
                     {
                         ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["color"] = r.Color,
                         ["effect"] = r.Effect, ["durationSeconds"] = r.DurationSeconds, ["preset"] = r.Preset,
-                    })]),
+                    })]);
+                    return (JsonNode)dev;
                 })]),
                 ["rules"] = new JsonArray(),
             };

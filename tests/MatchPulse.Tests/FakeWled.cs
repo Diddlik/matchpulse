@@ -77,6 +77,27 @@ sealed class FakeWled : IDisposable
     /// like a device applying a command slowly.</summary>
     public JsonObject? StateAfterPost { get; set; }
 
+    /// <summary>Metadata responses served by <c>/json/effects</c>, <c>/json/palettes</c> and <c>/presets.json</c>.</summary>
+    public string EffectsJson { get; set; } = """["Solid","Blink","Strobe"]""";
+    public string PalettesJson { get; set; } = """["Default","Rainbow"]""";
+    public string PresetsJson { get; set; } = """{"0":{},"1":{"n":"Warm White"},"3":{"n":"Rainbow Pulse"}}""";
+
+    /// <summary>Optional HTTP error statuses for metadata endpoints (defaults to 200 OK).</summary>
+    public HttpStatusCode? EffectsStatus { get; set; }
+    public HttpStatusCode? PalettesStatus { get; set; }
+    public HttpStatusCode? PresetsStatus { get; set; }
+
+    /// <summary>Delays each metadata response so concurrency and ordering tests can observe overlap.</summary>
+    public TimeSpan MetadataDelay { get; set; }
+
+    /// <summary>Counts of metadata requests, their order, and max concurrent metadata requests.</summary>
+    public int EffectsReads;
+    public int PalettesReads;
+    public int PresetsReads;
+    public List<string> MetadataOrder { get; } = [];
+    public int MaxConcurrentMetadataReads;
+    int _metadataInFlight;
+
     /// <summary>Commands recorded with the path they arrived on ("ws" or "http"); <c>{"v":true}</c> alone is no command.</summary>
     public List<(string Via, JsonObject Body)> Commands { get; } = [];
 
@@ -189,6 +210,38 @@ sealed class FakeWled : IDisposable
     {
         string answer;
         if (method == "GET" && path == "/json/info") { InfoReads++; answer = "{\"name\":\"Fake\",\"ver\":\"test\"}"; }
+        else if (method == "GET" && path is "/json/effects" or "/json/palettes" or "/presets.json")
+        {
+            var current = Interlocked.Increment(ref _metadataInFlight);
+            lock (MetadataOrder)
+            {
+                MetadataOrder.Add(path);
+                if (current > MaxConcurrentMetadataReads) MaxConcurrentMetadataReads = current;
+                if (path == "/json/effects") EffectsReads++;
+                else if (path == "/json/palettes") PalettesReads++;
+                else PresetsReads++;
+            }
+            try
+            {
+                if (MetadataDelay > TimeSpan.Zero) await Task.Delay(MetadataDelay);
+                var (status, payload) = path switch
+                {
+                    "/json/effects" => (EffectsStatus, EffectsJson),
+                    "/json/palettes" => (PalettesStatus, PalettesJson),
+                    _ => (PresetsStatus, PresetsJson),
+                };
+                if (status is { } code)
+                {
+                    await WriteAsync(stream, $"HTTP/1.1 {(int)code} {code}\r\nContent-Type: application/json\r\nConnection: close\r\n", """{"error":"metadata"}""");
+                    return;
+                }
+                answer = payload;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _metadataInFlight);
+            }
+        }
         else if (method == "GET" && path == "/json/state")
         {
             lock (Commands) StateReads++;
