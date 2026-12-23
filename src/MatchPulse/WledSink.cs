@@ -47,9 +47,11 @@ public sealed class WledSink : IEventSink
 
     sealed class Flashing
     {
-        public WledState? Restore; // the state before the running flash
-        public int Latest;         // which flash may restore
-        public int Sent;           // commands sent successfully; a failed restore is only retried while this stands still
+        public WledState? Restore;            // the state before the running flash
+        public int Latest;                    // which flash may restore
+        public int Sent;                      // commands sent successfully; a failed restore is only retried while this stands still
+        public int InFlight;                  // flashes currently reading state or sending their command
+        public TaskCompletionSource? Settled; // completed when InFlight drops to zero
     }
 
     readonly IWledTransport transport;
@@ -101,80 +103,125 @@ public sealed class WledSink : IEventSink
     {
         await transport.SendAsync(state, cancellationToken).ConfigureAwait(false);
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
-        lock (slot) slot.Sent++;
+        lock (slot)
+        {
+            slot.Sent++;
+            slot.Restore = null;
+        }
     }
 
     async Task FlashAsync(WledRule rule, CancellationToken cancellationToken)
     {
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
-        int flash;
         bool save;
-        int sentAfterFlash = 0;
-        lock (slot) { flash = ++slot.Latest; save = slot.Restore is null; }
-        // Scheduled first: this flash replaced the restore of the one before, even if reading or sending fails.
-        var sent = new TaskCompletionSource();
-        _ = Task.Run(async () =>
+        lock (slot)
         {
-            // From when the flash arrived: a slow answer must not let the restore overtake it.
-            await sent.Task.ConfigureAwait(false);
-            await Task.Delay(TimeSpan.FromSeconds(rule.DurationSeconds)).ConfigureAwait(false);
-            WledState? restore;
-            int sentBefore;
-            lock (slot)
-            {
-                if (flash != slot.Latest) return; // a newer flash restores
-                restore = slot.Restore;
-                sentBefore = sentAfterFlash > 0 ? sentAfterFlash : slot.Sent;
-            }
-            if (restore is null) return;
-            var body = Restorable(restore);
-            try
-            {
-                if (transport is WledConnection connection)
-                    await connection.SendWithDeliveryCheckAsync(body, CancellationToken.None).ConfigureAwait(false);
-                else
-                    await transport.SendAsync(body, CancellationToken.None).ConfigureAwait(false);
-                lock (slot) if (flash == slot.Latest) slot.Restore = null; // a flash that started meanwhile keeps its saved state
-                later?.Invoke(this, null);
-            }
-            catch (WledUnavailableException e) when (transport is WledConnection connection)
-            {
-                if (connection.ClosedByConfigure)
-                {
-                    await FallbackHttpRestoreAsync(slot, flash, body, sentBefore).ConfigureAwait(false);
-                    lock (slot) if (flash == slot.Latest) slot.Restore = null;
-                    return;
-                }
-                bool shouldRetry;
-                lock (slot)
-                {
-                    shouldRetry = flash == slot.Latest && slot.Sent == sentBefore;
-                    if (!shouldRetry && flash == slot.Latest) slot.Restore = null;
-                }
-                later?.Invoke(this, e);
-                if (shouldRetry) _ = RetryRestoreAsync(connection, slot, flash, rule, body, sentBefore);
-            }
-            catch (Exception e)
-            {
-                // Plain HTTP transport or an HTTP error status from the controller: no retry.
-                lock (slot) if (flash == slot.Latest) slot.Restore = null;
-                later?.Invoke(this, e);
-            }
-        });
+            save = slot.Restore is null;
+            slot.InFlight++;
+            slot.Settled ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        int flash;
+        int sentAfterFlash;
+        int outageAtFlash;
         try
         {
             // Save the state only when no flash is running, so back-to-back kills restore what was there before the first.
+            WledState? savedState = null;
             if (save)
-            {
-                var state = await transport.ReadStateAsync(cancellationToken).ConfigureAwait(false);
-                lock (slot) slot.Restore ??= state;
-            }
+                savedState = await transport.ReadStateAsync(cancellationToken).ConfigureAwait(false);
+            outageAtFlash = transport is WledConnection c ? c.OutageGeneration : 0;
             await transport.SendAsync(Solid(rule.Color, rule.Effect), cancellationToken).ConfigureAwait(false);
-            lock (slot) sentAfterFlash = ++slot.Sent; // the flash itself: from now on a failed restore only retries while nothing newer went through
+            // Claim ownership only after the flash actually went out: a failed send must never replace a running
+            // flash's restore or schedule an unchecked restore of its own.
+            lock (slot)
+            {
+                if (savedState is not null) slot.Restore ??= savedState;
+                flash = ++slot.Latest;
+                sentAfterFlash = ++slot.Sent;
+            }
         }
         finally
         {
-            sent.SetResult();
+            TaskCompletionSource? settled = null;
+            lock (slot)
+            {
+                if (--slot.InFlight == 0)
+                {
+                    settled = slot.Settled;
+                    slot.Settled = null;
+                }
+            }
+            settled?.TrySetResult();
+        }
+        _ = Task.Run(() => RestoreAfterDelayAsync(slot, flash, rule, sentAfterFlash, outageAtFlash));
+    }
+
+    async Task RestoreAfterDelayAsync(Flashing slot, int flash, WledRule rule, int sentBefore, int outageAtFlash)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(rule.DurationSeconds)).ConfigureAwait(false);
+        await WaitForInFlightFlashesAsync(slot).ConfigureAwait(false);
+        WledState? restore;
+        lock (slot)
+        {
+            if (flash != slot.Latest) return; // a newer flash restores
+            if (slot.Sent != sentBefore) { slot.Restore = null; return; }
+            restore = slot.Restore;
+        }
+        if (restore is null) return;
+        var body = Restorable(restore);
+        // An outage happened and already recovered before the timer ran out: check that the device still shows
+        // this flash instead of restoring blindly.
+        if (transport is WledConnection conn && conn.OutageGeneration != outageAtFlash
+            && conn.State is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp)
+        {
+            await RetryRestoreAsync(conn, slot, flash, rule, body, sentBefore).ConfigureAwait(false);
+            return;
+        }
+        try
+        {
+            if (transport is WledConnection connection)
+                await connection.SendWithDeliveryCheckAsync(body, CancellationToken.None).ConfigureAwait(false);
+            else
+                await transport.SendAsync(body, CancellationToken.None).ConfigureAwait(false);
+            lock (slot) if (flash == slot.Latest && slot.Sent == sentBefore) slot.Restore = null;
+            later?.Invoke(this, null);
+        }
+        catch (WledUnavailableException e) when (transport is WledConnection connection)
+        {
+            if (connection.ClosedByConfigure)
+            {
+                await FallbackHttpRestoreAsync(slot, flash, body, sentBefore).ConfigureAwait(false);
+                lock (slot) if (flash == slot.Latest && slot.Sent == sentBefore) slot.Restore = null;
+                return;
+            }
+            bool shouldRetry;
+            lock (slot)
+            {
+                shouldRetry = flash == slot.Latest && slot.Sent == sentBefore;
+            }
+            later?.Invoke(this, e);
+            if (shouldRetry) _ = RetryRestoreAsync(connection, slot, flash, rule, body, sentBefore);
+        }
+        catch (Exception e)
+        {
+            // Plain HTTP transport or an HTTP error status from the controller: no retry.
+            lock (slot) if (flash == slot.Latest && slot.Sent == sentBefore) slot.Restore = null;
+            later?.Invoke(this, e);
+        }
+    }
+
+    static async Task WaitForInFlightFlashesAsync(Flashing slot)
+    {
+        while (true)
+        {
+            Task? wait;
+            lock (slot)
+            {
+                if (slot.InFlight == 0) return;
+                wait = slot.Settled?.Task;
+            }
+            if (wait is null) return;
+            await wait.ConfigureAwait(false);
         }
     }
 
@@ -200,6 +247,7 @@ public sealed class WledSink : IEventSink
                     await FallbackHttpRestoreAsync(slot, flash, body, sentBefore).ConfigureAwait(false);
                 return;
             }
+            await WaitForInFlightFlashesAsync(slot).ConfigureAwait(false);
             lock (slot)
             {
                 if (flash != slot.Latest || slot.Sent != sentBefore) return;
@@ -219,6 +267,7 @@ public sealed class WledSink : IEventSink
             {
                 return;
             }
+            await WaitForInFlightFlashesAsync(slot).ConfigureAwait(false);
             lock (slot)
             {
                 if (flash != slot.Latest || slot.Sent != sentBefore) return;
@@ -243,7 +292,7 @@ public sealed class WledSink : IEventSink
         }
         finally
         {
-            lock (slot) if (flash == slot.Latest) slot.Restore = null;
+            lock (slot) if (flash == slot.Latest && slot.Sent == sentBefore) slot.Restore = null;
         }
     }
 

@@ -119,6 +119,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     int _commandDone;                  // counts finished commands; a read caches only when this stood still
     long _stateVersion;                // counts state messages seen over the WebSocket
     bool _errorLogged;                 // while the controller is not reachable, one warning is enough
+    int _outageGeneration;             // incremented each time the state transitions to Disconnected
     bool _disposed;
     volatile bool _closedByConfigure;
     volatile bool _inBackoff;          // true while the loop waits out a reconnect backoff; tests watch this
@@ -155,6 +156,12 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     /// <summary>True when <see cref="WledConnections.Configure"/> closed this connection because the device was removed or disabled.</summary>
     internal bool ClosedByConfigure => _closedByConfigure;
 
+    /// <summary>Incremented every time the connection transitions to <see cref="WledConnectionState.Disconnected"/>.</summary>
+    internal int OutageGeneration
+    {
+        get { lock (_gateLock) return _outageGeneration; }
+    }
+
     internal void MarkRemovedByConfigure() => _closedByConfigure = true;
 
     /// <summary>The normalized address of the controller, like the HTTP transport's key (<see cref="WledHttpClient.BaseUrl"/>).</summary>
@@ -184,10 +191,10 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                 if (_state is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp) return;
                 stopToken = _stopping.Token;
             }
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopToken);
-            using var registration = linked.Token.Register(() => tcs.TrySetCanceled(linked.Token));
             try
             {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopToken);
+                using var registration = linked.Token.Register(() => tcs.TrySetCanceled(linked.Token));
                 await tcs.Task.ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -361,6 +368,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                 {
                     var previous = _state;
                     _state = WledConnectionState.Disconnected;
+                    _outageGeneration++;
                     switched = true;
                     _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, previous, WledConnectionState.Disconnected);
                 }
@@ -463,6 +471,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                 {
                     var previous = _state;
                     _state = nextState;
+                    if (nextState == WledConnectionState.Disconnected) _outageGeneration++;
                     if (nextState == WledConnectionState.ConnectedHttp) _errorLogged = false;
                     stateChanged = true;
                     _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, previous, nextState);
@@ -665,6 +674,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             if (_disposed || _state == next) return;
             var previous = _state;
             _state = next;
+            if (next == WledConnectionState.Disconnected) _outageGeneration++;
             if (next is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp)
                 _errorLogged = false;
             changed = true;
