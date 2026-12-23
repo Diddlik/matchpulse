@@ -123,6 +123,13 @@ public sealed class MatchDetector
     /// <c>kill_badge_without_kill_marker</c> when a Kill Badge is not confirmed, <c>kill_marker_without_kill_badge</c> when a Kill Marker's window closes unused.</summary>
     public event Action<string, DateTimeOffset>? Unconfirmed;
 
+    /// <summary>The Player's own REDSEC status (<see cref="PlayerState"/>), once per change and never as a Game Event:
+    /// the first confirmed plate count or health level, a confirmed change of either, and the death. Nothing is reported
+    /// before the first value is known; while the spectate label shows the last state stands. Internal: it is not part of
+    /// the public JSON contract.</summary>
+    internal event Action<PlayerState>? StateChanged;
+    PlayerState? _state; // the last reported state of the running Match, null outside a Match
+
     /// <param name="killCounterFlash">Use the REDSEC kill counter flash as a fallback; off where there is no counter bar.</param>
     /// <param name="hudLostAfter">How long the in-match HUD may be absent before the Match ends (default 120 s, longer than a Jammer).</param>
     /// <param name="gameLanguage">Selects the templates of text Cues (<see cref="Config.GameLanguage"/>).</param>
@@ -184,10 +191,21 @@ public sealed class MatchDetector
         // learned again after spectating. Without a label for the game language (none for English so far, like for the
         // death) neither happens: see docs/poc/01-report.md, "Armour Plates", gaps and limits.
         var spectating = _spectate is not null && GrayScore(frame.Image, Cue.Spectating, _spectate) >= Cue.Spectating.Threshold;
-        if (spectating || _dead)
+        if (spectating)
+        {
+            // The death is not confirmed yet (that is Death's business): neither is read, and the last reported state
+            // stands, so a Squad member's plates and health never reach it.
+            _plates.Reset();
+            _health.Reset();
+            return;
+        }
+        if (_dead)
         {
             _plates.Reset();
             _health.Reset();
+            // Dead until a value is read again: both values are unknown then, and Dead outlasts DeathRearm, which ends
+            // before the tallies have learned anything.
+            ReportState(null, null, dead: true);
             return;
         }
         // No health bar above Cue.HealthBar's visibility threshold in either layout means no plate bar on screen
@@ -219,6 +237,21 @@ public sealed class MatchDetector
             }
         }
         else _health.Drop();
+        // The state carries what both tallies know; an unreadable one keeps the value reported last. At most one report
+        // per frame, and only when the record really changed.
+        var knownPlates = _plates.TryGet(out var plateCount) ? plateCount : _state?.Plates;
+        var knownHealth = _health.TryGet(out var healthLevel) ? healthLevel : _state?.Health;
+        if (knownPlates is not null || knownHealth is not null) ReportState(knownPlates, knownHealth, dead: false);
+    }
+
+    // The Player's state of the running Match, reported once per change and never before the first value is known.
+    void ReportState(int? plates, string? health, bool dead)
+    {
+        var state = new PlayerState(_matchId!, plates, health, dead);
+        if (_state == state) return;
+        _state = state;
+        _log.LogInformation("Player State: {Plates} plates, {Health} health, dead {Dead}", plates?.ToString() ?? "unknown", health ?? "unknown", dead);
+        StateChanged?.Invoke(state);
     }
 
     static string PlateEvent(int plates) => plates switch { 0 => "plates_zero", 1 => "plates_one", _ => "plates_two" };
@@ -424,6 +457,7 @@ public sealed class MatchDetector
         _multiplayerMatch = multiplayer;
         _victory.Reset();
         _defeat.Reset();
+        _state = null; // the last Match's state is not carried into the new one
         // A multiplayer round keeps the Kill Badge rules used before it, so what the Score Popup and the Kill Marker
         // showed while its start was being confirmed still counts; only the counts start again.
         if (multiplayer) (_sequence, _kills) = (0, 0);
@@ -452,6 +486,7 @@ public sealed class MatchDetector
         _pendingFinish = null;
         _plates.Reset();
         _health.Reset();
+        _state = null; // the state ends with the Match; no empty report is sent
     }
 
     // A held knockdown or kill counter flash belongs to the Match that ends, so it is sent before match_ended.
@@ -730,6 +765,15 @@ public sealed class MatchDetector
             if (value.Equals(_value)) return null;
             _value = value;
             return (_from, value);
+        }
+
+        /// <summary>The last learned value, once one is learned; false until then. <see cref="Drop"/> keeps it,
+        /// <see cref="Reset"/> clears it.</summary>
+        public bool TryGet(out T value)
+        {
+            if (!_known) { value = default!; return false; }
+            value = _value;
+            return true;
         }
 
         /// <summary>The value is not readable: the running confirmation is dropped and the last value stays, so

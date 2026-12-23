@@ -68,6 +68,10 @@ _Avoid_: shield, vest, armour points
 The Player's health in REDSEC, shown as the green bar under the plate blocks, read from the bar's fill. A confirmed change of its level is reported as `health_full` (80 % and above), `health_middle` (25-79 %) or `health_critical` (below 25 %), with the percent in `data.health`; the first level of a Match is only learned, not sent. Rules of the OBS, WLED, Hue and Sound plugins and Home Assistant device triggers can react to these events.
 _Avoid_: HP, hitpoints
 
+**Player State**:
+The Player's own status in a REDSEC Match as MatchPulse last confirmed it: the armour plates, the health level and whether the Player is dead. Sinks that show it are told it whenever it changes, and a sink taking over during a Match is told the current one first. It is no Game Event and not part of the event JSON.
+_Avoid_: HUD state, status event
+
 **Cue**:
 A visual element on screen whose presence tells MatchPulse that something happened or that the game is in a certain state.
 _Avoid_: marker, template, indicator

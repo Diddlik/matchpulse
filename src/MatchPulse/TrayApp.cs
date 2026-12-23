@@ -98,7 +98,7 @@ sealed class TrayApp : ApplicationContext
                         ShowInstalledUpdate();
                     }
                 }, null);
-            },_hub.KillPicture, LearnMatchNames, _hub.Preview, _hub.SetCapture, SwitchToObsCamera, ObsCaptureNotice))
+            },_hub.KillPicture, LearnMatchNames, _hub.Preview, _hub.SetCapture, SwitchToObsCamera, ObsCaptureNotice, Dispatcher.DispatchState))
             { IsBackground = true, Name = "Game Watcher" };
         _watcher.Start();
         _hotkey = new Hotkey(() => SetActive(!Config.Active));
