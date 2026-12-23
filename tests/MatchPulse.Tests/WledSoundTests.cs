@@ -561,6 +561,48 @@ public sealed class WledSoundTests
     }
 
     [Fact]
+    public async Task The_end_of_the_Match_restores_with_the_flash_save_when_the_send_back_after_the_flash_failed()
+    {
+        // The Match save failed and the flash's save is the only record of the lights from before it; the send back
+        // after the flash fails, but the end of the Match still restores once the controller answers again.
+        var host = NewHost();
+        var controller = new Controller(host) { ReadFails = true, WriteFailsWhen = n => n == 2 }; // write 2 sends the lights back
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", DurationSeconds: 0.3)), (_, e) => later.Add(e));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        controller.ReadFails = false;
+        await sink.SendAsync(Event("kill"), default); // write 1: the flash saves the warm white as the only record
+        await Until(() => later.Count > 0);
+        Assert.NotNull(Assert.Single(later));         // write 2: the send back fails
+
+        await sink.SendAsync(Match("match_ended", "redsec"), default); // write 3: the end of the Match still restores
+
+        Assert.Equal([("[255,0,0]", 255, 1), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Switching_off_after_a_failed_send_back_restores_with_the_flash_save()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { ReadFails = true, WriteFailsWhen = n => n == 2 };
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", DurationSeconds: 0.3)), (_, e) => later.Add(e));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        controller.ReadFails = false;
+        await sink.SendAsync(Event("kill"), default);
+        await Until(() => later.Count > 0);
+        Assert.NotNull(Assert.Single(later));
+
+        await sink.ReplacedAsync([]); // no sink takes over: the flash's save, kept as the Match's, brings the lights back
+
+        Assert.Equal([("[255,0,0]", 255, 1), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
     public async Task A_successor_whose_address_differs_only_in_case_keeps_the_lights()
     {
         var controller = new Controller("wled-desk.local");
@@ -668,6 +710,11 @@ public sealed class WledSoundTests
         public bool ReadFails { get; set; }
         public bool WriteFails { get; set; }
 
+        /// <summary>Set, only the writes it returns true for fail, by their 1-based number, so a test can fail one send.</summary>
+        public Func<int, bool>? WriteFailsWhen { get; set; }
+
+        public int Writes { get; private set; }
+
         /// <summary>Every POST waits for this before it is answered, so a send can be held mid-flight.</summary>
         public TaskCompletionSource<bool>? PostBlocker { get; init; }
 
@@ -702,7 +749,8 @@ public sealed class WledSoundTests
             PostEnds.Add(DateTime.UtcNow);
             if (request.Content.Headers.ContentLength is null) // like WLED on an ESP8266: no chunked bodies
                 return new HttpResponseMessage(HttpStatusCode.BadRequest);
-            if (WriteFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            var write = ++Writes;
+            if (WriteFailsWhen?.Invoke(write) ?? WriteFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             lock (Posted) Posted.Add(body);
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"success":true}""") };
         }

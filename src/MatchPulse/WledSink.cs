@@ -225,7 +225,9 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     }
 
     /// <summary>When the flash is over: the steady colour that is valid by now (a Player state that arrived during the
-    /// flash was only remembered), and without one the lights from before the flash.</summary>
+    /// flash was only remembered), and without one the lights from before the flash. A flash's save that is the only
+    /// record of the lights from before the Match becomes that record either way, so a failed send does not lose it and
+    /// the end of the Match or the switch-off can still bring the lights back once the controller answers again.</summary>
     async Task AfterFlashAsync(ControllerState slot, DateTime ended, double seconds, int flash)
     {
         var remaining = ended.AddSeconds(seconds) - DateTime.UtcNow;
@@ -235,6 +237,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             if (flash != slot.Flash) return; // a newer flash, or the end of the Match, takes over
             var steady = slot.Steady;
             var restore = slot.MatchActive ? slot.Saved ?? slot.FlashRestore : slot.FlashRestore;
+            if (slot.MatchActive && slot.Saved is null) slot.Saved = slot.FlashRestore;
             slot.FlashRestore = null;
             slot.FlashRunning = false;
             JsonNode? body = steady is { } s ? Solid(s.Color, "solid", s.Brightness) : restore;
