@@ -6,13 +6,13 @@ namespace MatchPulse;
 
 /// <summary>
 /// The Match Note on screen (see <see cref="MatchNote"/>): topmost, click-through, never takes the focus, no taskbar entry,
-/// like <see cref="Overlay"/>. Slides in from the nearest free monitor edge, shows the result for about 10 s, then fades out.
-/// As a preview (<c>Set position</c>) it can be dragged instead and reports where in <see cref="Moved"/>.
+/// like <see cref="Overlay"/>. Slides in from the nearest free monitor edge, stays where it was placed with the last state
+/// until the next <c>match_started</c> updates it in place. As a preview (<c>Set position</c>) it can be dragged instead and
+/// reports where in <see cref="Moved"/>.
 /// </summary>
 sealed class MatchNoteForm : Form
 {
     const int WsExTopmost = 0x8, WsExTransparent = 0x20, WsExToolWindow = 0x80, WsExLayered = 0x80000, WsExNoActivate = 0x08000000, WmNcHitTest = 0x84, HtCaption = 2;
-    static readonly TimeSpan ResultShown = TimeSpan.FromSeconds(10);
     readonly bool _preview;
     readonly System.Windows.Forms.Timer _timer = new() { Interval = 15 };
     MatchNoteView _view = null!;
@@ -20,8 +20,6 @@ sealed class MatchNoteForm : Form
     bool _dark = true;
     Rectangle _monitor;
     Point _target;
-    DateTime? _fadeAt;
-    double _opacity;
     long _second;
     Font? _font;
 
@@ -45,14 +43,12 @@ sealed class MatchNoteForm : Form
     public void Show(MatchNoteView view, Config config, Rectangle monitor)
     {
         var settings = config.MatchNote;
-        var newMatch = _view?.StartedAt != view.StartedAt;
         _view = view;
         _language = config.UiLanguage;
         _dark = config.Theme == "dark" || config.Theme == "system" && Registry.GetValue(
             @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) is 0;
         var monitorChanged = _monitor != monitor;
         _monitor = monitor;
-        _opacity = settings.Opacity;
         if (_font?.Size != settings.FontSize)
         {
             _font?.Dispose();
@@ -62,14 +58,12 @@ sealed class MatchNoteForm : Form
         _target = target.Location;
         Size = target.Size;
         BackColor = _dark ? Color.FromArgb(22, 26, 32) : Color.FromArgb(248, 249, 251);
-        _fadeAt = view.Result is null || _preview ? null : _fadeAt ?? DateTime.Now + ResultShown;
-        if (!Visible || (newMatch || monitorChanged) && !_preview)
+        Opacity = settings.Opacity; // also after the result: the note stays until the next Match
+        if (!Visible || (monitorChanged && !_preview)) // a shown note stays where it is, a shown preview keeps where it was dragged
         {
-            if (!Visible || newMatch || _fadeAt is null) Opacity = _opacity;
             Location = _preview ? _target : MatchNote.SlideFrom(monitor, target, [.. Screen.AllScreens.Select(s => s.Bounds).Where(b => b != monitor)]);
             if (!Visible) Show();
         }
-        else if (_fadeAt is null) Opacity = _opacity; // a shown preview keeps where it was dragged
         _timer.Start();
         Invalidate();
     }
@@ -105,11 +99,6 @@ sealed class MatchNoteForm : Form
     {
         if (Location != _target && !_preview) // slide in, a fifth of the way each tick
             Location = new Point(Step(Left, _target.X), Step(Top, _target.Y));
-        if (_fadeAt is { } at && DateTime.Now >= at)
-        {
-            Opacity -= 0.03;
-            if (Opacity <= 0.05) Close();
-        }
         if (Environment.TickCount64 / 1000 != _second) // the duration, once a second
         {
             _second = Environment.TickCount64 / 1000;

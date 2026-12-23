@@ -21,7 +21,7 @@ The mode and map of a Match, as the lobby shows them top left before it starts (
 _Avoid_: title, lobby name
 
 **Match Note**:
-The visible note about the running Match on one of the Player's monitors: Match Name, Kills, duration and, at the end, victory or defeat. Always on another monitor when two or more monitors are connected; over the game only with a single monitor.
+The visible note about the running Match on one of the Player's monitors: Match Name, Kills, duration and, at the end, victory or defeat. It stays at its position with the last state until the next `match_started` replaces it, and hides when MatchPulse is paused or the game closes. Always on another monitor when two or more monitors are connected; over the game only with a single monitor.
 _Avoid_: overlay (that is the OBS page), toast, popup
 
 **Match Recording**:

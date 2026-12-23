@@ -94,6 +94,7 @@ sealed class TrayApp : ApplicationContext
                     {
                         _noteMonitors.OnGameRunningChanged(false);
                         Overlay.CloseStaying(); // a source without a picture is no longer relevant
+                        _note.Pause(); // no new Match can replace it, and a late match_ended must not show it again
                         ShowInstalledUpdate();
                     }
                 }, null);
@@ -407,7 +408,8 @@ sealed class TrayApp : ApplicationContext
         _liveWindow.Show();
     }
 
-    // The Match Note on the monitor the settings choose; hidden when off, paused or outside a Match.
+    // The Match Note on the monitor the settings choose; hidden when off or paused, and kept with its last state
+    // (result, Match Name, kills, duration) until the next Match.
     void ShowNote(MatchNoteView? view)
     {
         _noteView = view;
@@ -423,11 +425,7 @@ sealed class TrayApp : ApplicationContext
             var form = _noteForm;
             form.FormClosed += (_, _) =>
             {
-                if (_noteForm == form)
-                {
-                    _noteMonitorTimer.Stop();
-                    if (_noteView?.Result is not null) _noteView = null; // faded out after the result
-                }
+                if (_noteForm == form) _noteMonitorTimer.Stop();
             };
         }
         var monitor = _noteMonitors.ForMatch(view.StartedAt, Config.MatchNote.Monitor);
