@@ -999,6 +999,78 @@ public sealed class WledSoundTests
     }
 
     [Fact]
+    public async Task A_third_preview_trimming_a_split_older_preview_still_removes_every_part_of_the_older_preview()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var device = new WledDevice("d1", "Desk", host,
+            [
+                new WledRule("r1", "kill", "flash", "#FF0000", "solid", 0.45),                  // A: LEDs 1-30
+                new WledRule("r2", "death", "flash", "#0000FF", "solid", 0.15, Target: "p1"),   // B: LEDs 15-20 (splits A into 0..14 and 20..30)
+                new WledRule("r3", "redsec_victory", "flash", "#00FF00", "solid", 0.85, Target: "head"), // C: LEDs 1-5 (trims A's left part to 5..14)
+            ],
+            new SteadyLightSettings
+            {
+                Mode = "sectors",
+                Sectors = [new("head", "health", 1, 5), new("p1", "plate1", 15, 20), new("p2", "plate2", 21, 30)],
+            });
+        var sink = new WledSink(new HttpClient(controller), device, (_, e) => later.Add(e));
+
+        await sink.SendAsync(Event("kill"), default);
+        await sink.SendAsync(Event("death"), default);
+        await sink.SendAsync(Event("redsec_victory"), default);
+
+        var temp = controller.Segments.Where(s => (int?)s["id"] != 0).ToList();
+        Assert.Equal([(0, 5, "[0,255,0]"), (5, 14, "[255,0,0]"), (14, 20, "[0,0,255]"), (20, 30, "[255,0,0]")],
+            temp.Select(s => ((int)s["start"]!, (int)s["stop"]!, s["col"]![0]!.ToJsonString())).OrderBy(x => x.Item1).ToList());
+
+        await Until(() => later.Count >= 2); // B and A have both ended; C is still running
+        await Task.Delay(50);
+
+        var remaining = controller.Segments.Where(s => (int?)s["id"] != 0).ToList();
+        Assert.DoesNotContain(remaining, s => s["col"]![0]!.ToJsonString() == "[255,0,0]");
+        Assert.DoesNotContain(remaining, s => (int)s["start"]! == 5 && (int)s["stop"]! == 14);
+        Assert.DoesNotContain(remaining, s => (int)s["start"]! == 20 && (int)s["stop"]! == 30);
+
+        await Until(() => later.Count >= 3); // C ends too
+        await Task.Delay(50);
+
+        Assert.All(later, e => Assert.Null(e));
+        var back = Assert.Single(controller.Segments);
+        Assert.Equal((0, "[255,160,40]", 9), ((int)back["id"]!, Col(controller, 0), (int)back["fx"]!));
+    }
+
+    [Fact]
+    public async Task A_sector_flash_ending_after_a_colour_change_uses_the_colour_that_is_set_by_now()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var first = new WledSink(new HttpClient(controller),
+            SectorDevice(host, new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.5, Target: "p1")), (_, e) => later.Add(e));
+
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 1, "middle");          // p1 shows purple
+        await first.SendAsync(Event("kill"), default); // p1 flashes red
+
+        var second = new WledSink(new HttpClient(controller), new WledDevice("d1", "Desk", host, null,
+            new SteadyLightSettings
+            {
+                Mode = "sectors",
+                PlateColor = "#00FF00",
+                Sectors = [new("health", "health", 1, 10), new("p1", "plate1", 15, 20), new("p2", "plate2", 21, 30)],
+            }));
+        await first.ReplacedAsync([second]);
+
+        await Until(() => later.Count > 0);
+        await Task.Delay(50);
+
+        Assert.Null(Assert.Single(later));
+        Assert.Equal("[0,255,0]", Col(controller, 3)); // p1 shows green, not the old purple
+    }
+
+    [Fact]
     public async Task A_Match_whose_state_cannot_be_read_sends_no_sector_layout()
     {
         var host = NewHost();
