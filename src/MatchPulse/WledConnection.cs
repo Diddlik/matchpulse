@@ -446,17 +446,33 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             if (connectedAt is { } at && DateTimeOffset.UtcNow - at >= _options.StableConnectionTime)
                 backoff = _options.InitialBackoff;
             // Probe HTTP before the next attempt: the connection keeps working over HTTP, or counts as disconnected.
-            SetState(await ProbeAsync().ConfigureAwait(false) ? WledConnectionState.ConnectedHttp : WledConnectionState.Disconnected);
+            var probeOk = await ProbeAsync().ConfigureAwait(false);
             if (_disposed || _stopping.IsCancellationRequested) break;
+            var nextState = probeOk ? WledConnectionState.ConnectedHttp : WledConnectionState.Disconnected;
             var wait = ComputeBackoffWait(backoff, _options.BackoffJitter, _jitter.NextDouble(), _options.MaxBackoff);
             var retry = new CancellationTokenSource();
+            bool stateChanged = false;
             lock (_gateLock)
             {
+                if (_disposed || _stopping.IsCancellationRequested)
+                {
+                    retry.Dispose();
+                    break;
+                }
+                if (_state != nextState)
+                {
+                    var previous = _state;
+                    _state = nextState;
+                    if (nextState == WledConnectionState.ConnectedHttp) _errorLogged = false;
+                    stateChanged = true;
+                    _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, previous, nextState);
+                }
                 _inBackoff = true; // Dispose must be able to end the wait; tests watch for it
                 _earlyRetry = retry;
             }
             try
             {
+                if (stateChanged) StateChanged?.Invoke(nextState);
                 using var waitDeadline = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token, retry.Token);
                 await Task.Delay(wait, waitDeadline.Token).ConfigureAwait(false);
             }

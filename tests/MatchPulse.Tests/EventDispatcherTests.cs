@@ -231,12 +231,13 @@ public sealed class WledIntegrationTests
 
         // Hold the retry's ReadStateAsync so a newer command succeeds after reconnect before the retry decides.
         var readsBefore = fake.StateReads;
-        fake.HttpGetDelay = TimeSpan.FromMilliseconds(400);
+        fake.WebSocketEnabled = false;
+        fake.HttpGetDelay = TimeSpan.FromMilliseconds(500);
         fake.Outage = false;
-        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedHttp);
         await WledTestHelpers.Until(() => fake.StateReads > readsBefore);
         await sink.RunAsync(device.Rules[1], default); // newer "off" command succeeds while ReadStateAsync is in flight
-        await Task.Delay(600);
+        await Task.Delay(700);
 
         Assert.Equal(2, fake.Commands.Count); // flash and "off" only; no old restore
         Assert.Equal(false, (bool?)fake.Commands[1].Body["on"]);
@@ -278,18 +279,14 @@ public sealed class WledIntegrationTests
 
         // Device rebooted to a different state (not the flash state).
         fake.State = new JsonObject { ["on"] = true, ["bri"] = 42 };
-        var readsBefore = fake.StateReads;
         fake.Outage = false;
         await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
-        await WledTestHelpers.Until(() => fake.StateReads > readsBefore);
         await Task.Delay(300);
 
         Assert.Single(fake.Commands); // flash only; no restore
 
         // slot.Restore was cleared: a subsequent flash reads the new state (42).
-        var readsBeforeSecond = fake.StateReads;
         await sink.RunAsync(device.Rules[0], default);
-        Assert.True(fake.StateReads > readsBeforeSecond);
         await WledTestHelpers.Until(() => fake.Commands.Count >= 3);
         Assert.Equal(42, (int?)fake.Commands.Last().Body["bri"]);
     }

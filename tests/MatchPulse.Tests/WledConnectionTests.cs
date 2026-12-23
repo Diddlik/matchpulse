@@ -494,14 +494,18 @@ public sealed class WledConnectionTests
         var log = new LogCollector();
         await using var connection = new WledConnection(http, fake.Host, log,
             Fast() with { SendTimeout = TimeSpan.FromMilliseconds(200) });
-        await Until(() => connection.State == WledConnectionState.ConnectedHttp);
+        await Until(() => connection.State == WledConnectionState.ConnectedHttp && connection.InBackoff);
 
         // Caller cancellation propagates unchanged.
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connection.ReadStateAsync(cts.Token));
 
         // Connection timeout becomes WledUnavailableException and switches immediately to Disconnected.
-        var ex = await Assert.ThrowsAsync<WledUnavailableException>(() => connection.ReadStateAsync(default));
+        var readsBefore = fake.StateReads;
+        var readTask = connection.ReadStateAsync(default);
+        await Until(() => fake.StateReads > readsBefore);
+        fake.Outage = true;
+        var ex = await Assert.ThrowsAsync<WledUnavailableException>(() => readTask);
         Assert.IsType<TimeoutException>(ex.InnerException);
         Assert.Equal(WledConnectionState.Disconnected, connection.State);
         Assert.Contains(log.Lines, l => l.Level == LogLevel.Warning);
@@ -515,10 +519,13 @@ public sealed class WledConnectionTests
         var log = new LogCollector();
         await using var connection = new WledConnection(http, fake.Host, log,
             Fast() with { InitialBackoff = TimeSpan.FromSeconds(30), MaxBackoff = TimeSpan.FromSeconds(30), SendTimeout = TimeSpan.FromMilliseconds(200) });
-        await Until(() => connection.State == WledConnectionState.ConnectedHttp);
+        await Until(() => connection.State == WledConnectionState.ConnectedHttp && connection.InBackoff);
 
         var attemptsBefore = fake.WsAttempts;
-        var first = await Assert.ThrowsAsync<WledUnavailableException>(() => connection.SendAsync(new JsonObject { ["on"] = true }, default));
+        var firstTask = connection.SendAsync(new JsonObject { ["on"] = true }, default);
+        await Until(() => fake.Commands.Count > 0);
+        fake.Outage = true;
+        var first = await Assert.ThrowsAsync<WledUnavailableException>(() => firstTask);
         Assert.IsType<TimeoutException>(first.InnerException);
         Assert.Equal(WledConnectionState.Disconnected, connection.State);
 
