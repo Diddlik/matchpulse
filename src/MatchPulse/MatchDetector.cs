@@ -88,11 +88,12 @@ public sealed class MatchDetector
     DateTimeOffset _spectateSeenAt;
 
     // REDSEC: the Player's armour plates (0-2 blocks above the health bar) and the level of their health bar, read
-    // column-wise over its width. Both are read only while the plate bar is on screen (health bar visible) and the
-    // Player neither spectates nor is dead; the first value is only learned and a change needs K consecutive checks
-    // (Cue.PlatesLeft.K, Cue.HealthLevel.K). Both stop at the spectate label's first check and are learned again
-    // afterwards. Only confirmed changes are sent: plates_zero, plates_one or plates_two, and health_full,
-    // health_middle or health_critical (>= 80 %, 25-79 %, < 25 %) with the measured health as a whole percent.
+    // column-wise over its width. Both stop at the spectate label's first check (while the Player spectates or is
+    // dead) and are learned again afterwards; the first value is only learned and a change needs K consecutive checks
+    // (Cue.PlatesLeft.K, Cue.HealthLevel.K). The plates need the health bar above Cue.HealthBar's visibility threshold;
+    // the health is read on its own, so a bar that reads cleanly is read even below it. Only confirmed changes are
+    // sent: plates_zero, plates_one or plates_two, and health_full, health_middle or health_critical
+    // (>= 80 %, 25-79 %, < 25 %) with the measured health as a whole percent.
     readonly LevelTally<int> _plates = new(Cue.PlatesLeft.K);
     readonly LevelTally<string> _health = new(Cue.HealthLevel.K);
 
@@ -188,24 +189,26 @@ public sealed class MatchDetector
             _health.Reset();
             return;
         }
-        // No health bar in either layout means no plate bar on screen (knocked down, menus, redeploy): the running
-        // confirmations are dropped and the last confirmed values stay, so checks across the gap never add up to a change.
+        // No health bar above Cue.HealthBar's visibility threshold in either layout means no plate bar on screen
+        // (knocked down, menus, redeploy): the running plate confirmation is dropped and the last confirmed value
+        // stays, so checks across the gap never add up to a change. The fill reading below does not share the gate:
+        // a bar that reads cleanly is read even below the threshold (a bar on its last sliver of health).
         var healthVisible = ColourShare(frame.Image, Cue.HealthBar, HealthGreen) >= Cue.HealthBar.Threshold
             || ColourShare(frame.Image, Cue.HealthBarNative, HealthGreenPale) >= Cue.HealthBar.Threshold;
-        if (!healthVisible)
+        if (healthVisible)
         {
-            _plates.Drop();
-            _health.Drop();
-            return;
+            var left = Math.Max(ColourShare(frame.Image, Cue.PlatesLeft, PlatesPurple), ColourShare(frame.Image, Cue.PlatesLeftNative, PlatesPurple));
+            var right = Math.Max(ColourShare(frame.Image, Cue.PlatesRight, PlatesPurple), ColourShare(frame.Image, Cue.PlatesRightNative, PlatesPurple));
+            var plates = (left >= Cue.PlatesLeft.Threshold ? 1 : 0) + (right >= Cue.PlatesLeft.Threshold ? 1 : 0);
+            if (_plates.Update(plates, frame.Timestamp) is { } change)
+            {
+                _log.LogInformation("Cue {Cue} seen: {Plates} plates at {At:O}", Cue.PlatesLeft.Name, change.Value, change.At);
+                events.Add(Emit(PlateEvent(change.Value), change.At, new() { ["plates"] = Count(change.Value) }));
+            }
         }
-        var left = Math.Max(ColourShare(frame.Image, Cue.PlatesLeft, PlatesPurple), ColourShare(frame.Image, Cue.PlatesLeftNative, PlatesPurple));
-        var right = Math.Max(ColourShare(frame.Image, Cue.PlatesRight, PlatesPurple), ColourShare(frame.Image, Cue.PlatesRightNative, PlatesPurple));
-        var plates = (left >= Cue.PlatesLeft.Threshold ? 1 : 0) + (right >= Cue.PlatesLeft.Threshold ? 1 : 0);
-        if (_plates.Update(plates, frame.Timestamp) is { } change)
-        {
-            _log.LogInformation("Cue {Cue} seen: {Plates} plates at {At:O}", Cue.PlatesLeft.Name, change.Value, change.At);
-            events.Add(Emit(PlateEvent(change.Value), change.At, new() { ["plates"] = Count(change.Value) }));
-        }
+        else _plates.Drop();
+        // The health is read on its own: a missing bar reads nothing (no green at the region's left edge) and a
+        // covered or contradictory one reads nothing either, so those keep the last confirmed level.
         if (HealthPercent(frame.Image) is { } percent)
         {
             if (_health.Update(HealthStep(percent), frame.Timestamp) is { } level)

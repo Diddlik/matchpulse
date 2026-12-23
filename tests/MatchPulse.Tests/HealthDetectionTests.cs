@@ -56,6 +56,34 @@ public class HealthDetectionTests
         Assert.Equal(["50", "100"], events.Select(e => e.Data["health"]));
     }
 
+    [Theory]
+    [InlineData(80, 1, "health_full")] // from critical: 80 % confirms full; from full (100) it would stay full
+    [InlineData(79, 100, "health_middle")]
+    [InlineData(25, 100, "health_middle")]
+    [InlineData(24, 100, "health_critical")]
+    public void A_drawn_bar_at_a_boundary_yields_its_step_and_its_percent(int percent, int before, string type)
+    {
+        // The drawn bar of exactly this percent, read back through the detector from a bar at another level:
+        // its event type and its health value.
+        var events = Run(Health(before, 10), Health(percent, 10));
+
+        var health = Assert.Single(events);
+        Assert.Equal(type, health.Type);
+        Assert.Equal(percent.ToString(), health.Data["health"]);
+    }
+
+    [Fact]
+    public void A_near_empty_bar_below_the_visibility_threshold_still_confirms_its_change()
+    {
+        // 2 % fills about 5 of the 240 columns, too little green to pass Cue.HealthBar's 0.03 visibility check;
+        // the clean fill reading recognises the bar anyway, so the confirmed change is a single health_critical.
+        var events = Run(Health(100, 10), Health(2, 10));
+
+        var health = Assert.Single(events);
+        Assert.Equal("health_critical", health.Type);
+        Assert.Equal("2", health.Data["health"]);
+    }
+
     [Fact]
     public void A_direct_jump_from_full_to_critical_yields_a_single_health_critical()
     {
