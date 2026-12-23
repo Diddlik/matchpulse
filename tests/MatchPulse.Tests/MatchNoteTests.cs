@@ -38,6 +38,49 @@ public sealed class MatchNoteTests
     }
 
     [Fact]
+    public async Task The_ended_Match_stays_the_last_view_until_the_next_match_started()
+    {
+        await Send(Event("match_started", 1, ("mode", "RAPID ROYALE – TRIOS"), ("map", "MIRAK-TAL")));
+        await Send(Event("kill", 2, ("kills", "5")));
+        await Send(Event("match_ended", 3, ("result", "victory")));
+        var ended = new MatchNoteView("RAPID ROYALE – TRIOS", "MIRAK-TAL", 5, Start.AddMinutes(1), "victory", Start.AddMinutes(3));
+        // Nothing else arrives (the lobby, a long wait): the note is never hidden and keeps the ended view.
+        Assert.Equal([false, false, false], _shown.Take(3).Select(v => v is null));
+        Assert.Equal(ended, _shown[^1]);
+
+        await Send(Event("match_started", 4, ("mode", "AIRBORNE"), ("map", "CASPIAN BORDER")));
+        Assert.Equal(new MatchNoteView("AIRBORNE", "CASPIAN BORDER", 0, Start.AddMinutes(4), null), _shown[^1]);
+    }
+
+    [Fact]
+    public async Task The_next_Match_resets_kills_result_and_end_time()
+    {
+        await Send(Event("match_started", 1));
+        await Send(Event("kill", 2, ("kills", "7")));
+        await Send(Event("match_ended", 3, ("result", "defeat")));
+        await Send(Event("match_started", 4));
+        await Send(Event("kill", 5, ("kills", "1")));
+
+        Assert.Equal("defeat", _shown[2]!.Result);
+        Assert.Equal(7, _shown[2]!.Kills);
+        Assert.Equal(new MatchNoteView(null, null, 0, Start.AddMinutes(4), null), _shown[3]);
+        Assert.Equal(new MatchNoteView(null, null, 1, Start.AddMinutes(4), null), _shown[^1]);
+        Assert.Null(_shown[^1]!.EndedAt);
+    }
+
+    [Fact]
+    public async Task Pause_after_match_ended_hides_the_note_and_a_late_match_ended_does_not_show_it()
+    {
+        await Send(Event("match_started", 1));
+        await Send(Event("kill", 2, ("kills", "3")));
+        await Send(Event("match_ended", 3, ("result", "victory")));
+        _note.Pause();
+        await Send(Event("match_ended", 4, ("result", "defeat")));
+
+        Assert.Equal([false, false, false, true], _shown.Select(v => v is null));
+    }
+
+    [Fact]
     public async Task Kills_outside_a_Match_show_nothing()
     {
         await Send(Event("kill", 1));

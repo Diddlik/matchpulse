@@ -11,7 +11,8 @@ public sealed record NoteMonitor(string Id, Rectangle Bounds, bool Primary);
 
 /// <summary>
 /// The Match Note as an Event Sink: follows the Match and raises <see cref="Changed"/> with what to show, null to hide.
-/// Kills outside a Match show nothing. After <see cref="Pause"/> it stays hidden until the next <c>match_started</c>.
+/// Kills outside a Match show nothing. The last view (result, Match Name, kills, duration) stays shown until the next
+/// <c>match_started</c> replaces it. After <see cref="Pause"/> it stays hidden until the next <c>match_started</c>.
 /// <see cref="Changed"/> is raised on the calling thread.
 /// </summary>
 public sealed class MatchNote : IEventSink
@@ -46,7 +47,8 @@ public sealed class MatchNote : IEventSink
         return Task.CompletedTask;
     }
 
-    /// <summary>MatchPulse paused: hide at once.</summary>
+    /// <summary>MatchPulse paused or the game closed: hide at once and forget the view, so a late <c>match_ended</c>
+    /// cannot bring it back.</summary>
     public void Pause()
     {
         lock (_lock) _view = null;
