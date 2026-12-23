@@ -166,3 +166,24 @@ Gaps and limits:
 - Grey blocks mean "empty" (seen on a living Player in `kill_jammer_1119-2047`); whether the downed state also greys them could not be told, because the knocked-down Player has no panel at all.
 - While spectating, the Player's own row keeps grey bars and the count pauses at the first spectate-label check. Outside the German game language there is no label (as for the death event), so spectated Squad plates could be read — an accepted limit until English footage shows more.
 - No Jammer state is documented for the `en_*` clips; the Jammer behaviour above is measured on the German clips only.
+
+## Addendum: Health level (ticket MP-48487FA6F3FF)
+
+The green health bar under the plate blocks is also the fill readout, not just the plate bar's visibility check. Its fill is measured column-wise over the bar's whole width: a column counts as green once at least 3 of its rows fall in the layout's green band, and the fill is the run of green columns from the bar's left edge rightwards, a gap of up to 3 columns tolerated within it. The result is a whole percent. The reading is null (unreadable, the last level stays) when nothing green sits at the bar's left edge or when green shows beyond the run — a covered bar or the scene matching the band. The layout is chosen by the health bar share (`HealthBar` vs `HealthBarNative`), as for the plates; the regions are wider than the visibility checks:
+
+| Cue | Region at (x, y, w, h) | Band |
+|---|---|---|
+| `HealthLevel` | 672, 1332, 240, 10 (2560×1440, the plate blocks' width) | the vivid `HealthGreen` band |
+| `HealthLevelNative` | 304, 998, 182, 10 (native 1920×1080 layout) | the pale `HealthGreenPale` band |
+
+The level confirms with K = 3 consecutive checks like the plate value (the first level of a Match is only learned; both counters reset at the spectate label's first check, at death and at the Match start): full at 80 % and above, middle from 25 %, critical below; a confirmed change sends `health_full`, `health_middle` or `health_critical` with `data.health` as a whole percent.
+
+Measured on the fixture clips at 10 checks per second:
+
+- **Full:** most clips read 95-100 % (`kill_direct_1108-2157`, `knock_squad-finishes_1108-2157` at 89 %, `kill_then-wipe-credit_1105-2139`), so a confirmed level there is always full and no health event is sent (their `.expected.json` contain none).
+- **Around half:** `kill_jammer_1119-2047` reads a steady 48 % (middle) from 1.4 s on after the bar re-renders (0.7-1.3 s, share 0.004-0.19); its one full check at 0 s is too short to confirm, so 48 % is the learned first value and no event is sent either.
+- **Dips that must not confirm:** `defeat_1108-2311` falls 95 → 73 → 52 % in the 0.3 s before the death screen (one check each), `kill_then-wipe-credit_1105-2139` reads 60 % once at 0.1 s, `kill_direct_1108-2157` reads 5 % and 7 % once at 3.0 and 3.2 s while the bar re-renders: K = 3 drops all of them.
+- **Unreadable while re-rendering:** the bar over a bright scene or mid-animation reads no clean run (`knock_squad-finishes_1108-2157` at 2.5-4.3 s with share 0.25-0.49, `kill_finish-downed_1105-2236` at 0.9-2.2 s), so it never fakes a change.
+- **Fixtures:** `plates-two.png` reads 100 %, `plates-one.png` about 90 %, `plates-zero.png` 48 %.
+
+The pale native bar reads 97-100 % whenever it reads cleanly on the `en_*` clips; over busy scenes the pale band also matches background pixels, which the beyond-the-run rule rejects as unreadable. The `en_*` clips therefore send no health event, like their plate events. Limits: a bar in another colour than green (low health may recolour it) reads as unreadable, and `health_critical` would stay out; there is no hysteresis at the 80 % and 25 % borders, so health oscillating around a border sends one event per crossing.

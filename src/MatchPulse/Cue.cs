@@ -82,6 +82,18 @@ public sealed record Cue(string Name, string Template, Rect2d SearchRegion, doub
     /// MatchDetector): at most 0.005 while hidden there, 0.33-0.80 while shown, so the same threshold 0.03 applies.</summary>
     public static readonly Cue HealthBarNative = new("health_bar_native", "", new Rect2d(304 / 1920.0, 998 / 1080.0, 182 / 1920.0, 10 / 1080.0), 0.03, 1);
 
+    // The fill of the health bar is read column-wise over the bar's whole width (MatchDetector.HealthLevel):
+    // the green columns from the bar's left edge rightwards, a small gap tolerated, green beyond the fill unreadable.
+    // These regions are wider than HealthBar / HealthBarNative, which only check that the bar is on screen.
+
+    /// <summary>REDSEC: the Player's whole health bar for reading its fill, x 672-911, y 1332-1341 at 2560x1440
+    /// (the plate blocks' width; <see cref="HealthBar"/> is narrower). Scored by MatchDetector.FillLevel, not by its
+    /// share; <see cref="Threshold"/> unused. A confirmed change needs K = 3 consecutive checks like the plate value.</summary>
+    public static readonly Cue HealthLevel = new("health_level", "", new Rect2d(672 / 2560.0, 1332 / 1440.0, 240 / 2560.0, 10 / 1440.0), 0, 3);
+
+    /// <inheritdoc cref="HealthLevel"/> In the native 1920x1080 layout, x 304-486, y 998-1008, the paler green band.</summary>
+    public static readonly Cue HealthLevelNative = new("health_level_native", "", new Rect2d(304 / 1920.0, 998 / 1080.0, 182 / 1920.0, 10 / 1080.0), 0, 3);
+
     /// <summary>Multiplayer: emblem of the banner at the end of a round, 2-3 s long. Its shape depends on the mode (Conquest: shield,
     /// Team Deathmatch: hexagon with a skull, Escalation: shield with a flag, Annihilation: shield with a burst), its colour on the result (blue "SIEG", red "NIEDERLAGE"), so both shapes are
     /// matched as a blue and as a red mask. Banners score 0.95-0.97; other frames at most 0.62 (all samples, REDSEC and rounds).</summary>

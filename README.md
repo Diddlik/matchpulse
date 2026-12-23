@@ -88,6 +88,7 @@ Every event is a JSON object, the same for every target:
 | `knockdown` | you knock an opponent down (REDSEC), together with its `kill` | – |
 | `death` | you are eliminated and spectate (REDSEC, German game language so far) | – |
 | `plates_zero`, `plates_one`, `plates_two` | your armour plates in REDSEC changed to 0, 1 or 2 (the first value of a match is only learned, not sent) | `plates`: `0`, `1`, `2` |
+| `health_full`, `health_middle`, `health_critical` | your health in REDSEC crossed a level: full at 80 % and above, middle from 25 %, critical below (the first level of a match is only learned, not sent) | `health`: your health as a whole percent |
 | `match_ended` | victory or defeat screen, game closed, or the HUD gone for 2 minutes | `result`: `victory`, `defeat`, `unknown`; `reason`: `end_screen`, `hud_lost`, `game_exited`, `stopped`; `kills`; `game`: `redsec`, `multiplayer` |
 
 `matchId` groups the events of one match; kills in regular multiplayer have `matchId: null`. `sequence` counts the events of a match from 1. `occurredAt` is when the moment was first seen. The **Send test event** button sends `"type": "test"`.
