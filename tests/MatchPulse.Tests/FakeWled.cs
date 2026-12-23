@@ -59,6 +59,10 @@ sealed class FakeWled : IDisposable
     /// <summary>Delays the first state message of every WebSocket by this long, to hold a handshake open.</summary>
     public TimeSpan HandshakeDelay { get; set; }
 
+    /// <summary>Delays every answer after the first state message by this long, so a command waits for its reply
+    /// while other traffic (like an HTTP read) happens in between.</summary>
+    public TimeSpan WsReplyDelay { get; set; }
+
     /// <summary>Commands recorded with the path they arrived on ("ws" or "http"); <c>{"v":true}</c> alone is no command.</summary>
     public List<(string Via, JsonObject Body)> Commands { get; } = [];
 
@@ -70,6 +74,9 @@ sealed class FakeWled : IDisposable
     public int WsAttempts;
     public int MaxConcurrentWsAttempts;
     int _wsInFlight;
+
+    /// <summary>WebSocket attempts running right now, also while they are held open without an answer.</summary>
+    public int WsInFlight => Volatile.Read(ref _wsInFlight);
 
     /// <summary>Changes the state and pushes it to every open WebSocket, like a change made on the device itself.</summary>
     public void ChangeState(JsonObject state)
@@ -203,12 +210,20 @@ sealed class FakeWled : IDisposable
                 // A message with only "v" asks for the state (handshake or a command copy); anything else is a command.
                 if (message is JsonObject { } obj && obj.AsObject().All(p => p.Key == "v"))
                 {
-                    if (!SilentAfterState) await SendAsync(ws, FullState()); // answers may stay silent
+                    if (!SilentAfterState) // answers may stay silent
+                    {
+                        if (WsReplyDelay > TimeSpan.Zero) await Task.Delay(WsReplyDelay);
+                        await SendAsync(ws, FullState());
+                    }
                     continue;
                 }
                 if (message is not JsonObject command) continue;
                 lock (Commands) Commands.Add(("ws", (JsonObject)command.DeepClone()!));
-                if (!SilentAfterState) await SendAsync(ws, new JsonObject { ["success"] = true });
+                if (!SilentAfterState)
+                {
+                    if (WsReplyDelay > TimeSpan.Zero) await Task.Delay(WsReplyDelay);
+                    await SendAsync(ws, new JsonObject { ["success"] = true });
+                }
             }
         }
         finally { _webSockets.TryRemove(ws, out _); }

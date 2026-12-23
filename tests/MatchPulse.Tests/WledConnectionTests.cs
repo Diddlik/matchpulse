@@ -20,7 +20,8 @@ public sealed class WledConnectionTests
         MaxBackoff = TimeSpan.FromMilliseconds(200),
         BackoffJitter = 0,
         StableConnectionTime = TimeSpan.FromMilliseconds(200),
-        ConnectTimeout = TimeSpan.FromSeconds(2),
+        // Long: a connection held open by a delayed handshake must stay open while a test works, not time out.
+        ConnectTimeout = TimeSpan.FromSeconds(30),
         KeepAliveInterval = TimeSpan.FromSeconds(1),
         KeepAliveTimeout = TimeSpan.FromSeconds(2),
         ResponseTimeout = TimeSpan.FromMilliseconds(300),
@@ -56,7 +57,8 @@ public sealed class WledConnectionTests
     {
         using var fake = new FakeWled();
         using var http = new HttpClient();
-        await using var connection = new WledConnection(http, fake.Host, new LogCollector(), Fast());
+        var log = new LogCollector();
+        await using var connection = new WledConnection(http, fake.Host, log, Fast());
         await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
 
         await connection.SendAsync(new JsonObject { ["on"] = true }, default);
@@ -66,10 +68,12 @@ public sealed class WledConnectionTests
         Assert.Equal(true, (bool?)first.Body["on"]);
         Assert.Equal(true, (bool?)first.Body["v"]); // the copy asks the controller for its state
 
-        // The WebSocket dies: the connection keeps working over HTTP while it reconnects.
+        // The WebSocket dies: the loss of the established session shows as Reconnecting, then HTTP keeps the
+        // connection working while it reconnects.
         fake.WebSocketEnabled = false;
         fake.DropConnections();
         await Until(() => connection.State == WledConnectionState.ConnectedHttp);
+        Assert.Contains(log.Lines, l => l.Message.Contains("-> Reconnecting"));
         await connection.SendAsync(new JsonObject { ["on"] = false }, default);
         Assert.Equal("http", fake.Commands.Last().Via);
 
@@ -108,11 +112,12 @@ public sealed class WledConnectionTests
 
         // An external change arrives over the socket; once the connection has it, reads come from the cache.
         fake.ChangeState(new JsonObject { ["on"] = true, ["bri"] = 200 });
-        await UntilCacheServes(connection, fake);
+        await UntilCacheServes(connection, fake, 200);
 
-        // The socket dies and the device changes while it is down; the new session reconciles the state.
+        // The socket dies and the device changes while it is down; the new session reconciles the state with a
+        // message larger than the outgoing limit, which the connection must still accept.
         fake.DropConnections();
-        fake.ChangeState(new JsonObject { ["on"] = false, ["bri"] = 300 });
+        fake.ChangeState(new JsonObject { ["on"] = false, ["bri"] = 300, ["note"] = new string('x', 2048) });
         await Until(() => fake.WsAttempts >= 2 && connection.State == WledConnectionState.ConnectedWebSocket);
 
         var reads = fake.StateReads;
@@ -150,6 +155,20 @@ public sealed class WledConnectionTests
         fake.Outage = false;
         await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
         Assert.Empty(fake.Commands); // the failed commands were never caught up
+
+        // A reconnect attempt held open (the handshake stalls) while many commands run at the same time: the
+        // attempt stays open through the whole burst, only the loop ever connects, and every command runs.
+        var attemptsBefore = fake.WsAttempts;
+        fake.HandshakeDelay = TimeSpan.FromSeconds(30);
+        fake.DropConnections();
+        // A new attempt arrived and is held open without an answer.
+        await Until(() => fake.WsAttempts > attemptsBefore && fake.WsInFlight == 1);
+        await Task.WhenAll([.. Enumerable.Range(0, 30)
+            .Select(i => Task.Run(() => connection.SendAsync(new JsonObject { ["bri"] = i }, default)))]);
+        Assert.Equal(1, fake.WsInFlight); // the held attempt was never overlapped or replaced by another
+        Assert.Equal(1, fake.MaxConcurrentWsAttempts);
+        await Until(() => fake.Commands.Count >= 30);
+        Assert.All(fake.Commands, c => Assert.Equal("http", c.Via)); // the WebSocket never carried a command
     }
 
     [Fact]
@@ -180,17 +199,21 @@ public sealed class WledConnectionTests
     {
         using var fake = new FakeWled();
         using var http = new HttpClient();
-        await using var connection = new WledConnection(http, fake.Host, new LogCollector(), Fast());
+        // The answer limit is generous enough that all commands are surely sent before it runs out.
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(),
+            Fast() with { ResponseTimeout = TimeSpan.FromSeconds(2) });
         await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
 
-        fake.SilentAfterState = true; // the command goes out, but no answer ever arrives
-        await connection.SendAsync(new JsonObject { ["on"] = true }, default);
-        await Until(() => fake.Commands.Count > 0);
-        Assert.Equal("ws", Assert.Single(fake.Commands).Via);
+        fake.SilentAfterState = true; // the commands go out, but no answer ever arrives
+        for (var i = 0; i < 3; i++)
+            await connection.SendAsync(new JsonObject { ["on"] = true }, default);
+        await Until(() => fake.Commands.Count >= 3);
 
-        // The answer timer runs out: the socket is aborted and the WebSocket is rebuilt on its own.
+        // The deadline of the first command runs out even though two more commands followed: the socket is
+        // aborted and the WebSocket is rebuilt on its own, without pushing the deadline back.
         await Until(() => fake.WsAttempts >= 2 && connection.State == WledConnectionState.ConnectedWebSocket);
-        Assert.Equal("ws", Assert.Single(fake.Commands).Via); // the command was sent, not repeated over HTTP
+        Assert.Equal(3, fake.Commands.Count);
+        Assert.All(fake.Commands, c => Assert.Equal("ws", c.Via)); // all sent over the socket, none repeated over HTTP
     }
 
     [Fact]
@@ -203,7 +226,7 @@ public sealed class WledConnectionTests
 
         // Wait until the cache holds a state that reads serve without HTTP (see the external-change test for the pattern).
         fake.ChangeState(new JsonObject { ["on"] = true, ["bri"] = 200 });
-        await UntilCacheServes(connection, fake);
+        await UntilCacheServes(connection, fake, 200);
 
         await connection.SendAsync(new JsonObject { ["on"] = false }, default);
         var reads = fake.StateReads;
@@ -247,8 +270,10 @@ public sealed class WledConnectionTests
     {
         using var fake = new FakeWled { Outage = true };
         using var http = new HttpClient();
-        await using var connection = new WledConnection(http, fake.Host, new LogCollector(), Fast(backoffMs: 30_000));
-        await Until(() => fake.WsAttempts >= 1); // the first attempt failed; the loop now waits out a long backoff
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(),
+            Fast() with { InitialBackoff = TimeSpan.FromSeconds(30), MaxBackoff = TimeSpan.FromSeconds(30) });
+        // The first attempt failed and the long backoff has provably begun before Dispose is called.
+        await Until(() => fake.WsAttempts >= 1 && connection.InBackoff && connection.State == WledConnectionState.Disconnected);
 
         await DisposeWithLimit(connection);
         await DisposeWithLimit(connection); // DisposeAsync may be called several times
@@ -275,15 +300,87 @@ public sealed class WledConnectionTests
         await DisposeWithLimit(connection);
     }
 
-    /// <summary>Reads until one read is served from the cache (no HTTP read) with the pushed state.</summary>
-    static async Task UntilCacheServes(WledConnection connection, FakeWled fake)
+    [Fact]
+    public async Task The_connect_timeout_ends_an_open_silent_socket_too()
+    {
+        // The upgrade succeeds but no state message ever comes: the connect limit must bound the blocking
+        // receive as well, and HTTP stays reachable next to it.
+        using var fake = new FakeWled { HandshakeDelay = TimeSpan.FromSeconds(30) };
+        using var http = new HttpClient();
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(),
+            Fast() with { ConnectTimeout = TimeSpan.FromMilliseconds(500) });
+
+        await Until(() => fake.WsAttempts >= 2); // the first attempt hit the limit and was retried
+        Assert.NotEqual(WledConnectionState.ConnectedWebSocket, connection.State);
+        await Until(() => connection.State == WledConnectionState.ConnectedHttp); // the HTTP probe keeps answering
+    }
+
+    [Fact]
+    public async Task Queued_HTTP_commands_all_run_serialized_and_none_is_overtaken()
+    {
+        using var fake = new FakeWled { WebSocketEnabled = false }; // every command goes over HTTP
+        using var http = new HttpClient();
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(), Fast());
+        await Until(() => connection.State == WledConnectionState.ConnectedHttp);
+
+        // Many callers at once: each waits for its turn and runs, also when newer commands already wait.
+        await Task.WhenAll([.. Enumerable.Range(0, 10)
+            .Select(i => Task.Run(() => connection.SendAsync(new JsonObject { ["bri"] = i }, default)))]);
+
+        await Until(() => fake.Commands.Count >= 10);
+        Assert.Equal(10, fake.Commands.Count);
+        Assert.All(fake.Commands, c => Assert.Equal("http", c.Via));
+        Assert.Equal([.. Enumerable.Range(0, 10)], fake.Commands.Select(c => (int?)c.Body["bri"]).Order());
+    }
+
+    [Fact]
+    public async Task An_HTTP_read_overlapping_a_command_does_not_fill_the_cache_with_the_old_state()
+    {
+        using var fake = new FakeWled { WsReplyDelay = TimeSpan.FromSeconds(3) };
+        using var http = new HttpClient();
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(),
+            Fast() with { ResponseTimeout = TimeSpan.FromSeconds(10), CacheLockout = TimeSpan.FromMilliseconds(50) });
+        await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        // The command goes over the socket; its answer (still the old state) arrives three seconds later.
+        await connection.SendAsync(new JsonObject { ["on"] = true }, default);
+
+        // The read runs while the command waits for its answer, so its result may predate the command.
+        var state = await connection.ReadStateAsync(default);
+        Assert.Equal(128, state!.Brightness);
+
+        // Once the cache lockout passed, a serving cache would answer without HTTP; the read above must not
+        // have filled it, so the next read goes over HTTP again.
+        await Task.Delay(200);
+        var reads = fake.StateReads;
+        await connection.ReadStateAsync(default);
+        Assert.True(fake.StateReads > reads);
+    }
+
+    [Fact]
+    public void Backoff_waits_grow_but_never_pass_the_maximum()
+    {
+        var max = TimeSpan.FromSeconds(30);
+        for (var backoff = TimeSpan.FromMilliseconds(1); backoff <= max; backoff *= 2)
+            foreach (var sample in new[] { 0.0, 0.25, 0.5, 0.75, 1.0 })
+            {
+                var wait = WledConnection.ComputeBackoffWait(backoff, 0.25, sample, max);
+                Assert.True(wait > TimeSpan.Zero && wait <= max, $"{backoff} at {sample} waited {wait}.");
+            }
+        // Without a spread the wait is exactly the backoff, and the maximum cuts even a huge one.
+        Assert.Equal(TimeSpan.FromSeconds(5), WledConnection.ComputeBackoffWait(TimeSpan.FromSeconds(5), 0.25, 0.5, max));
+        Assert.Equal(max, WledConnection.ComputeBackoffWait(TimeSpan.FromDays(1), 0.25, 1.0, max));
+    }
+
+    /// <summary>Reads until one read is served from the cache (no HTTP read) with the pushed brightness.</summary>
+    static async Task UntilCacheServes(WledConnection connection, FakeWled fake, int brightness)
     {
         WledState? state = null;
         await Until(async () =>
         {
             var before = fake.StateReads;
             state = await connection.ReadStateAsync(default);
-            return state?.Brightness == 200 && fake.StateReads == before;
+            return state?.Brightness == brightness && fake.StateReads == before;
         });
         Assert.NotNull(state);
     }
