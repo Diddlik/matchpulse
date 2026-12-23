@@ -860,14 +860,18 @@ public sealed class HueTests
         var sink = new HueSink(new HttpClient(bridge), SectorBridge(host));
 
         await sink.SendAsync(Match("match_started", "redsec"), default);
-        Assert.Empty(bridge.Put); // nothing is painted before the first state
+        // Nothing is known yet: the sector lamps that were on are dark from the start of the Match, the one that was
+        // off (lamp 2) keeps its place without a command.
+        Assert.Equal(["lights/1/state " + HueSink.Off().ToJsonString(), "lights/3/state " + HueSink.Off().ToJsonString()],
+            bridge.Put.Select(Sent));
+        Assert.Equal("off", Lit(bridge, "1"));
         await Show(sink, 1, "middle");
 
         var yellow = HueSink.Colour("#EAB308", "solid", 255);
         var purple = HueSink.Colour("#A020F0", "solid", 255);
         Assert.Equal(
-            [$"lights/1/state {yellow.ToJsonString()}", $"lights/2/state {purple.ToJsonString()}", "lights/3/state " + HueSink.Off().ToJsonString()],
-            bridge.Put.Select(Sent));
+            [$"lights/1/state {yellow.ToJsonString()}", $"lights/2/state {purple.ToJsonString()}"],
+            bridge.Put.Skip(2).Select(Sent)); // lamp 3 is off already and stays off, nothing changes on it
 
         await Show(sink, 2, "middle");
         Assert.Equal(purple.ToJsonString(), bridge.Put.Last().Body.ToJsonString());
@@ -885,14 +889,15 @@ public sealed class HueTests
         var sink = new HueSink(new HttpClient(bridge), SectorBridge(host));
 
         await sink.SendAsync(Match("match_started", "redsec"), default);
+        Assert.Equal(2, bridge.Put.Count); // lamps 1 and 3 off, lamp 2 was already off
         await Show(sink, 1, "middle");
-        Assert.Equal(3, bridge.Put.Count); // lamps 1 and 2 coloured, lamp 3 off
+        Assert.Equal(4, bridge.Put.Count); // lamps 1 and 2 coloured, lamp 3 stays off
         await Show(sink, 1, "middle");    // the same state again: nothing changed
-        Assert.Equal(3, bridge.Put.Count);
-        await Show(sink, 0, "critical");  // the health and the plates change: lamps 1 and 2, lamp 3 is already off
+        Assert.Equal(4, bridge.Put.Count);
+        await Show(sink, 0, "critical");  // the health changes and plate one goes dark: lamps 1 and 2, lamp 3 is off already
 
-        Assert.Equal(5, bridge.Put.Count);
-        Assert.Equal(["lights/1/state", "lights/2/state"], bridge.Put.Skip(3).Select(p => p.Path));
+        Assert.Equal(6, bridge.Put.Count);
+        Assert.Equal(["lights/1/state", "lights/2/state"], bridge.Put.Skip(4).Select(p => p.Path));
     }
 
     [Fact]
@@ -908,10 +913,14 @@ public sealed class HueTests
             }));
 
         await sink.SendAsync(Match("match_started", "redsec"), default);
+        Assert.Equal("off", Lit(bridge, "1")); // the sector lamp is dark from the start of the Match
         await Show(sink, 2, "full");
         await sink.SendAsync(Match("match_ended", "redsec"), default);
 
-        Assert.Equal(["lights/1/state", "lights/1/state"], bridge.Put.Select(p => p.Path)); // the colour and its way back; lamps 2 and 3 were never touched
+        // Dark at the start, the colour, and its way back; lamps 2 and 3 were never touched.
+        Assert.Equal(3, bridge.Put.Count);
+        Assert.Equal(HueSink.Off().ToJsonString(), bridge.Put[0].Body.ToJsonString());
+        Assert.All(bridge.Put, p => Assert.Equal("lights/1/state", p.Path));
         Assert.Equal("""{"on":true,"bri":1,"xy":[0.5,0.5],"colormode":"xy"}""", bridge.Light("3").ToJsonString());
     }
 
@@ -926,9 +935,11 @@ public sealed class HueTests
 
         await sink.SendAsync(Match("match_started", "redsec"), default);
         await Show(sink, 2, "full");
+        Assert.Equal(5, bridge.Put.Count); // lamps 1 and 3 dark at the start, then the three steady colours
         await sink.SendAsync(Event("kill"), default);
 
-        Assert.Equal(["lights/1/state", "lights/2/state", "lights/3/state", "lights/2/state"], bridge.Put.Select(p => p.Path)); // only lamp 2 flashed
+        Assert.Equal(6, bridge.Put.Count);
+        Assert.Equal("lights/2/state", bridge.Put.Last().Path); // only lamp 2 flashed
         var flash = bridge.Put.Last();
         Assert.Equal((true, "lselect"), ((bool)flash.Body["on"]!, (string)flash.Body["alert"]!));
 
@@ -968,6 +979,31 @@ public sealed class HueTests
     }
 
     [Fact]
+    public async Task A_lamp_that_left_its_sector_comes_back_from_the_state_before_the_Match_when_its_flash_ends()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SectorBridge(host, "sectors", new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.5, Target: "p1")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "middle");          // lamp 2 shows its steady colour
+        await sink.SendAsync(Event("kill"), default); // ... and flashes red, held for half a second
+
+        // During the flash the sectors change and lamp 2 is no longer one of them.
+        var second = new HueSink(new HttpClient(bridge), new HueBridge("b1", "Bridge", host, "key", null,
+            new SteadyLightSettings { Mode = "sectors", Sectors = [new("health", "health", Lights: ["1"]), new("p2", "plate2", Lights: ["3"])] }));
+        await sink.ReplacedAsync([second]);
+
+        await Until(() => later.Count > 0);
+        await Task.Delay(50);
+
+        Assert.Null(Assert.Single(later));
+        Assert.Equal("off", Lit(bridge, "2")); // back to the state before the Match, not to the steady colour
+    }
+
+    [Fact]
     public async Task The_end_of_the_Match_puts_every_touched_lamp_back()
     {
         var host = NewHost();
@@ -981,7 +1017,7 @@ public sealed class HueTests
         await sink.SendAsync(Match("match_ended", "redsec"), default);
         await Task.Delay(500);
 
-        Assert.Equal([Back("1"), Back("2"), Back("3")], bridge.Put.Skip(4).Select(Sent).Order());
+        Assert.Equal([Back("1"), Back("2"), Back("3")], bridge.Put.Skip(6).Select(Sent).Order()); // two dark at the start, three steady colours, the room flash
     }
 
     [Fact]

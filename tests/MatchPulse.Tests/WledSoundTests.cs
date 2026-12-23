@@ -884,6 +884,92 @@ public sealed class WledSoundTests
     }
 
     [Fact]
+    public async Task The_sectors_power_a_strip_that_was_off_on_and_the_Match_puts_it_back_off()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { On = false };
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        Assert.True(controller.On); // the layout powers the strip on, the steady light is visible from the Match on
+        await Show(sink, 2, "full");
+        Assert.Equal("[160,32,240]", Col(controller, 4)); // plate two shows its colour
+
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.False(controller.On); // the strip is off again, as it was before the Match
+        var back = Assert.Single(controller.Segments);
+        Assert.Equal((0, "[255,160,40]", 9), ((int)back["id"]!, Col(controller, 0), (int)back["fx"]!));
+    }
+
+    [Fact]
+    public async Task A_sector_flash_before_any_state_brings_its_segment_back_dark()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller),
+            SectorDevice(host, new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.3, Target: "p2")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default); // no Player state came yet
+        await sink.SendAsync(Event("kill"), default);
+        Assert.Equal("[255,0,0]", Col(controller, 4));
+
+        await Until(() => later.Count > 0);
+        await Task.Delay(50);
+
+        Assert.Null(Assert.Single(later));
+        Assert.Equal("[0,0,0]", Col(controller, 4)); // dark: no state is known, so the sector shows nothing
+    }
+
+    [Fact]
+    public async Task A_preview_flash_gives_the_LEDs_it_shares_to_a_newer_one_which_does_not_bring_the_older_back()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host,
+            new WledRule("r1", "kill", "flash", "#FF0000", "solid", 1.0),                  // the whole strip, long
+            new WledRule("r2", "death", "flash", "#0000FF", "solid", 0.3, Target: "p2")), (_, e) => later.Add(e)); // LEDs 21-30, short
+
+        await sink.SendAsync(Event("kill"), default); // outside a Match: a temporary segment over all LEDs
+        var older = (int)Assert.Single(controller.Segments, s => (int?)s["id"] != 0)!["id"]!;
+        await sink.SendAsync(Event("death"), default); // takes LEDs 21-30 over
+
+        Assert.Equal(20, (int)Seg(controller, older)!["stop"]!); // the older one gave LEDs 21-30 up
+        await Until(() => later.Count > 0);            // the short one is over ...
+        Assert.Equal(20, (int)Seg(controller, older)!["stop"]!); // ... and the older one does not cover 21-30 again
+        await Until(() => later.Count > 1);
+        await Task.Delay(50);
+
+        Assert.All(later, e => Assert.Null(e));
+        Assert.Single(controller.Segments);            // only the user's segment is left
+    }
+
+    [Fact]
+    public async Task A_preview_flash_splits_the_older_around_what_it_takes_and_removes_all_of_it_at_its_end()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host,
+            new WledRule("r1", "kill", "flash", "#FF0000", "solid", 1.0),                 // the whole strip, long
+            new WledRule("r2", "death", "flash", "#0000FF", "solid", 0.3, Target: "p1")), (_, e) => later.Add(e)); // LEDs 15-20, short
+
+        await sink.SendAsync(Event("kill"), default); // a temporary segment over all LEDs
+        var older = (int)Assert.Single(controller.Segments, s => (int?)s["id"] != 0)!["id"]!;
+        await sink.SendAsync(Event("death"), default); // takes LEDs 15-20 out of the middle
+
+        Assert.Equal((0, 14), ((int)Seg(controller, older)!["start"]!, (int)Seg(controller, older)!["stop"]!));
+        var parts = controller.Segments.Where(s => (int?)s["id"] is { } id && id != 0 && id != older).ToList();
+        Assert.Equal([(14, 20), (20, 30)], parts.Select(s => ((int)s["start"]!, (int)s["stop"]!)).Order().ToList());
+        await Until(() => later.Count > 1); // both previews are over
+        await Task.Delay(50);
+
+        Assert.All(later, e => Assert.Null(e));
+        Assert.Single(controller.Segments); // every part of both previews is gone, the user's segment stays
+    }
+
+    [Fact]
     public async Task A_Match_whose_state_cannot_be_read_sends_no_sector_layout()
     {
         var host = NewHost();
@@ -1014,7 +1100,8 @@ public sealed class WledSoundTests
         [
             new() { ["id"] = 0, ["col"] = new JsonArray(new JsonArray(255, 160, 40), new JsonArray(0, 0, 0), new JsonArray(0, 0, 0)), ["fx"] = 9, ["sx"] = 128, ["pal"] = 0 },
         ];
-        bool _on = true;
+        /// <summary>Whether the strip is powered on; a POST with "on" sets it.</summary>
+        public bool On { get; set; } = true;
         int _bri = 80;
 
         /// <summary>The segments the controller carries now, in its order.</summary>
@@ -1036,7 +1123,7 @@ public sealed class WledSoundTests
                 lock (_segments)
                     return new HttpResponseMessage(HttpStatusCode.OK)
                     {
-                        Content = new StringContent("{\"on\":" + (_on ? "true" : "false") + ",\"bri\":" + _bri + ",\"ps\":-1,\"seg\":"
+                        Content = new StringContent("{\"on\":" + (On ? "true" : "false") + ",\"bri\":" + _bri + ",\"ps\":-1,\"seg\":"
                             + new JsonArray([.. _segments.Select(s => (JsonNode)s.DeepClone())]).ToJsonString() + "}"),
                     };
             }
@@ -1049,7 +1136,7 @@ public sealed class WledSoundTests
                 return new HttpResponseMessage(HttpStatusCode.BadRequest);
             var write = ++Writes;
             if (WriteFailsWhen?.Invoke(write) ?? WriteFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
-            if (body["on"] is { } on) _on = (bool)on;
+            if (body["on"] is { } on) On = (bool)on;
             if (body["bri"] is { } bri) _bri = (int)bri;
             if (body["seg"] is JsonArray segments) foreach (var segment in segments) ApplySegment((JsonObject)segment!);
             else if (body["seg"] is JsonObject single) ApplySegment(single);
