@@ -162,7 +162,17 @@ Turn on **Plugins → Stream overlay** and add `http://localhost:4466/` in OBS a
 
 **WLED** — under **Plugins → WLED**, add one or more WLED controllers (name and address). Each controller has its own rules: *flash* a colour (solid, blink or strobe) for a moment, *load a preset*, *set a colour*, or turn the lights *on* or *off*. After a flash MatchPulse puts the lights back the way they were; several kills in a row restore the state from before the first.
 
-**Philips Hue** — under **Plugins → Philips Hue**, add your Hue Bridge (its address is in the Hue app under *Settings → Bridges*), press the button on top of the bridge and click *Pair* within 30 seconds. *Test* then loads the bridge's rooms, zones and scenes. Each rule acts on one room or zone, or on all lights: *flash* a colour (solid or blink) for a moment, *recall a scene*, *set a colour*, or turn the lights *on* or *off*. After a flash MatchPulse puts every light back the way it was. MatchPulse talks to the bridge on your network only, through its local API.
+Every rule reacts to exactly one event, and a flash is a moment, not a permanent state: a critical health level does not keep the lights red. When two flashes overlap on the same controller, the newer one takes over right away and the older one is not continued; after the last flash the lights come back to what was on before the first. If plates and health change in the same frame, MatchPulse sends the plates event first and the health event after, so the health colour is what stays visible. When more than one flash rule matches the same event, they run in list order and the bottom one wins. Each flash runs for the time you set (0.1–30 s) or until a newer flash takes over, whichever comes first — so a running flash can be replaced before its duration has elapsed. For example:
+
+| Event | Action | Effect | Colour | Duration |
+|---|---|---|---|---|
+| `plates_zero` | flash | blink | `#FF0000` | 2 s |
+| `plates_one` | flash | blink | `#FFFF00` | 2 s |
+| `plates_two` | flash | blink | `#00FF00` | 2 s |
+| `health_critical` | flash | solid | `#FF0000` | 5 s |
+| `health_middle` | flash | solid | `#FFFF00` | 5 s |
+
+**Philips Hue** — under **Plugins → Philips Hue**, add your Hue Bridge (its address is in the Hue app under *Settings → Bridges*), press the button on top of the bridge and click *Pair* within 30 seconds. *Test* then loads the bridge's rooms, zones and scenes. Each rule acts on one room or zone, or on all lights: *flash* a colour (solid or blink) for a moment, *recall a scene*, *set a colour*, or turn the lights *on* or *off*. After a flash MatchPulse puts every light back the way it was. The same rules apply as for WLED — a newer flash in the same room takes over the running one and the lights return to what was on before the first — but flashes in different rooms do not replace each other, and all rooms are restored after the last flash. MatchPulse talks to the bridge on your network only, through its local API.
 
 **Sound** — under **Plugins → Sound**, pick a built-in sound (ding, double ding, low tone, fanfare) or your own WAV or MP3 file for any event, with its own volume. Sounds play on the Windows default output device without holding anything up; ▶ next to each rule plays it as a test.
 

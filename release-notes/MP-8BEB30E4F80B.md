@@ -1,0 +1,2 @@
+- The WLED and Philips Hue plugin pages now explain which flash wins when flashes overlap: a new event with its own flash rule replaces the one running, and the light returns to what it was before the first flash.
+- The README now covers overlapping flashes and lists example rules for armour plates and health levels.
