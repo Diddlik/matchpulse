@@ -187,6 +187,8 @@ public sealed record Config(
         if (steady.Sectors is null || steady.Sectors.Any(s => s is null)) return "every sector needs its id, role and range";
         var sectors = steady.Sectors;
         if (sectors.Count == 0) return "the sectors mode needs at least one sector";
+        var unnamed = sectors.Select((s, i) => string.IsNullOrWhiteSpace(s.Id) ? $"#{i + 1}" : null).Where(x => x is not null).Select(x => x!);
+        if (unnamed.Any()) return $"the sectors {string.Join(", ", unnamed)} by their place in the list have no id, and every sector needs its own";
         var duplicates = sectors.GroupBy(s => s.Id, StringComparer.Ordinal).Where(g => g.Count() > 1).Select(g => $"'{g.Key}'").ToList();
         if (duplicates.Count > 0) return $"the sectors {string.Join(", ", duplicates)} share an id; every sector needs its own";
         var unknown = sectors.Where(s => !SteadyLightSettings.SectorRoles.Contains(s.Role ?? "")).Select(s => $"'{s.Id}'").ToList();
@@ -202,6 +204,8 @@ public sealed record Config(
         {
             var empty = sectors.Where(s => s.Lights.Count == 0).Select(s => $"'{s.Id}'").ToList();
             if (empty.Count > 0) return $"the sectors {string.Join(", ", empty)} need at least one lamp";
+            var blankLamp = sectors.Where(s => s.Lights.Any(string.IsNullOrWhiteSpace)).Select(s => $"'{s.Id}'").ToList();
+            if (blankLamp.Count > 0) return $"the sectors {string.Join(", ", blankLamp)} have a lamp without an id";
             var twice = sectors.SelectMany(s => s.Lights).GroupBy(l => l, StringComparer.Ordinal)
                 .Where(g => g.Count() > 1).Select(g => $"'{g.Key}'").ToList();
             if (twice.Count > 0) return $"the lamps {string.Join(", ", twice)} are in more than one sector";

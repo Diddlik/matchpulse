@@ -75,6 +75,8 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         public string SectorSig = "";                              // the signature of the sectors that are saved
         public HashSet<string> SectorLights = [];                 // the lamps of those sectors
         public Dictionary<string, SteadySector> SectorMap = new(StringComparer.Ordinal); // lamp id → the sector it shows now
+        public SteadyLightSettings? Settings;                      // the steady settings that are current now, so a flash
+                                                                   // still running ends with the colours set by then, not those of the sink it started in
     }
 
     public HueBridge Bridge => bridge;
@@ -236,6 +238,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         var map = new Dictionary<string, SteadySector>(StringComparer.Ordinal);
         foreach (var (lamp, sector) in SectorLamps()) map[lamp] = sector;
         slot.SectorMap = map; // the end of a running flash uses the sectors as they are now
+        slot.Settings = bridge.Steady; // and so does the end of a running flash with the settings of the sink that saves now
         slot.SavedReady = true;
     }
 
@@ -316,6 +319,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             slot.SectorSig = "";
             slot.SectorLights = [];
             slot.SectorMap = new(StringComparer.Ordinal);
+            slot.Settings = null;
             if (failed.Count > 0) later?.Invoke(this, failed[0].Error);
         });
     }
@@ -339,6 +343,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             foreach (var (lamp, sector) in keeps[0].Bridge.Steady.Sectors.SelectMany(s => s.Lights.Select(l => (Lamp: l, Sector: s))))
                 map[lamp] = sector;
             slot.SectorMap = map;
+            slot.Settings = keeps[0].Bridge.Steady; // a flash still running ends with the settings that are current now
             return Task.CompletedTask;
         });
     }
@@ -490,10 +495,11 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                     // A lamp the Match's save does not hold comes into it from the flash's save.
                     foreach (var id in areas) if (slot.FlashRestore.TryGetValue(id, out var state)) slot.Saved.TryAdd(id, Copy(state));
                     back = [];
+                    var steady = slot.Settings ?? bridge.Steady; // the settings that are current now, not those of the sink the flash started in
                     foreach (var id in areas.OrderBy(id => id, StringComparer.Ordinal))
                     {
                         if (!slot.SectorMap.TryGetValue(id, out var sector)) { back.Add(id); continue; } // it left its sector meanwhile
-                        var shown = slot.Player is { } player ? bridge.Steady.ShowSector(sector, player) : null;
+                        var shown = slot.Player is { } player ? steady.ShowSector(sector, player) : null;
                         var body = shown is { } colour ? Colour(colour.Color, "solid", colour.Brightness) : Off();
                         try
                         {

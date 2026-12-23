@@ -962,11 +962,40 @@ public sealed class WledSoundTests
         Assert.Equal((0, 14), ((int)Seg(controller, older)!["start"]!, (int)Seg(controller, older)!["stop"]!));
         var parts = controller.Segments.Where(s => (int?)s["id"] is { } id && id != 0 && id != older).ToList();
         Assert.Equal([(14, 20), (20, 30)], parts.Select(s => ((int)s["start"]!, (int)s["stop"]!)).Order().ToList());
+        // The parts of the older preview still show what it showed: red, solid — also the one split into a new segment.
+        Assert.Equal("[255,0,0]", Col(controller, older));
+        var split = Assert.Single(parts, s => (int)s["start"]! == 20);
+        Assert.Equal(("[255,0,0]", 0), (Col(controller, (int)split["id"]!), (int)split["fx"]!));
         await Until(() => later.Count > 1); // both previews are over
         await Task.Delay(50);
 
         Assert.All(later, e => Assert.Null(e));
         Assert.Single(controller.Segments); // every part of both previews is gone, the user's segment stays
+    }
+
+    [Fact]
+    public async Task An_older_preview_ending_late_does_not_delete_the_segment_a_newer_one_reused()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host,
+            new WledRule("r1", "kill", "flash", "#FF0000", "solid", 0.6, Target: "p1"),   // LEDs 15-20, long
+            new WledRule("r2", "death", "flash", "#0000FF", "solid", 0.1, Target: "p1"),  // the same sector, short
+            new WledRule("r3", "redsec_victory", "flash", "#00FF00", "solid", 0.8, Target: "p1")));
+
+        await sink.SendAsync(Event("kill"), default);      // the long red one on a temporary segment
+        await sink.SendAsync(Event("death"), default);     // the short blue one takes the sector over; the red segment goes with it
+        await Until(() => later.Count > 0);                // the short one is over; the long red one's timer still runs
+        await sink.SendAsync(Event("redsec_victory"), default); // the green one reuses the segment id the red one gave up
+        await Task.Delay(700);                             // the red one's time is up by now, the green one still runs
+
+        Assert.Equal("[0,255,0]", Col(controller, 1));     // the reused segment was not deleted by the older one's end
+        await Until(() => later.Count > 1);
+        await Task.Delay(50);
+
+        Assert.All(later, e => Assert.Null(e));
+        Assert.Single(controller.Segments);                // only the user's segment is left
     }
 
     [Fact]

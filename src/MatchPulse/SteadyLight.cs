@@ -106,6 +106,13 @@ internal sealed class AreaClaims
     /// <summary>When an event ends: the areas that still belong to it, empty when a newer event took them over.</summary>
     public HashSet<string> Expired(string owner) => _held.Remove(owner, out var areas) ? areas : [];
 
+    /// <summary>One area leaves an event without ending it — a newer event took this area over for good — while the
+    /// areas the event still holds stay its own.</summary>
+    public void Release(string owner, string area)
+    {
+        if (_held.TryGetValue(owner, out var areas)) areas.Remove(area);
+    }
+
     /// <summary>Whether any running event holds this area.</summary>
     public bool Holds(string area) => _held.Values.Any(areas => areas.Contains(area));
 

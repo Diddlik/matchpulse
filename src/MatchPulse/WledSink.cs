@@ -71,6 +71,10 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         public PlayerState? Player;                                // the state the layout shows
         // The temporary segments of the sector flashes outside a Match, with the LEDs each covers (0-based, stop exclusive).
         public readonly Dictionary<int, (int From, int Stop)> TempSegs = [];
+        // Which temporary flash owns which segment. The owner is a counter, not the segment's id: a later flash may
+        // reuse an id an earlier one gave up, and its end must never delete the newer flash's segment.
+        public int TempSeq;
+        public readonly Dictionary<int, string> TempOwners = [];
     }
 
     public WledDevice Device => device;
@@ -218,6 +222,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             ]),
         }, cancellationToken);
         slot.TempSegs.Clear(); // the layout replaced every segment of before, the temporary ones of a preview with them
+        slot.TempOwners.Clear();
         slot.Layout = signature;
         await SendSteadyAsync(slot, cancellationToken); // the rebuilt layout shows the state that is valid by now
     }
@@ -358,7 +363,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         var slot = Controllers.GetOrAdd(Url, _ => new());
         var flash = -1; // stays -1 when nothing was sent, so no end is scheduled
         var temp = false;
-        var tempIds = new List<int>();
+        var owner = ""; // the temporary flash's own key, never reused while it may still end
         var ended = DateTime.UtcNow; // used when the gate could not even be reached: the flash is over from now
         try
         {
@@ -405,50 +410,56 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                     var giveUp = slot.TempSegs
                         .Where(p => ranges.Any(r => p.Value.From < r.To && r.From < p.Value.Stop))
                         .OrderBy(p => p.Key)
-                        .Select(p => (Id: p.Key, Free: FreeOf(p.Value, ranges)))
+                        .Select(p => (Id: p.Key, Owner: slot.TempOwners.GetValueOrDefault(p.Key, $"t{p.Key}"), Free: FreeOf(p.Value, ranges)))
                         .ToList();
                     var needs = existing.Count + ranges.Count
                         + giveUp.Sum(g => Math.Max(0, g.Free.Count - 1)) - giveUp.Count(g => g.Free.Count == 0);
                     if (needs > maxseg)
                         throw new InvalidDataException($"The flash needs {needs} segments, but the WLED controller allows {maxseg} in total.");
                     var next = existing.Count > 0 ? existing.Max() + 1 : 1;
+                    owner = $"t{++slot.TempSeq}"; // this preview's own key; a segment id may be reused, the key is not
                     temp = true;
                     try
                     {
-                        foreach (var (id, free) in giveUp)
+                        foreach (var (id, older, free) in giveUp)
                         {
                             if (free.Count == 0)
                             {
                                 await PostAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), cancellationToken);
                                 slot.TempSegs.Remove(id);
-                                slot.Claims.Expired($"t{id}"); // the older preview gives this segment up for good
+                                slot.TempOwners.Remove(id);
+                                slot.Claims.Release(older, id.ToString()); // the older preview gives this segment up for good
                             }
                             else
                             {
-                                await PostAsync(WithSeg(SegmentRange(id, free[0])), cancellationToken); // the older id keeps the first free range
+                                // Every part keeps what the older segment showed, colour and effect among them, also
+                                // the ones split off into new segments.
+                                var shown = SegmentOf(state, id);
+                                await PostAsync(WithSeg(SplitOff(shown, id, free[0])), cancellationToken); // the older id keeps the first free range
                                 slot.TempSegs[id] = free[0];
                                 var held = new List<string> { id.ToString() };
                                 for (var j = 1; j < free.Count; j++)
                                 {
                                     var extra = next++;
-                                    await PostAsync(WithSeg(SegmentRange(extra, free[j])), cancellationToken);
+                                    await PostAsync(WithSeg(SplitOff(shown, extra, free[j])), cancellationToken);
                                     slot.TempSegs[extra] = free[j];
+                                    slot.TempOwners[extra] = older;
                                     held.Add(extra.ToString());
                                 }
-                                slot.Claims.Claim($"t{id}", held); // the older preview holds exactly what its segments still cover
+                                slot.Claims.Claim(older, held); // the older preview holds exactly what its segments still cover
                             }
                         }
                         for (var i = 0; i < ranges.Count; i++)
                         {
                             var id = next + i;
-                            tempIds.Add(id);
                             var seg = SegmentFlash(id, rule.Color, rule.Effect);
                             seg["start"] = ranges[i].From;
                             seg["stop"] = ranges[i].To;
                             seg["sel"] = false;
                             await PostAsync(WithSeg(seg), cancellationToken);
                             slot.TempSegs[id] = (ranges[i].From, ranges[i].To);
-                            slot.Claims.Claim($"t{id}", [id.ToString()]); // a Match that starts now saves without these
+                            slot.TempOwners[id] = owner;
+                            slot.Claims.Claim(owner, [id.ToString()]); // a Match that starts now saves without these
                         }
                     }
                     finally { ended = DateTime.UtcNow; }
@@ -456,13 +467,13 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             });
         }
         // Scheduled even when reading or sending failed, so the flash is always taken over by its end.
-        finally { if (flash >= 0 || temp) _ = AfterSectorFlashAsync(slot, ended, rule.DurationSeconds, $"s{flash}", temp, tempIds); }
+        finally { if (flash >= 0 || temp) _ = AfterSectorFlashAsync(slot, ended, rule.DurationSeconds, temp ? owner : $"s{flash}", temp); }
     }
 
     /// <summary>When a sector flash is over: the temporary segments it still holds are removed, and in a Match the
     /// segments the flash still holds (a newer event took none of them over and the Match did not end) go back to the
     /// colour that is valid by now — dark when their sector shows nothing or no Player state is known yet.</summary>
-    async Task AfterSectorFlashAsync(ControllerState slot, DateTime ended, double seconds, string owner, bool temp, List<int> tempIds)
+    async Task AfterSectorFlashAsync(ControllerState slot, DateTime ended, double seconds, string owner, bool temp)
     {
         var remaining = ended.AddSeconds(seconds) - DateTime.UtcNow;
         if (remaining > TimeSpan.Zero) await Task.Delay(remaining);
@@ -472,13 +483,16 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             {
                 if (temp)
                 {
-                    // Every segment the flash holds goes, including the parts a newer preview split off it.
-                    foreach (var id in tempIds)
-                        foreach (var area in slot.Claims.Expired($"t{id}").OrderBy(a => int.Parse(a, System.Globalization.CultureInfo.InvariantCulture)))
-                        {
-                            await PostAsync(WithSeg(new JsonObject { ["id"] = int.Parse(area, System.Globalization.CultureInfo.InvariantCulture), ["stop"] = 0 }), CancellationToken.None);
-                            slot.TempSegs.Remove(int.Parse(area, System.Globalization.CultureInfo.InvariantCulture));
-                        }
+                    // Every segment the flash holds goes, including the parts a newer preview split off it; a segment
+                    // a newer flash already reused belongs to that one and stays.
+                    foreach (var area in slot.Claims.Expired(owner).OrderBy(a => int.Parse(a, System.Globalization.CultureInfo.InvariantCulture)))
+                    {
+                        var id = int.Parse(area, System.Globalization.CultureInfo.InvariantCulture);
+                        if (slot.TempOwners.GetValueOrDefault(id) != owner) continue;
+                        await PostAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), CancellationToken.None);
+                        slot.TempSegs.Remove(id);
+                        slot.TempOwners.Remove(id);
+                    }
                     later?.Invoke(this, null);
                     return;
                 }
@@ -580,8 +594,21 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         return free;
     }
 
-    /// <summary>New borders of a segment that exists; its colour and effect stay.</summary>
-    static JsonObject SegmentRange(int id, (int From, int Stop) range) => new() { ["id"] = id, ["start"] = range.From, ["stop"] = range.Stop };
+    /// <summary>The segment with this id in a state, or null when the state does not carry it.</summary>
+    static JsonObject? SegmentOf(JsonObject? state, int id) =>
+        (state?["seg"]?.AsArray() ?? []).FirstOrDefault(s => (int?)s?["id"] == id)?.AsObject();
+
+    /// <summary>A segment with new borders that carries what the one with the old borders showed — its colour and
+    /// effect among them — so a part split off a preview keeps looking like the whole one did, also in a segment
+    /// that is new to the controller.</summary>
+    static JsonObject SplitOff(JsonObject? older, int id, (int From, int Stop) range)
+    {
+        var seg = older is null ? new JsonObject() : (JsonObject)older.DeepClone();
+        seg["id"] = id;
+        seg["start"] = range.From;
+        seg["stop"] = range.Stop;
+        return seg;
+    }
 
     /// <summary>A new segment with neutral values: no grouping, spacing, offset or mirroring, full segment brightness
     /// and dark, so the steady state decides what it shows.</summary>

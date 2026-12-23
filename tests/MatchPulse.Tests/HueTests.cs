@@ -1004,6 +1004,37 @@ public sealed class HueTests
     }
 
     [Fact]
+    public async Task A_sector_flash_ending_after_a_colour_change_uses_the_colour_that_is_set_by_now()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SectorBridge(host, "sectors", new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.5, Target: "p1")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "middle");               // lamp 2 shows its plate sector in purple
+        await sink.SendAsync(Event("kill"), default); // ... and flashes red, held for half a second
+
+        // During the flash the plate colour changes to green; the new sink takes the bridge's state over.
+        var second = new HueSink(new HttpClient(bridge), new HueBridge("b1", "Bridge", host, "key", null,
+            new SteadyLightSettings
+            {
+                Mode = "sectors",
+                PlateColor = "#00FF00",
+                Sectors = [new("health", "health", Lights: ["1"]), new("p1", "plate1", Lights: ["2"]), new("p2", "plate2", Lights: ["3"])],
+            }));
+        await sink.ReplacedAsync([second]);
+
+        await Until(() => later.Count > 0);
+        await Task.Delay(50);
+
+        Assert.Null(Assert.Single(later));
+        var green = HueSink.Colour("#00FF00", "solid", 255); // lamp 2 shows the plate colour that is set by now, not the old purple one
+        Assert.Equal($"lights/2/state {green.ToJsonString()}", Sent(bridge.Put.Last()));
+    }
+
+    [Fact]
     public async Task The_end_of_the_Match_puts_every_touched_lamp_back()
     {
         var host = NewHost();

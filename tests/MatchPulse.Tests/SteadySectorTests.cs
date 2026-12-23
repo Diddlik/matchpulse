@@ -107,6 +107,23 @@ public sealed class SteadySectorTests
     }
 
     [Fact]
+    public void Release_lets_one_area_go_while_the_event_keeps_the_rest()
+    {
+        var claims = new AreaClaims();
+        claims.Claim("a", ["1", "2"]);
+        claims.Claim("b", ["3"]);
+
+        claims.Release("a", "1"); // a newer preview took this segment over for good
+        claims.Release("a", "9"); // an area it does not hold changes nothing
+        claims.Release("c", "3"); // an event that never claimed changes nothing
+
+        Assert.False(claims.Holds("1"));
+        Assert.True(claims.Holds("2"));
+        Assert.Equal(["2"], claims.Expired("a").Order());
+        Assert.Equal(["3"], claims.Expired("b").Order());
+    }
+
+    [Fact]
     public void Holds_answers_for_every_running_event_and_Clear_lets_go()
     {
         var claims = new AreaClaims();
