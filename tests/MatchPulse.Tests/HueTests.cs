@@ -528,6 +528,25 @@ public sealed class HueTests
     }
 
     [Fact]
+    public async Task The_end_of_the_Match_restores_a_light_that_only_the_running_flash_saved()
+    {
+        // Rules change during the Match: room 2 was not part of the Match's save, and the flash in it is still running
+        // when the Match ends. The flash's save is the only record of light 3, and it still comes back.
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var first = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1"));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        var second = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", DurationSeconds: 0.3)));
+        await second.SendAsync(Event("kill"), default); // the flash is still running at the end of the Match
+        await second.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(500);
+
+        Assert.Equal([G("1", "#22C55E"), F("2"), Back("1"), Back("2"), Back("3")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
     public async Task Switching_the_steady_light_off_during_a_Match_returns_the_lights_and_the_next_Match_shows_right_away()
     {
         var host = NewHost();
@@ -543,6 +562,54 @@ public sealed class HueTests
         await Show(second, 0, "critical");
 
         Assert.Equal([G("0", "#22C55E"), Back("1"), Back("2"), Back("3"), G("0", "#7A1010")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task Switching_off_during_a_flash_in_a_new_room_brings_the_flashed_light_back_from_its_save()
+    {
+        // The steady light is switched off while a flash runs in a room the Match's save never covered; the flash's
+        // save is the only record of light 3 and restores it, and no late send comes after.
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var first = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1"));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        var second = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", DurationSeconds: 0.3)));
+        await second.SendAsync(Event("kill"), default); // the flash is still running at the switch-off
+        await second.ReplacedAsync([]);
+
+        await Task.Delay(500);
+
+        Assert.Equal([G("1", "#22C55E"), F("2"), Back("1"), Back("2"), Back("3")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_group_change_during_a_flash_keeps_the_flash_time_and_brings_the_left_lights_back_after_it()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        HueSink Sink(string group) => new(new HttpClient(bridge),
+            SteadyBridge(host, group, "spectrum", new HueRule("r1", "kill", "flash", "0", "#FF0000", "blink", 0.4)), (_, e) => later.Add(e));
+
+        var first = Sink("1");
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        await first.SendAsync(Event("kill"), default); // flashes every light, the flash is still running
+        var second = Sink("2");                        // the steady light moves to room 2 during the flash
+        await Show(second, 0, "critical");            // remembered until the flash ends
+
+        // The lights the group left are still on screen for the rest of the flash: nothing sends them back yet.
+        Assert.DoesNotContain(bridge.Put, p => p.Path == "lights/1/state");
+        Assert.DoesNotContain(bridge.Put, p => p.Path == "lights/2/state");
+        await Until(() => later.Count > 0);
+
+        // After the flash the current colour is on the new group and the lights that left come back.
+        Assert.Equal([G("1", "#22C55E"), F("0"), G("2", "#7A1010"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+        Assert.Null(Assert.Single(later));
+        // Light 3 belongs to the new steady group, so the colour of the group brings it back, not a single light.
+        Assert.DoesNotContain(bridge.Put, p => p.Path == "lights/3/state");
     }
 
     [Fact]

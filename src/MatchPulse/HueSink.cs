@@ -137,8 +137,9 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     /// <summary>Saves the lights the steady light may touch: the steady group's and every group a rule flashes in. The
     /// save of a running flash comes first, so back-to-back flashes restore what was there before the first. When the
     /// steady light moves to another group during the Match, the new group's lights are saved before anything is painted
-    /// on them and the lights that left go back to what they were. A save that could not be read is read again with the
-    /// next Player state, before any colour is painted.</summary>
+    /// on them and the lights that left go back to what they were — except the ones the running flash still holds, which
+    /// stay on screen for the rest of the flash and come back when it ends. A save that could not be read is read again
+    /// with the next Player state, before any colour is painted.</summary>
     async Task SaveAsync(BridgeState slot, CancellationToken cancellationToken)
     {
         if (slot.SavedReady && slot.SteadyGroup == bridge.SteadyGroup) return;
@@ -147,7 +148,14 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         var ids = await LightIdsAsync(bridge.SteadyGroup, cancellationToken)
             ?? throw new HueException(null, $"The steady light group {bridge.SteadyGroup} is not on the bridge any more.");
         if (slot.SteadyLights.Count > 0) // the group changed: these lights still show the steady colour
-            await SendBackAsync(slot.Saved, slot.SteadyLights.Except(ids).OrderBy(id => id, StringComparer.Ordinal).ToList(), cancellationToken);
+        {
+            // A light the running flash still holds keeps the flash's time: bringing it back now would cut the flash
+            // short, and the end of the flash sends it back and then shows the colour on the new group.
+            var left = slot.SteadyLights.Except(ids)
+                .Where(id => !slot.FlashRunning || !slot.FlashRestore.ContainsKey(id))
+                .OrderBy(id => id, StringComparer.Ordinal).ToList();
+            await SendBackAsync(slot.Saved, left, cancellationToken);
+        }
         foreach (var id in ids) if (lights[id] is { } light) slot.Saved.TryAdd(id, Restorable(light["state"]));
         // Every room or zone a rule flashes in is saved too, so its lights go back to what they were before the Match,
         // even a light that was off; one deleted during the Match is skipped.
@@ -165,8 +173,9 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
 
     /// <summary>Ends the steady light: every saved light goes back to what it had before the Match, and a flash that is
     /// still running is reset completely, so nothing it scheduled sends anything more and the next Match is not held back
-    /// by it. A light the bridge refuses stays saved, so the next restore tries it again; when the Match's own save is
-    /// missing, a flash's save is the only record of the lights from before the Match and restores them.</summary>
+    /// by it. A light the bridge refuses stays saved, so the next restore tries it again; a light whose only save is the
+    /// one of the running flash (a room added during the Match, for example) is restored from that save too, with the
+    /// Match's own state winning where both have one.</summary>
     async Task RestoreAsync(CancellationToken cancellationToken)
     {
         var slot = State;
@@ -177,7 +186,10 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             slot.MatchActive = false;
             slot.Steady = null;
             slot.FlashRunning = false;
-            var saved = slot.Saved.Count > 0 ? slot.Saved : slot.FlashRestore;
+            // The Match's save first; a light it does not hold comes back from the running flash's save as well, so a
+            // light that was off before the Match is off again even when the Match ended during the flash.
+            var saved = new Dictionary<string, JsonObject>(slot.Saved);
+            foreach (var (id, state) in slot.FlashRestore) saved.TryAdd(id, state);
             if (saved.Count == 0) return;
             var failed = await SendBackAsync(saved, Order(saved), cancellationToken);
             if (failed.Count == 0) { slot.Saved.Clear(); slot.FlashRestore.Clear(); }
