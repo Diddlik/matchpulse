@@ -72,13 +72,15 @@ public sealed class HueTests
     }
 
     [Fact]
-    public async Task Test_lists_rooms_and_their_scenes()
+    public async Task Test_lists_rooms_their_scenes_and_the_lights_with_their_names()
     {
-        var (name, rooms, scenes) = await HueSink.TestAsync(new HttpClient(new FakeBridge()), Bridge(), default);
+        var (name, rooms, scenes, lights) = await HueSink.TestAsync(new HttpClient(new FakeBridge()), Bridge(), default);
 
         Assert.Equal("Hue 1.70", name);
         Assert.Equal(["0", "1", "2"], rooms.Select(r => (string)r!["id"]!));
         Assert.Equal("Desk · Bright", (string)Assert.Single(scenes)!["name"]!);
+        Assert.Equal([("2", "Corner Lamp"), ("1", "Desk Lamp"), ("3", "TV Strip")], // in the order of their names
+            lights.Select(l => ((string)l!["id"]!, (string)l["name"]!)));
     }
 
     [Fact]
@@ -832,6 +834,175 @@ public sealed class HueTests
         Assert.Equal(("off", "0"), (from.Steady.Mode, from.SteadyGroup));
     }
 
+    // ---------- The steady light's sectors mode: health and plates on their own lamps ----------
+
+    /// <summary>A bridge whose steady light shows health on lamp 1, plate one on lamp 2 and plate two on lamp 3;
+    /// lamp 3 also stays in room 2 for the room flashes.</summary>
+    static HueBridge SectorBridge(string host, string mode = "sectors", params HueRule[] rules) =>
+        new("b1", "Bridge", host, "key", rules, new SteadyLightSettings
+        {
+            Mode = mode,
+            Sectors = [new("health", "health", Lights: ["1"]), new("p1", "plate1", Lights: ["2"]), new("p2", "plate2", Lights: ["3"])],
+        }, "0");
+
+    /// <summary>The steady colour a lamp shows now, or "off".</summary>
+    static string Lit(FakeBridge bridge, string id)
+    {
+        var light = bridge.Light(id);
+        return (bool)light["on"] ? $"{(string?)light["xy"]?[0]}:{(int)light["bri"]!}" : "off";
+    }
+
+    [Fact]
+    public async Task The_sectors_show_health_and_plates_on_their_own_lamps()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SectorBridge(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        Assert.Empty(bridge.Put); // nothing is painted before the first state
+        await Show(sink, 1, "middle");
+
+        var yellow = HueSink.Colour("#EAB308", "solid", 255);
+        var purple = HueSink.Colour("#A020F0", "solid", 255);
+        Assert.Equal(
+            [$"lights/1/state {yellow.ToJsonString()}", $"lights/2/state {purple.ToJsonString()}", "lights/3/state " + HueSink.Off().ToJsonString()],
+            bridge.Put.Select(Sent));
+
+        await Show(sink, 2, "middle");
+        Assert.Equal(purple.ToJsonString(), bridge.Put.Last().Body.ToJsonString());
+        Assert.Equal("lights/3/state", bridge.Put.Last().Path);
+
+        await Show(sink, 0, "middle"); // plate two goes dark again
+        Assert.Equal("off", Lit(bridge, "3"));
+    }
+
+    [Fact]
+    public async Task An_unchanged_state_sends_no_command()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SectorBridge(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 1, "middle");
+        Assert.Equal(3, bridge.Put.Count); // lamps 1 and 2 coloured, lamp 3 off
+        await Show(sink, 1, "middle");    // the same state again: nothing changed
+        Assert.Equal(3, bridge.Put.Count);
+        await Show(sink, 0, "critical");  // the health and the plates change: lamps 1 and 2, lamp 3 is already off
+
+        Assert.Equal(5, bridge.Put.Count);
+        Assert.Equal(["lights/1/state", "lights/2/state"], bridge.Put.Skip(3).Select(p => p.Path));
+    }
+
+    [Fact]
+    public async Task Lamps_without_a_sector_keep_their_state()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge),
+            new HueBridge("b1", "Bridge", host, "key", null, new SteadyLightSettings
+            {
+                Mode = "sectors",
+                Sectors = [new("health", "health", Lights: ["1"])],
+            }));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.Equal(["lights/1/state", "lights/1/state"], bridge.Put.Select(p => p.Path)); // the colour and its way back; lamps 2 and 3 were never touched
+        Assert.Equal("""{"on":true,"bri":1,"xy":[0.5,0.5],"colormode":"xy"}""", bridge.Light("3").ToJsonString());
+    }
+
+    [Fact]
+    public async Task A_sector_event_sends_only_to_the_lamps_of_its_sector()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SectorBridge(host, "sectors", new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.3, Target: "p1")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+
+        Assert.Equal(["lights/1/state", "lights/2/state", "lights/3/state", "lights/2/state"], bridge.Put.Select(p => p.Path)); // only lamp 2 flashed
+        var flash = bridge.Put.Last();
+        Assert.Equal((true, "lselect"), ((bool)flash.Body["on"]!, (string)flash.Body["alert"]!));
+
+        await Until(() => later.Count > 0);
+        await Task.Delay(50);
+
+        Assert.Null(Assert.Single(later));
+        var purple = HueSink.Colour("#A020F0", "solid", 255); // lamp 2 shows its steady colour again
+        Assert.Equal($"lights/2/state {purple.ToJsonString()}", Sent(bridge.Put.Last()));
+    }
+
+    [Fact]
+    public async Task A_room_event_replaces_a_sector_event_only_on_the_lamps_it_shares()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge), SectorBridge(host, "sectors",
+            new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.5, Target: "p1"),      // lamp 2, long
+            new HueRule("r2", "death", "flash", "1", "#0000FF", "blink", 0.2)));                 // room 1, short, takes lamp 2 over
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "middle");
+        await sink.SendAsync(Event("kill"), default);   // flashes lamp 2 red
+        await Task.Delay(50);
+        await sink.SendAsync(Event("death"), default); // flashes room 1 blue, taking lamp 2 over
+        await Until(() => later.Count > 0);
+        await Task.Delay(500);                          // both flashes are over by now
+
+        // Lamp 1 came back to its steady colour, lamp 2 to the one that is valid by now; the short flash's end
+        // changed nothing on lamp 2, the long one's end was taken over.
+        var yellow = HueSink.Colour("#EAB308", "solid", 255);
+        var purple = HueSink.Colour("#A020F0", "solid", 255);
+        Assert.Equal($"lights/1/state {yellow.ToJsonString()}", Sent(bridge.Put[^2]));
+        Assert.Equal($"lights/2/state {purple.ToJsonString()}", Sent(bridge.Put[^1]));
+        Assert.All(later, e => Assert.Null(e));
+    }
+
+    [Fact]
+    public async Task The_end_of_the_Match_puts_every_touched_lamp_back()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge),
+            SectorBridge(host, "sectors", new HueRule("r1", "kill", "flash", "2", "#FF0000", "blink", 0.3)));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(500);
+
+        Assert.Equal([Back("1"), Back("2"), Back("3")], bridge.Put.Skip(4).Select(Sent).Order());
+    }
+
+    [Fact]
+    public async Task A_sector_flash_outside_a_Match_returns_the_lamps_to_their_state_before_it()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SectorBridge(host, "sectors", new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.3, Target: "health")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Event("kill"), default);
+
+        var flash = bridge.Put.Single();
+        Assert.Equal("lights/1/state", flash.Path);
+        await Until(() => later.Count > 0);
+
+        Assert.Null(Assert.Single(later));
+        Assert.Equal([Sent(flash), Back("1")], bridge.Put.Select(Sent));
+    }
+
     /// <summary>A Hue Bridge with room 1 (lights 1 and 2), room 2 (light 3) and group "0" for all of them. Every command
     /// that is answered changes the state the bridge reports, so a test can see what the lights do; reads and writes can
     /// be told to fail and rooms and lights can be gone. The address is free, because the state of a bridge is kept per
@@ -858,6 +1029,9 @@ public sealed class HueTests
 
         /// <summary>The rooms and zones the bridge knows, with their lights.</summary>
         readonly Dictionary<string, string[]> _groups = new() { ["0"] = ["1", "2", "3"], ["1"] = ["1", "2"], ["2"] = ["3"] };
+
+        /// <summary>The names the bridge gives its lights.</summary>
+        readonly Dictionary<string, string> _names = new() { ["1"] = "Desk Lamp", ["2"] = "Corner Lamp", ["3"] = "TV Strip" };
 
         readonly Dictionary<string, JsonObject> _lights = new()
         {
@@ -901,7 +1075,7 @@ public sealed class HueTests
                 "/api/key/groups" => """{"1":{"name":"Desk","type":"Room"},"2":{"name":"Living","type":"Room"},"3":{"name":"Entertainment","type":"Entertainment"}}""",
                 "/api/key/scenes" => """{"abc":{"name":"Bright","group":"1"},"x":{"name":"Old","type":"LightScene"}}""",
                 "/api/key/lights" => "{" + string.Join(",", _lights.Where(l => !GoneLights.Contains(l.Key))
-                    .Select(l => $"\"{l.Key}\":{{\"state\":{l.Value.ToJsonString()}}}")) + "}",
+                    .Select(l => $"\"{l.Key}\":{{\"name\":\"{_names[l.Key]}\",\"state\":{l.Value.ToJsonString()}}}")) + "}",
                 var other => throw new InvalidOperationException(other),
             });
         }

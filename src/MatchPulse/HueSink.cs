@@ -28,9 +28,11 @@ public sealed record HueBridge(string Id, string Name, string Host, string AppKe
 
 /// <summary>When <see cref="Event"/> happens, for the lights of room or zone <see cref="Group"/> ("0" = all lights):
 /// <c>flash</c> shows <see cref="Color"/> with <see cref="Effect"/> for <see cref="DurationSeconds"/> and then restores the
-/// lights; <c>scene</c> recalls <see cref="Scene"/>; <c>color</c> sets <see cref="Color"/> for good; <c>on</c> / <c>off</c>.</summary>
+/// lights; <c>scene</c> recalls <see cref="Scene"/>; <c>color</c> sets <see cref="Color"/> for good; <c>on</c> / <c>off</c>.
+/// <see cref="Target"/> (a steady light sector's id) narrows a flash to that sector's lamps while the steady light runs in
+/// its <c>sectors</c> mode; empty flashes the rule's room or zone.</summary>
 public sealed record HueRule(string Id, string Event, string Action, string Group = "0", string Color = "#FF0000", string Effect = "blink",
-    double DurationSeconds = 1.5, string Scene = "");
+    double DurationSeconds = 1.5, string Scene = "", string Target = "");
 
 /// <summary>The bridge refused a request (<paramref name="Type"/> 1 = not paired, 101 = link button not pressed).</summary>
 public sealed class HueException(int? type, string message) : Exception(message)
@@ -66,6 +68,12 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         public int Flash;                                           // which flash may still restore
         public string SteadyGroup = "";                             // the group its lights were saved for
         public HashSet<string> SteadyLights = [];                  // the lights of that group, the colour is shown on
+        // The sectors mode: the lamps the sector lights show, their last command and the sectors they belong to.
+        public AreaClaims Claims = new();                          // which lamps a running sector flash holds
+        public readonly Dictionary<string, string> Sent = [];     // light id → the steady command it took last, for the changes only
+        public PlayerState? Player;                                // the state the sector lamps show
+        public string SectorSig = "";                              // the signature of the sectors that are saved
+        public HashSet<string> SectorLights = [];                 // the lamps of those sectors
     }
 
     public HueBridge Bridge => bridge;
@@ -103,6 +111,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
 
     async Task ShowAsync(PlayerState player, CancellationToken cancellationToken)
     {
+        if (bridge.Steady.Mode == "sectors") { await ShowSectorsAsync(player, cancellationToken); return; }
         var steady = bridge.Steady.Show(player);
         if (steady is not { } colour) return;
         var slot = State;
@@ -130,8 +139,80 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         {
             slot.MatchActive = true;
             slot.Steady = null; // nothing is known yet: the lights stay as they are until the first colour
-            await SaveAsync(slot, cancellationToken); // throws when the lights cannot be read; the Match runs on
+            if (bridge.Steady.Mode == "sectors") await SaveSectorsAsync(slot, cancellationToken);
+            else await SaveAsync(slot, cancellationToken); // throws when the lights cannot be read; the Match runs on
         });
+    }
+
+    /// <summary>The lamps of the sectors, with the sector each one shows; a lamp is in one sector only, as the settings
+    /// check demands.</summary>
+    IEnumerable<(string Lamp, SteadySector Sector)> SectorLamps() =>
+        bridge.Steady.Sectors.SelectMany(s => s.Lights.Select(l => (Lamp: l, Sector: s)));
+
+    /// <summary>The sector steady light: every sector lamp shows the colour of its sector for the Player's state, the
+    /// dark sectors are switched off, the lamps outside the sectors keep what they were, and a lamp a sector flash still
+    /// holds is left to it. Only the lamps whose command changes are sent; a state that changes the sectors saves the
+    /// new lamps and brings the ones that left back.</summary>
+    async Task ShowSectorsAsync(PlayerState player, CancellationToken cancellationToken)
+    {
+        var slot = State;
+        await WithGateAsync(slot, cancellationToken, async () =>
+        {
+            await SaveSectorsAsync(slot, cancellationToken);
+            slot.MatchActive = true;
+            slot.Player = player;
+            foreach (var (lamp, sector) in SectorLamps().OrderBy(p => p.Lamp, StringComparer.Ordinal))
+            {
+                if (slot.Claims.Holds(lamp)) continue; // the flash on it brings the lamp back when it ends
+                var shown = bridge.Steady.ShowSector(sector, player);
+                var body = shown is { } colour ? Colour(colour.Color, "solid", colour.Brightness) : Off();
+                var key = body.ToJsonString();
+                if (slot.Sent.TryGetValue(lamp, out var last) && last == key) continue; // unchanged: no command
+                try
+                {
+                    await PutAsync($"lights/{lamp}/state", body, cancellationToken);
+                    slot.Sent[lamp] = key;
+                }
+                catch (Exception e) when (Gone(e)) { continue; } // the lamp was deleted during the Match
+                catch { slot.Sent.Clear(); throw; }              // what the lamps show is unknown from now on
+            }
+        });
+    }
+
+    /// <summary>Switches a lamp off; the dark sectors of the steady light show nothing.</summary>
+    internal static JsonObject Off() => new() { ["on"] = false, ["transitiontime"] = 0, ["alert"] = "none" };
+
+    /// <summary>Saves the lamps the sector steady light may touch: the sector lamps and the lamps of every room a rule
+    /// flashes in; <see cref="HueBridge.SteadyGroup"/> is not used in this mode. When the sectors change during the
+    /// Match, the new lamps are saved and the ones that left go back to what they were — except the ones a running
+    /// flash still holds, which come back when the flash ends.</summary>
+    async Task SaveSectorsAsync(BridgeState slot, CancellationToken cancellationToken)
+    {
+        var signature = string.Join("|", bridge.Steady.Sectors.OrderBy(s => s.Id, StringComparer.Ordinal)
+            .Select(s => $"{s.Id}:{string.Join(",", s.Lights)}"));
+        if (slot.SavedReady && slot.SectorSig == signature) return;
+        foreach (var (id, state) in slot.FlashRestore) slot.Saved.TryAdd(id, Copy(state));
+        var lights = (await GetAsync("lights", cancellationToken)).AsObject();
+        if (slot.SectorSig != "") // the sectors changed: the lamps that left still show the steady colour
+        {
+            var ids = SectorLamps().Select(p => p.Lamp).ToHashSet(StringComparer.Ordinal);
+            var left = slot.SectorLights.Except(ids)
+                .Where(id => !slot.FlashRunning || !slot.FlashRestore.ContainsKey(id))
+                .OrderBy(id => id, StringComparer.Ordinal).ToList();
+            await SendBackAsync(slot.Saved, left, cancellationToken);
+        }
+        foreach (var (lamp, _) in SectorLamps()) if (lights[lamp] is { } light) slot.Saved.TryAdd(lamp, Restorable(light["state"]));
+        // Every room a rule flashes in is saved too, so its lights go back to what they were before the Match.
+        foreach (var group in bridge.Rules.Where(r => r.Action == "flash").Select(r => r.Group).Distinct(StringComparer.Ordinal))
+        {
+            var flashed = await LightIdsAsync(group, cancellationToken);
+            if (flashed is null) continue;
+            foreach (var id in flashed) if (lights[id] is { } light) slot.Saved.TryAdd(id, Restorable(light["state"]));
+        }
+        slot.Sent.Clear();
+        slot.SectorSig = signature;
+        slot.SectorLights = [.. SectorLamps().Select(p => p.Lamp)];
+        slot.SavedReady = true;
     }
 
     /// <summary>Saves the lights the steady light may touch: the steady group's and every group a rule flashes in. The
@@ -187,6 +268,9 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             slot.MatchActive = false;
             slot.Steady = null;
             slot.FlashRunning = false;
+            slot.Claims.Clear();          // the sector flashes of this Match restore nothing more
+            slot.Sent.Clear();            // what the lamps took is unknown from now on
+            slot.Player = null;
             // The Match's save first; a light it does not hold comes back from the running flash's save as well, so a
             // light that was off before the Match is off again even when the Match ended during the flash.
             var saved = new Dictionary<string, JsonObject>(slot.Saved);
@@ -205,6 +289,8 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             slot.SavedReady = false;
             slot.SteadyGroup = "";
             slot.SteadyLights = [];
+            slot.SectorSig = "";
+            slot.SectorLights = [];
             if (failed.Count > 0) later?.Invoke(this, failed[0].Error);
         });
     }
@@ -226,21 +312,24 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         return (string?)answer?[0]?["success"]?["username"] ?? throw new HueException(null, "The bridge sent no app key.");
     }
 
-    /// <summary>The bridge's name, rooms and zones (with "0" for all lights) and scenes; throws when it cannot be reached
-    /// or MatchPulse is not paired.</summary>
-    public static async Task<(string Name, JsonArray Rooms, JsonArray Scenes)> TestAsync(HttpClient http, HueBridge bridge, CancellationToken cancellationToken)
+    /// <summary>The bridge's name, rooms and zones (with "0" for all lights), scenes and lights with their names; throws
+    /// when it cannot be reached or MatchPulse is not paired.</summary>
+    public static async Task<(string Name, JsonArray Rooms, JsonArray Scenes, JsonArray Lights)> TestAsync(HttpClient http, HueBridge bridge, CancellationToken cancellationToken)
     {
         var config = await http.GetFromJsonAsync<JsonObject>($"{BaseUrl(bridge.Host)}/config", cancellationToken);
         if (bridge.AppKey == "") throw new HueException(1, "Not paired yet: press the link button on the bridge, then Pair.");
         var sink = new HueSink(http, bridge);
         var groups = (await sink.GetAsync("groups", cancellationToken)).AsObject();
         var scenes = (await sink.GetAsync("scenes", cancellationToken)).AsObject();
+        var lamps = (await sink.GetAsync("lights", cancellationToken)).AsObject();
         var rooms = groups.Where(g => (string?)g.Value?["type"] is "Room" or "Zone").ToDictionary(g => g.Key, g => (string?)g.Value?["name"] ?? g.Key);
         return ($"{(string?)config?["name"] ?? "Hue Bridge"} {(string?)config?["apiversion"]}".Trim(),
             new JsonArray([new JsonObject { ["id"] = "0", ["name"] = "*" }, .. rooms.OrderBy(r => r.Value).Select(r => (JsonNode)new JsonObject { ["id"] = r.Key, ["name"] = r.Value })]),
             new JsonArray([.. scenes.Where(s => (string?)s.Value?["group"] is { } g && rooms.ContainsKey(g))
                 .Select(s => (Id: s.Key, Name: $"{rooms[(string)s.Value!["group"]!]} · {(string?)s.Value["name"]}"))
-                .OrderBy(s => s.Name).Select(s => (JsonNode)new JsonObject { ["id"] = s.Id, ["name"] = s.Name })]));
+                .OrderBy(s => s.Name).Select(s => (JsonNode)new JsonObject { ["id"] = s.Id, ["name"] = s.Name })]),
+            new JsonArray([.. lamps.Select(l => (Id: l.Key, Name: (string?)l.Value?["name"] ?? l.Key))
+                .OrderBy(l => l.Name).Select(l => (JsonNode)new JsonObject { ["id"] = l.Id, ["name"] = l.Name })]));
     }
 
     /// <summary>Runs one rule now (the plugin page's play button).</summary>
@@ -270,6 +359,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
 
     async Task FlashAsync(HueRule rule, CancellationToken cancellationToken)
     {
+        if (bridge.Steady.Mode == "sectors") { await FlashSectorsAsync(rule, cancellationToken); return; }
         var slot = State;
         var flash = -1; // stays -1 when nothing is sent, so no restore takes it for the running one
         var ended = DateTime.UtcNow; // used when the gate could not even be reached: the flash is over from now
@@ -291,6 +381,99 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         }
         // Scheduled even when reading or sending failed, so the flash is always taken over by its end.
         finally { _ = AfterFlashAsync(slot, ended, rule.DurationSeconds, flash); }
+    }
+
+    /// <summary>A flash in the sectors mode: with a target on the sector's lamps alone, without one on the rule's room
+    /// as before. The lamps are held for the flash, and a newer event takes them over only where it flashes too.</summary>
+    async Task FlashSectorsAsync(HueRule rule, CancellationToken cancellationToken)
+    {
+        var slot = State;
+        var flash = -1; // stays -1 when nothing is sent, so no end is scheduled
+        var ended = DateTime.UtcNow; // used when the gate could not even be reached: the flash is over from now
+        try
+        {
+            await WithGateAsync(slot, cancellationToken, async () =>
+            {
+                List<string> areas;
+                if (rule.Target != "")
+                {
+                    var sector = bridge.Steady.Sectors.FirstOrDefault(s => s.Id == rule.Target)
+                        ?? throw new HueException(null, $"The rule '{rule.Id}' targets the steady light sector '{rule.Target}', which the bridge does not have.");
+                    areas = [.. sector.Lights];
+                }
+                else
+                {
+                    var ids = await LightIdsAsync(rule.Group, cancellationToken);
+                    if (ids is null) return; // the room or zone was deleted: there is nothing to flash
+                    areas = [.. ids];
+                }
+                if (areas.Count == 0) return;
+                flash = ++slot.Flash;
+                slot.FlashRunning = true;
+                slot.Sent.Clear(); // the lamps of this flash take the steady state again when it ends
+                var lights = (await GetAsync("lights", cancellationToken)).AsObject();
+                // Keep the state from before the first of back-to-back flashes.
+                foreach (var id in areas) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
+                try
+                {
+                    slot.Claims.Claim($"s{flash}", areas);
+                    if (rule.Target != "")
+                        foreach (var id in areas) await PutAsync($"lights/{id}/state", Colour(rule.Color, rule.Effect), cancellationToken);
+                    else
+                        await PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, rule.Effect), cancellationToken);
+                }
+                // The flash counts from the end of the send attempt, so a slow bridge does not shorten it.
+                finally { ended = DateTime.UtcNow; }
+            });
+        }
+        // Scheduled even when reading or sending failed, so the flash is always taken over by its end.
+        finally { if (flash >= 0) _ = AfterSectorFlashAsync(slot, ended, rule.DurationSeconds, flash); }
+    }
+
+    /// <summary>When a sector flash is over: the lamps it still holds (a newer event took none of them over and the
+    /// Match did not end) come back — the sector lamps to the colour that is valid by now, or dark while none is known,
+    /// and the lamps without a sector to the state from before the flash. Outside a Match every lamp goes back to that
+    /// state. A lamp the bridge refuses stays saved, like everywhere else.</summary>
+    async Task AfterSectorFlashAsync(BridgeState slot, DateTime ended, double seconds, int flash)
+    {
+        var remaining = ended.AddSeconds(seconds) - DateTime.UtcNow;
+        if (remaining > TimeSpan.Zero) await Task.Delay(remaining);
+        await WithGateAsync(slot, CancellationToken.None, async () =>
+        {
+            var areas = slot.Claims.Expired($"s{flash}");
+            if (areas.Count == 0) return; // a newer event or the Match took these lamps over
+            try
+            {
+                List<string> back;
+                if (slot.MatchActive)
+                {
+                    // A lamp the Match's save does not hold comes into it from the flash's save.
+                    foreach (var id in areas) if (slot.FlashRestore.TryGetValue(id, out var state)) slot.Saved.TryAdd(id, Copy(state));
+                    var sectors = SectorLamps().ToDictionary(p => p.Lamp, p => p.Sector, StringComparer.Ordinal);
+                    back = [];
+                    foreach (var id in areas.OrderBy(id => id, StringComparer.Ordinal))
+                    {
+                        if (!sectors.TryGetValue(id, out var sector)) { back.Add(id); continue; }
+                        var shown = slot.Player is { } player ? bridge.Steady.ShowSector(sector, player) : null;
+                        var body = shown is { } colour ? Colour(colour.Color, "solid", colour.Brightness) : Off();
+                        try
+                        {
+                            await PutAsync($"lights/{id}/state", body, CancellationToken.None);
+                            slot.Sent[id] = body.ToJsonString();
+                        }
+                        catch (Exception e) when (Gone(e)) { slot.Saved.Remove(id); }
+                    }
+                }
+                else back = [.. areas];
+                var failed = await SendBackAsync(slot.FlashRestore, back, CancellationToken.None);
+                foreach (var id in areas) slot.FlashRestore.Remove(id);
+                later?.Invoke(this, failed.Count > 0 ? failed[0].Error : null);
+            }
+            catch (Exception e)
+            {
+                later?.Invoke(this, e);
+            }
+        });
     }
 
     /// <summary>A scene rule without a selected scene. While the steady light owns the lights of a running Match it is

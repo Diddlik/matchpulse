@@ -700,7 +700,283 @@ public sealed class WledSoundTests
         Assert.Empty(Program.Sinks(new Config([], Wled: wled with { Enabled = false }), http));
     }
 
-    /// <summary>A WLED controller: GET /json/state returns a warm white state, POSTs are recorded. Reads and writes can
+    // ---------- The steady light's sectors mode: health and plates on their own segments ----------
+
+    /// <summary>A device whose steady light shows health on LEDs 1-10, plate one on 15-20 and plate two on 21-30;
+    /// LEDs 11-14 stay between two sectors and dark.</summary>
+    static WledDevice SectorDevice(string host, params WledRule[] rules) =>
+        new("d1", "Desk", host, rules, new SteadyLightSettings
+        {
+            Mode = "sectors",
+            Sectors = [new("health", "health", 1, 10), new("p1", "plate1", 15, 20), new("p2", "plate2", 21, 30)],
+        });
+
+    /// <summary>The segment of the controller with this id, or null.</summary>
+    static JsonObject? Seg(Controller controller, int id) => controller.Segments.FirstOrDefault(s => (int?)s["id"] == id);
+
+    /// <summary>The colour a segment shows now as "[r,g,b]", or null when it has none.</summary>
+    static string? Col(Controller controller, int id) => Seg(controller, id)?["col"]?[0]?.ToJsonString();
+
+    [Fact]
+    public async Task The_sectors_show_health_and_plates_on_their_own_segments()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        // The layout: the old segment is gone, three sector segments and the dark gap 11-14 are there, all dark.
+        Assert.Null(Seg(controller, 0));
+        var layout = controller.Segments;
+        Assert.Equal(4, layout.Count);
+        Assert.Equal((0, 10, "[0,0,0]"), ((int)Seg(controller, 1)!["start"]!, (int)Seg(controller, 1)!["stop"]!, Col(controller, 1)));
+        Assert.Equal((10, 14, 14, 20, 20, 30), ((int)Seg(controller, 2)!["start"]!, (int)Seg(controller, 2)!["stop"]!, (int)Seg(controller, 3)!["start"]!, (int)Seg(controller, 3)!["stop"]!, (int)Seg(controller, 4)!["start"]!, (int)Seg(controller, 4)!["stop"]!));
+        Assert.All(layout, s => Assert.Equal("[0,0,0]", Col(controller, (int)s["id"]!)));
+
+        await Show(sink, 1, "middle");
+        Assert.Equal(("[234,179,8]", "[160,32,240]", "[0,0,0]", "[0,0,0]"),
+            (Col(controller, 1), Col(controller, 3), Col(controller, 4), Col(controller, 2))); // health, p1 dark, p2 dark, gap
+
+        await Show(sink, 2, "middle");
+        Assert.Equal(("[234,179,8]", "[160,32,240]", "[160,32,240]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4)));
+
+        await Show(sink, 0, "middle");
+        Assert.Equal(("[234,179,8]", "[0,0,0]", "[0,0,0]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4)));
+    }
+
+    [Fact]
+    public async Task Only_health_or_only_plates_kown_lights_only_those_sectors()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, null, "critical"); // health only: the plate sectors stay dark
+        Assert.Equal(("[255,48,48]", "[0,0,0]", "[0,0,0]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4)));
+
+        await Show(sink, 1, null);          // plates only: the health sector is dark
+        Assert.Equal(("[0,0,0]", "[160,32,240]", "[0,0,0]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4)));
+    }
+
+    [Fact]
+    public async Task Death_colours_every_sector_with_the_dead_colour_dimmed_by_its_own_brightness()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), new WledDevice("d1", "Desk", host, null,
+            new SteadyLightSettings { Mode = "sectors", DeadBrightness = 30, Sectors = [new("all", "plate2", 1, 30)] }));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full", dead: true);
+
+        Assert.Equal(("[255,255,255]", 30), (Col(controller, 1), (int)Seg(controller, 1)!["bri"]!));
+    }
+
+    [Fact]
+    public async Task A_sector_flash_changes_no_other_segment_and_brings_its_own_back()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller),
+            SectorDevice(host, new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.3, Target: "p2")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "middle");
+        await sink.SendAsync(Event("kill"), default);
+
+        Assert.Equal(("[234,179,8]", "[160,32,240]", "[255,0,0]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4))); // only p2 flashed
+        await Until(() => later.Count > 0);
+        await Task.Delay(100);
+
+        Assert.Null(Assert.Single(later));
+        Assert.Equal(("[234,179,8]", "[160,32,240]", "[160,32,240]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4)));
+    }
+
+    [Fact]
+    public async Task A_state_during_a_sector_flash_updates_the_other_segments_and_the_flash_gets_the_current_one()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller),
+            SectorDevice(host, new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.3, Target: "p1")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 1, "middle");
+        await sink.SendAsync(Event("kill"), default);
+        await Show(sink, 2, "critical"); // during the flash: p1 is held by it, the others change right away
+        Assert.Equal(("[255,48,48]", "[255,0,0]", "[160,32,240]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4)));
+
+        await Until(() => later.Count > 0);
+        Assert.Equal(("[255,48,48]", "[160,32,240]", "[160,32,240]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4)));
+    }
+
+    [Fact]
+    public async Task A_sector_flash_outside_a_Match_shows_as_a_temporary_segment_and_is_removed()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller),
+            SectorDevice(host, new WledRule("r1", "kill", "flash", "#00FF00", "strobe", 0.3, Target: "health")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Event("kill"), default);
+        // The user's segment stays, the flash shows on a temporary one over LEDs 1-10.
+        Assert.NotNull(Seg(controller, 0));
+        var temp = Assert.Single(controller.Segments, s => (int?)s["id"] != 0);
+        Assert.Equal(("[0,255,0]", 23, 0, 10), (Col(controller, (int)temp["id"]!), (int)temp["fx"]!, (int)temp["start"]!, (int)temp["stop"]!));
+
+        await Until(() => later.Count > 0);
+        await Task.Delay(50);
+
+        Assert.Null(Assert.Single(later));
+        var back = Assert.Single(controller.Segments);
+        Assert.Equal((0, "[255,160,40]", 9), ((int)back["id"]!, Col(controller, 0), (int)back["fx"]!));
+    }
+
+    [Fact]
+    public async Task Two_sector_flashes_run_side_by_side_and_each_brings_its_own_segment_back()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host,
+            new WledRule("r1", "kill", "flash", "#FF0000", "solid", 0.5, Target: "p1"),
+            new WledRule("r2", "death", "flash", "#0000FF", "solid", 0.2, Target: "p2")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "middle");
+        await sink.SendAsync(Event("kill"), default);    // p1 red for half a second
+        await Task.Delay(50);
+        await sink.SendAsync(Event("death"), default);  // p2 blue for a fifth of a second
+
+        await Until(() => later.Count > 0);             // the short flash is over ...
+        await Task.Delay(50);
+        Assert.Equal(("[234,179,8]", "[255,0,0]", "[160,32,240]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4))); // ... p2 is steady again, p1 still flashes
+
+        await Until(() => later.Count > 1);
+        await Task.Delay(50);
+        Assert.Equal(("[234,179,8]", "[160,32,240]", "[160,32,240]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4)));
+        Assert.All(later, e => Assert.Null(e));
+    }
+
+    [Fact]
+    public async Task A_sector_flash_takes_its_segment_over_from_a_total_flash_and_back_it_is_not_sent_twice()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host,
+            new WledRule("r1", "kill", "flash", "#FF0000", "solid", 0.2),                 // every segment
+            new WledRule("r2", "death", "flash", "#0000FF", "solid", 0.5, Target: "p2")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "middle");
+        await sink.SendAsync(Event("kill"), default);   // the total flash runs ...
+        await sink.SendAsync(Event("death"), default); // ... the sector flash takes p2 over from it
+        await Until(() => later.Count > 1);
+        await Task.Delay(50);
+
+        Assert.Equal(("[234,179,8]", "[160,32,240]", "[160,32,240]"), (Col(controller, 1), Col(controller, 3), Col(controller, 4)));
+        Assert.All(later, e => Assert.Null(e)); // the total flash's end did not touch p2 twice, both ends were clean
+    }
+
+    [Fact]
+    public async Task A_Match_whose_state_cannot_be_read_sends_no_sector_layout()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { ReadFails = true };
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+
+        var untouched = Assert.Single(controller.Segments);
+        Assert.Equal((0, "[255,160,40]"), ((int)untouched["id"]!, Col(controller, 0)));
+    }
+
+    [Fact]
+    public async Task The_end_of_the_Match_puts_the_segments_back_with_their_borders_colours_and_effects()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        var back = Assert.Single(controller.Segments);
+        Assert.Equal((0, "[255,160,40]", 9, 128, 0), ((int)back["id"]!, Col(controller, 0), (int)back["fx"]!, (int)back["sx"]!, (int)back["pal"]!));
+        Assert.Null(back["start"]); // the borders of before are back, too
+    }
+
+    [Fact]
+    public async Task The_end_of_the_Match_during_a_sector_flash_still_puts_everything_back()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller),
+            SectorDevice(host, new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.5, Target: "p1")));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default); // the flash runs while the Match ends
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(700); // the flash is over by now and must not send anything more
+
+        var back = Assert.Single(controller.Segments);
+        Assert.Equal((0, "[255,160,40]", 9), ((int)back["id"]!, Col(controller, 0), (int)back["fx"]!));
+    }
+
+    [Fact]
+    public async Task A_mode_change_during_a_Match_puts_the_sector_layout_back_first()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var first = new WledSink(new HttpClient(controller), SectorDevice(host));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+
+        var second = new WledSink(new HttpClient(controller), SteadyDevice(host, "health")); // the steady light changed its mode
+        await first.ReplacedAsync([second]);
+
+        var back = Assert.Single(controller.Segments);
+        Assert.Equal((0, "[255,160,40]", 9), ((int)back["id"]!, Col(controller, 0), (int)back["fx"]!));
+    }
+
+    [Fact]
+    public async Task A_sector_that_reaches_beyond_the_LEDs_is_a_clear_error_and_changes_nothing()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { LedCount = 20 }; // p2 (21-30) does not fit
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host));
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+
+        Assert.Contains("p2", error.Message);  // the sector that does not fit is named
+        Assert.Contains("20", error.Message);  // and so is what the controller has
+        var untouched = Assert.Single(controller.Segments);
+        Assert.Equal((0, "[255,160,40]"), ((int)untouched["id"]!, Col(controller, 0)));
+    }
+
+    [Fact]
+    public async Task Too_many_segments_for_the_controller_is_a_clear_error()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { MaxSeg = 2 }; // health, gap, p1, p2 need four
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host));
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+
+        Assert.Contains("4", error.Message);
+        Assert.Contains("2", error.Message);
+        Assert.Equal(1, controller.Segments.Count); // nothing was changed
+    }
+
+    /// <summary>A WLED controller: GET /json/state returns a warm white state and GET /json/info its LED count, POSTs
+    /// are recorded and carried out on the segments they carry, so the end state can be compared. Reads and writes can
     /// be told to fail, a write can be held back or slowed down, and the address is free, because the steady light of a
     /// controller is kept per address.</summary>
     internal sealed class Controller(string host = "192.168.1.50") : HttpMessageHandler
@@ -721,6 +997,10 @@ public sealed class WledSoundTests
         /// <summary>Every POST takes this long to be answered.</summary>
         public TimeSpan PostDelay { get; init; }
 
+        /// <summary>What /json/info reports about the strip and the segment limit.</summary>
+        public int LedCount { get; set; } = 30;
+        public int MaxSeg { get; set; } = 8;
+
         public List<JsonNode> Posted { get; } = [];
 
         /// <summary>When each POST arrived and when it was answered.</summary>
@@ -728,6 +1008,17 @@ public sealed class WledSoundTests
         public List<DateTime> PostEnds { get; } = [];
 
         public int StateReads { get; private set; }
+
+        // The segments the controller carries: one warm white one over the whole strip, like a fresh controller.
+        readonly List<JsonObject> _segments =
+        [
+            new() { ["id"] = 0, ["col"] = new JsonArray(new JsonArray(255, 160, 40), new JsonArray(0, 0, 0), new JsonArray(0, 0, 0)), ["fx"] = 9, ["sx"] = 128, ["pal"] = 0 },
+        ];
+        bool _on = true;
+        int _bri = 80;
+
+        /// <summary>The segments the controller carries now, in its order.</summary>
+        public List<JsonObject> Segments { get { lock (_segments) return [.. _segments.Select(s => (JsonObject)s.DeepClone())]; } }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -737,10 +1028,17 @@ public sealed class WledSoundTests
             {
                 StateReads++;
                 if (ReadFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent("""{"on":true,"bri":80,"ps":-1,"seg":[{"id":0,"col":[[255,160,40],[0,0,0],[0,0,0]],"fx":9,"sx":128,"pal":0}]}"""),
-                };
+                if (request.RequestUri!.AbsolutePath.EndsWith("/info"))
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"name\":\"WLED\",\"ver\":\"24.03\",\"leds\":{\"count\":" + LedCount + ",\"maxseg\":" + MaxSeg + "}}"),
+                    };
+                lock (_segments)
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"on\":" + (_on ? "true" : "false") + ",\"bri\":" + _bri + ",\"ps\":-1,\"seg\":"
+                            + new JsonArray([.. _segments.Select(s => (JsonNode)s.DeepClone())]).ToJsonString() + "}"),
+                    };
             }
             var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))!;
             PostStarts.Add(DateTime.UtcNow);
@@ -751,8 +1049,26 @@ public sealed class WledSoundTests
                 return new HttpResponseMessage(HttpStatusCode.BadRequest);
             var write = ++Writes;
             if (WriteFailsWhen?.Invoke(write) ?? WriteFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            if (body["on"] is { } on) _on = (bool)on;
+            if (body["bri"] is { } bri) _bri = (int)bri;
+            if (body["seg"] is JsonArray segments) foreach (var segment in segments) ApplySegment((JsonObject)segment!);
+            else if (body["seg"] is JsonObject single) ApplySegment(single);
             lock (Posted) Posted.Add(body);
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"success":true}""") };
+        }
+
+        /// <summary>One segment of a POST: stop 0 removes it, otherwise its fields are carried into the segment of that id.</summary>
+        void ApplySegment(JsonObject segment)
+        {
+            var id = (int?)segment["id"] ?? 0;
+            lock (_segments)
+            {
+                if (segment["stop"] is { } stop && (int)stop == 0) { _segments.RemoveAll(s => (int?)s["id"] == id); return; }
+                var target = _segments.FirstOrDefault(s => (int?)s["id"] == id);
+                if (target is null) _segments.Add(target = new JsonObject { ["id"] = id });
+                foreach (var key in new[] { "start", "stop", "col", "fx", "sx", "pal", "bri", "grp", "sp", "of", "rev", "mi", "sel" })
+                    if (segment[key] is { } value) target[key] = value.DeepClone();
+            }
         }
     }
 }

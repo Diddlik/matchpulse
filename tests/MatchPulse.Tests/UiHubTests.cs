@@ -1220,6 +1220,72 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Saving_a_device_keeps_its_sectors_the_plate_colour_and_the_rule_targets()
+    {
+        var steady = new SteadyLightSettings
+        {
+            Mode = "sectors",
+            PlateColor = "#123456",
+            Sectors = [new SteadySector("health", "health", 1, 10), new SteadySector("plates", "plate1", 11, 30)],
+        };
+        _config = _config with
+        {
+            Wled = new WledSettings(true, [new WledDevice("d1", "Desk", "wled.lan", [new WledRule("r1", "kill", "flash", Target: "plates")], steady)]),
+            Hue = new HueSettings(true, [new HueBridge("b1", "Bridge", "hue.lan", "key",
+                [new HueRule("r2", "death", "flash", "1", Target: "health")], steady, "0")]),
+        };
+        var plugins = _hub.Snapshot()["plugins"]!.AsArray();
+        var wled = Assert.Single(plugins, p => (string?)p!["id"] == "wled")!;
+        var hue = Assert.Single(plugins, p => (string?)p!["id"] == "hue")!;
+
+        _hub.Receive($$"""{"type":"savePlugin","payload":{{wled.ToJsonString()}}}""");
+        _hub.Receive($$"""{"type":"savePlugin","payload":{{hue.ToJsonString()}}}""");
+
+        var device = Assert.Single(_config.Wled.Devices);
+        Assert.Equal("sectors", device.Steady.Mode);
+        Assert.Equal("#123456", device.Steady.PlateColor);
+        Assert.Equal(2, device.Steady.Sectors.Count);
+        Assert.Equal(("health", "health", 1, 10), (device.Steady.Sectors[0].Id, device.Steady.Sectors[0].Role, device.Steady.Sectors[0].From, device.Steady.Sectors[0].To));
+        Assert.Equal(("plates", "plate1", 11, 30), (device.Steady.Sectors[1].Id, device.Steady.Sectors[1].Role, device.Steady.Sectors[1].From, device.Steady.Sectors[1].To));
+        Assert.Equal("plates", Assert.Single(device.Rules).Target);
+
+        var bridge = Assert.Single(_config.Hue.Bridges);
+        Assert.Equal("sectors", bridge.Steady.Mode);
+        Assert.Equal("#123456", bridge.Steady.PlateColor);
+        Assert.Equal("health", bridge.Steady.Sectors[0].Id);
+        Assert.Equal("health", Assert.Single(bridge.Rules).Target);
+    }
+
+    [Fact]
+    public void A_plugin_without_sectors_or_targets_keeps_the_defaults()
+    {
+        var wled = JsonNode.Parse("""{"devices":[{"id":"d1","host":"wled.lan","rules":[{"id":"r1","event":"kill","action":"on"}],"steady":{"mode":"health"}}]}""")!.AsObject();
+        var hue = JsonNode.Parse("""{"devices":[{"id":"b1","host":"hue.lan","rules":[{"id":"r2","event":"kill","action":"on"}]}]}""")!.AsObject();
+
+        var device = Assert.Single(UiHub.WledFrom(wled).Devices);
+        Assert.Empty(device.Steady.Sectors);
+        Assert.Equal(SteadyLightSettings.Default.PlateColor, device.Steady.PlateColor);
+        Assert.Equal("", Assert.Single(device.Rules).Target);
+
+        var bridge = Assert.Single(UiHub.HueFrom(hue, new HueSettings()).Bridges);
+        Assert.Empty(bridge.Steady.Sectors);
+        Assert.Equal("", Assert.Single(bridge.Rules).Target);
+    }
+
+    [Fact]
+    public void A_Hue_device_lists_its_lamps_beyond_rooms_and_scenes()
+    {
+        _config = _config with { Hue = new HueSettings(true, [new HueBridge("b1", "Bridge", "hue.lan", "key")]) };
+
+        var device = Assert.Single(_hub.Snapshot()["plugins"]!.AsArray(), p => (string?)p!["id"] == "hue")!["devices"]!.AsArray().Single();
+
+        // The lists arrive with the Test button; until then the keys are there but empty.
+        Assert.True(device.AsObject().ContainsKey("lights"));
+        Assert.True(device.AsObject().ContainsKey("rooms"));
+        Assert.Null(device["lights"]);
+    }
+
+    [Fact]
     public void A_WLED_device_without_a_steady_light_stays_off()
     {
         var plugin = JsonNode.Parse("""{"id":"wled","enabled":true,"devices":[{"id":"d1","name":"Desk","host":"wled.lan","rules":[]}],"rules":[]}""")!;

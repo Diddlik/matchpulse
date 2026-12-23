@@ -127,8 +127,16 @@ public sealed record Config(
         if (Wled.Devices.Any(d => d is null || string.IsNullOrWhiteSpace(d.Id)) || Wled.Devices.DistinctBy(d => d.Id).Count() != Wled.Devices.Count)
             throw new InvalidDataException($"{path}: each WLED device needs its own id.");
         foreach (var device in Wled.Devices)
-            if (device is not null && SteadyProblem(device.Steady) is { } problem)
+        {
+            if (device is null) continue;
+            if (SteadyProblem(device.Steady) is { } problem)
                 throw new InvalidDataException($"{path}: a WLED steady light needs {problem}.");
+            if (SectorProblem(device.Steady, wled: true) is { } sectors)
+                throw new InvalidDataException($"{path}: the WLED device '{device.Name}' has steady light sectors that need {sectors}.");
+            foreach (var rule in device.Rules)
+                if (rule is not null && rule.Target != "" && device.Steady.Sectors?.Any(s => s.Id == rule.Target) != true)
+                    throw new InvalidDataException($"{path}: the WLED rule '{rule.Id}' targets the steady light sector '{rule.Target}', which the device does not have.");
+        }
         foreach (var bridge in Hue.Bridges)
         {
             if (bridge is null) continue;
@@ -136,6 +144,11 @@ public sealed record Config(
                 throw new InvalidDataException($"{path}: a Hue Bridge's steady light needs a group, \"0\" for all lights.");
             if (SteadyProblem(bridge.Steady) is { } problem)
                 throw new InvalidDataException($"{path}: a Hue Bridge's steady light needs {problem}.");
+            if (SectorProblem(bridge.Steady, wled: false) is { } sectors)
+                throw new InvalidDataException($"{path}: the Hue Bridge '{bridge.Name}' has steady light sectors that need {sectors}.");
+            foreach (var rule in bridge.Rules)
+                if (rule is not null && rule.Target != "" && bridge.Steady.Sectors?.Any(s => s.Id == rule.Target) != true)
+                    throw new InvalidDataException($"{path}: the Hue rule '{rule.Id}' targets the steady light sector '{rule.Target}', which the bridge does not have.");
         }
         if (Wled.Devices.SelectMany(d => d.Rules).Any(r => r is null || !ObsSettings.Events.Contains(r.Event) || !WledSettings.Actions.Contains(r.Action) || !WledSettings.Effects.Contains(r.Effect)
                 || !Regex.IsMatch(r.Color ?? "", "^#[0-9A-Fa-f]{6}$") || r.DurationSeconds is < 0.1 or > 30 || r.Preset is < 1 or > 250))
@@ -158,10 +171,57 @@ public sealed record Config(
         !SteadyLightSettings.Modes.Contains(steady.Mode ?? "")
         || steady.Spectrum is null || steady.Spectrum.Count != 9
         || steady.Health is null || steady.Health.Count != 3
-        || steady.DeadColor is null || steady.DeadBrightness is < 1 or > 255
-        || steady.Spectrum.Concat(steady.Health).Append(steady.DeadColor).Any(c => !Regex.IsMatch(c ?? "", "^#[0-9A-Fa-f]{6}$"))
-            ? $"one of the modes {string.Join(", ", SteadyLightSettings.Modes)}, nine spectrum colours and three health colours like #FF0000, and a brightness between 1 and 255"
+        || steady.DeadColor is null || steady.PlateColor is null
+        || steady.DeadBrightness is < 1 or > 255
+        || steady.Spectrum.Concat(steady.Health).Append(steady.DeadColor).Append(steady.PlateColor).Any(c => !Regex.IsMatch(c ?? "", "^#[0-9A-Fa-f]{6}$"))
+            ? $"one of the modes {string.Join(", ", SteadyLightSettings.Modes)}, nine spectrum colours, three health colours and a plate colour like #FF0000, and a brightness between 1 and 255"
             : null;
+
+    /// <summary>What the sectors of a steady light in the <c>sectors</c> mode have to hold to be usable, or null when
+    /// they do: at least one sector with its own id, a known role, and — on WLED — an LED range that starts at LED 1
+    /// or later, ends behind it and does not overlap another range; on Hue — at least one lamp, and no lamp in two
+    /// sectors. The message names the sectors it is about. Directly adjacent ranges are fine.</summary>
+    static string? SectorProblem(SteadyLightSettings steady, bool wled)
+    {
+        if (steady.Mode != "sectors") return null;
+        if (steady.Sectors is null || steady.Sectors.Any(s => s is null)) return "every sector needs its id, role and range";
+        var sectors = steady.Sectors;
+        if (sectors.Count == 0) return "the sectors mode needs at least one sector";
+        var duplicates = sectors.GroupBy(s => s.Id, StringComparer.Ordinal).Where(g => g.Count() > 1).Select(g => $"'{g.Key}'").ToList();
+        if (duplicates.Count > 0) return $"the sectors {string.Join(", ", duplicates)} share an id; every sector needs its own";
+        var unknown = sectors.Where(s => !SteadyLightSettings.SectorRoles.Contains(s.Role ?? "")).Select(s => $"'{s.Id}'").ToList();
+        if (unknown.Count > 0) return $"the sectors {string.Join(", ", unknown)} have an unknown role; the roles are {string.Join(", ", SteadyLightSettings.SectorRoles)}";
+        if (wled)
+        {
+            var badRange = sectors.Where(s => s.From < 1 || s.To < s.From).Select(s => $"'{s.Id}'").ToList();
+            if (badRange.Count > 0) return $"the sectors {string.Join(", ", badRange)} need a range that starts at LED 1 or later and ends behind where it starts";
+            var overlaps = Overlapping(sectors.Select(s => (s.Id, s.From, s.To)).OrderBy(r => r.From).ToList());
+            if (overlaps.Count > 0) return $"the sectors {string.Join(", ", overlaps)} overlap; ranges that only touch are fine";
+        }
+        else
+        {
+            var empty = sectors.Where(s => s.Lights.Count == 0).Select(s => $"'{s.Id}'").ToList();
+            if (empty.Count > 0) return $"the sectors {string.Join(", ", empty)} need at least one lamp";
+            var twice = sectors.SelectMany(s => s.Lights).GroupBy(l => l, StringComparer.Ordinal)
+                .Where(g => g.Count() > 1).Select(g => $"'{g.Key}'").ToList();
+            if (twice.Count > 0) return $"the lamps {string.Join(", ", twice)} are in more than one sector";
+        }
+        return null;
+    }
+
+    /// <summary>The ids of the ranges that overlap another one, in the order they were given; <paramref name="ranges"/>
+    /// is sorted by their start.</summary>
+    static List<string> Overlapping(List<(string Id, int From, int To)> ranges)
+    {
+        var bad = new List<string>();
+        var longest = ranges.Count > 0 ? ranges[0] : default;
+        for (var i = 1; i < ranges.Count; i++)
+        {
+            if (ranges[i].From <= longest.To) bad.AddRange([longest.Id, ranges[i].Id]);
+            if (ranges[i].To > longest.To) longest = ranges[i];
+        }
+        return [.. bad.Distinct(StringComparer.Ordinal)];
+    }
 
     static void ValidateObs(string path, ObsSettings obs)
     {
