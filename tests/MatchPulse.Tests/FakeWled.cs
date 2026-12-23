@@ -63,6 +63,14 @@ sealed class FakeWled : IDisposable
     /// while other traffic (like an HTTP read) happens in between.</summary>
     public TimeSpan WsReplyDelay { get; set; }
 
+    /// <summary>Delays the answer to <c>POST /json/state</c> by this long, holding a command open while other
+    /// traffic (like an HTTP read) happens in between; the request itself is recorded immediately.</summary>
+    public TimeSpan HttpPostDelay { get; set; }
+
+    /// <summary>When set, the state the controller switches to when the delayed POST answer finally arrives,
+    /// like a device applying a command slowly.</summary>
+    public JsonObject? StateAfterPost { get; set; }
+
     /// <summary>Commands recorded with the path they arrived on ("ws" or "http"); <c>{"v":true}</c> alone is no command.</summary>
     public List<(string Via, JsonObject Body)> Commands { get; } = [];
 
@@ -179,6 +187,8 @@ sealed class FakeWled : IDisposable
         else if (method == "POST" && path == "/json/state")
         {
             if (JsonNode.Parse(body) is JsonObject command) lock (Commands) Commands.Add(("http", command));
+            if (HttpPostDelay > TimeSpan.Zero) await Task.Delay(HttpPostDelay);
+            if (StateAfterPost is { } applied) State = (JsonObject)applied.DeepClone()!;
             answer = """{"success":true}""";
         }
         else { await WriteAsync(stream, "HTTP/1.1 404 Not Found\r\n", string.Empty); return; }

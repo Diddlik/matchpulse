@@ -358,6 +358,91 @@ public sealed class WledConnectionTests
     }
 
     [Fact]
+    public async Task An_HTTP_read_during_a_running_command_does_not_fill_the_cache_with_the_old_state()
+    {
+        using var fake = new FakeWled
+        {
+            HttpPostDelay = TimeSpan.FromSeconds(2),
+            StateAfterPost = new JsonObject { ["on"] = true, ["bri"] = 300 },
+        };
+        using var http = new HttpClient();
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(),
+            Fast() with { SendTimeout = TimeSpan.FromSeconds(10), CacheLockout = TimeSpan.FromMilliseconds(200) });
+        await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        // The cache warms up with a pushed state, so an old cache has something to serve.
+        fake.ChangeState(new JsonObject { ["on"] = true, ["bri"] = 200 });
+        await UntilCacheServes(connection, fake, 200);
+
+        // A command over the limit runs as HTTP POST; the device applies it slowly, so /json/state keeps
+        // reporting the pre-command state while the POST is open.
+        var big = new JsonObject
+        {
+            ["seg"] = new JsonArray([.. Enumerable.Range(0, 40)
+                .Select(_ => (JsonNode)new JsonObject { ["col"] = new JsonArray(new JsonArray(1, 2, 3), new JsonArray(4, 5, 6)) })]),
+        };
+        var send = Task.Run(() => connection.SendAsync(big, default));
+        await Until(() => fake.Commands.Count > 0); // the POST arrived at the device, its answer is still delayed
+
+        // Past the cache lockout, so a cache filled now would be served to the next read.
+        await Task.Delay(400);
+        var during = await connection.ReadStateAsync(default);
+        Assert.Equal(200, during!.Brightness); // the device still reports the state before the command
+
+        await send; // the POST answer arrives and the device switches to bri 300
+
+        // The read above overlapped the running command, so it must not have filled the cache: the next read
+        // goes over HTTP again and sees the applied state, not the old one from the cache.
+        var reads = fake.StateReads;
+        var after = await connection.ReadStateAsync(default);
+        Assert.True(fake.StateReads > reads);
+        Assert.Equal(300, after!.Brightness);
+    }
+
+    [Fact]
+    public async Task A_command_that_sets_v_false_still_asks_for_the_state()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(), Fast());
+        await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        await connection.SendAsync(new JsonObject { ["on"] = true, ["v"] = false }, default);
+        await Until(() => fake.Commands.Count > 0);
+        var command = Assert.Single(fake.Commands);
+        Assert.Equal("ws", command.Via);
+        Assert.Equal(true, (bool?)command.Body["v"]); // the copy forces "v" true, whatever the command said
+    }
+
+    [Fact]
+    public async Task A_timing_out_HTTP_send_is_logged_once_while_it_repeats()
+    {
+        // Commands over the message limit run as HTTP POST; the fake never answers within the send limit, so
+        // the caller gets an exception and the connection must log the timeout — but only once while the
+        // same failure repeats.
+        using var fake = new FakeWled { HttpPostDelay = TimeSpan.FromSeconds(5) };
+        using var http = new HttpClient();
+        var log = new LogCollector();
+        await using var connection = new WledConnection(http, fake.Host, log,
+            Fast() with { SendTimeout = TimeSpan.FromMilliseconds(300) });
+        await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        var big = new JsonObject
+        {
+            ["seg"] = new JsonArray([.. Enumerable.Range(0, 40)
+                .Select(_ => (JsonNode)new JsonObject { ["col"] = new JsonArray(new JsonArray(1, 2, 3), new JsonArray(4, 5, 6)) })]),
+        };
+        for (var i = 0; i < 3; i++)
+            await Assert.ThrowsAnyAsync<Exception>(() => connection.SendAsync(big, default));
+
+        var warnings = log.Lines.Where(l => l.Level == LogLevel.Warning).Select(l => l.Message).ToList();
+        var timeouts = warnings.Where(m => m.Contains("timed out")).ToList();
+        Assert.NotEmpty(timeouts); // the failing HTTP send is reported
+        Assert.Single(timeouts);   // the same timeout is not reported again while it repeats
+        Assert.Equal(warnings.Count, warnings.Distinct().Count());
+    }
+
+    [Fact]
     public void Backoff_waits_grow_but_never_pass_the_maximum()
     {
         var max = TimeSpan.FromSeconds(30);

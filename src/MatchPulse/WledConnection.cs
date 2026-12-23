@@ -75,7 +75,7 @@ public sealed record WledConnectionOptions
 /// state from its messages and falls back to the HTTP API (<see cref="WledHttpClient"/>) while the socket is down.
 /// Reconnects wait with a capped, jittered backoff that only resets after a stable connection. Commands are
 /// serialized: while the WebSocket is up and the command is small, it goes over the socket (as a copy with
-/// <c>"v": true</c>, so the controller answers with its state), otherwise over HTTP; queued commands all run,
+/// <c>"v": true</c> forced on top, so the controller answers with its state), otherwise over HTTP; queued commands all run,
 /// also over HTTP. After a WebSocket error a command is sent over HTTP once, when the caller has not canceled,
 /// no newer command waits and the connection is not disposed. Reads answer from the state last seen over the
 /// WebSocket when it is recent enough, otherwise with <c>GET /json/state</c>; an HTTP answer only fills the
@@ -153,9 +153,11 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             string json = state.ToJsonString();
             if (Encoding.UTF8.GetByteCount(json) <= _options.MaxWebSocketMessageBytes)
             {
-                // A copy with "v": true on top, so WLED answers with its state and the cache stays filled.
-                var reply = new JsonObject { ["v"] = true };
-                foreach (var (key, value) in state) reply[key] = value is null ? null : value.DeepClone();
+                // A copy with "v": true forced on top, so WLED answers with its state and the cache stays filled;
+                // the copy loop skips "v", so a command setting "v" itself cannot turn the request off again.
+                var reply = new JsonObject();
+                foreach (var (key, value) in state) if (key != "v") reply[key] = value is null ? null : value.DeepClone();
+                reply["v"] = true;
                 if (await SendOverWebSocketAsync(reply.ToJsonString(), seq)) return;
             }
             // A regular HTTP command runs serialized like every other one, also while newer commands wait behind
@@ -164,7 +166,19 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             cancellationToken.ThrowIfCancellationRequested();
             using var sendDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             sendDeadline.CancelAfter(_options.SendTimeout);
-            await _api.SendAsync(state, sendDeadline.Token);
+            try
+            {
+                await _api.SendAsync(state, sendDeadline.Token);
+            }
+            catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+            {
+                // An HTTP error or timeout the caller hits belongs in the log too, deduplicated like every other;
+                // a send the caller itself canceled is the caller's decision, not a connection failure.
+                LogFailure(e is OperationCanceledException
+                    ? new TimeoutException($"Sending the command to WLED {_host} over HTTP timed out after {_options.SendTimeout.TotalMilliseconds:0} ms.")
+                    : e);
+                throw;
+            }
         }
         finally
         {
@@ -193,11 +207,12 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         var state = await _api.ReadStateAsync(cancellationToken);
         lock (_gateLock)
         {
-            // Take the read only when nothing happened in between: no command started or finished, no newer
-            // state message arrived and no command waits for its answer. Otherwise the answer may have left the
-            // device before a command the read overlapped, and caching it would keep a state from before that command.
-            if (!_disposed && _commandSeq == seq && _commandDone == done && _stateVersion == version
-                && _responseTimer is null && state is not null)
+            // Take the read only when nothing happened in between: no command started, none finished and none
+            // still runs (the send gate is free), no newer state message arrived and no command waits for its
+            // answer. Otherwise the answer may predate a command the read overlapped — also a long-running HTTP
+            // POST — and caching it would keep a state from before that command.
+            if (!_disposed && _sendGate.CurrentCount == 1 && _commandSeq == seq && _commandDone == done
+                && _stateVersion == version && _responseTimer is null && state is not null)
             {
                 _cachedState = state;
                 _cachedAt = DateTimeOffset.UtcNow;
