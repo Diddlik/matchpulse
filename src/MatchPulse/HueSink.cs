@@ -175,7 +175,8 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     /// still running is reset completely, so nothing it scheduled sends anything more and the next Match is not held back
     /// by it. A light the bridge refuses stays saved, so the next restore tries it again; a light whose only save is the
     /// one of the running flash (a room added during the Match, for example) is restored from that save too, with the
-    /// Match's own state winning where both have one.</summary>
+    /// Match's own state winning where both have one. Only those lights keep a save: the ones that came back and the
+    /// ones the bridge does not know any more leave it, so the next Match saves them the way they are then.</summary>
     async Task RestoreAsync(CancellationToken cancellationToken)
     {
         var slot = State;
@@ -189,14 +190,21 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             // The Match's save first; a light it does not hold comes back from the running flash's save as well, so a
             // light that was off before the Match is off again even when the Match ended during the flash.
             var saved = new Dictionary<string, JsonObject>(slot.Saved);
-            foreach (var (id, state) in slot.FlashRestore) saved.TryAdd(id, state);
-            if (saved.Count == 0) return;
+            foreach (var (id, state) in slot.FlashRestore) saved.TryAdd(id, Copy(state));
             var failed = await SendBackAsync(saved, Order(saved), cancellationToken);
-            if (failed.Count == 0) { slot.Saved.Clear(); slot.FlashRestore.Clear(); }
+            // Only the lights the bridge refused stay saved: they are still where this Match left them, so the next
+            // restore brings them back. The lights that came back and the ones the bridge dropped leave the save with
+            // everything else, so the next Match reads them as they are now and does not send them back to a state the
+            // user has changed since — a light switched off before this Match stays off even when another light was
+            // refused on the way back.
+            var refused = failed.Select(f => f.Id).ToHashSet(StringComparer.Ordinal);
+            var kept = saved.Where(p => refused.Contains(p.Key)).ToDictionary(p => p.Key, p => Copy(p.Value));
+            slot.Saved.Clear();
+            slot.FlashRestore.Clear();
+            foreach (var (id, state) in kept) slot.Saved[id] = state;
             slot.SavedReady = false;
             slot.SteadyGroup = "";
             slot.SteadyLights = [];
-            // A light the bridge refused is still saved and goes back with the next Match; the others are done.
             if (failed.Count > 0) later?.Invoke(this, failed[0].Error);
         });
     }

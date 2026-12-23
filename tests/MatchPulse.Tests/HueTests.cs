@@ -449,6 +449,39 @@ public sealed class HueTests
     }
 
     [Fact]
+    public async Task A_flash_save_that_the_bridge_refuses_stays_saved_until_the_light_comes_back()
+    {
+        // The Match's save failed, so the flash's save is the only record of the lights; the bridge refuses light 3 on
+        // the way back and keeps it, and the next Match brings it back from that save while the other lights are saved
+        // the way they are then.
+        var host = NewHost();
+        var bridge = new FakeBridge(host) { ReadFails = true };
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", DurationSeconds: 0.2)), (_, e) => later.Add(e));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        bridge.ReadFails = false;
+        await sink.SendAsync(Event("kill"), default); // the flash's save is the only one
+        bridge.WriteFailsWhen = path => path == "lights/3/state";
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(400);
+
+        Assert.NotNull(Assert.Single(later));
+        Assert.Equal([F("2")], bridge.Put.Select(Sent)); // light 3 is refused on its way back and stays saved
+        bridge.WriteFailsWhen = null;
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        var back = bridge.Put.Where(p => p.Path.StartsWith("lights/")).ToList();
+        Assert.Equal(["lights/1/state", "lights/2/state", "lights/3/state"], back.Select(p => p.Path));
+        Assert.Equal([Back("1"), Back("2")], [Sent(back[0]), Sent(back[1])]); // saved the way they are before this Match
+        Assert.Equal(Back("3"), Sent(back[2]));                               // the refused light from the flash's save
+    }
+
+    [Fact]
     public async Task Scene_color_on_and_off_are_skipped_while_the_steady_light_runs()
     {
         var host = NewHost();
@@ -632,6 +665,43 @@ public sealed class HueTests
         await Show(sink, 2, "full");
         await sink.SendAsync(Match("match_ended", "redsec"), default);
         Assert.Contains(Back("1"), bridge.Put.Select(Sent)); // the refused light is tried again
+    }
+
+    [Fact]
+    public async Task Only_the_lights_the_bridge_refused_keep_their_save()
+    {
+        // Light 1 is refused on its way back after the first Match and light 3 is deleted; the user switches light 2 on
+        // in between. The next Match brings light 1 back to where the first one found it, but light 2 back the way the
+        // user left it and not to the state of the first Match, and it does not save the light that is gone.
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "0", "spectrum", new HueRule("r1", "death", "color", "1", "#FF0000")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        bridge.WriteFailsWhen = path => path == "lights/1/state"; // light 1 is refused on its way back
+        bridge.GoneLights.Add("3");                              // and light 3 is deleted during the Match
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.NotNull(Assert.Single(later));
+        Assert.Equal([Back("2")], bridge.Put.Skip(1).Select(Sent));
+        bridge.WriteFailsWhen = null;
+        await sink.SendAsync(Event("death"), default); // the user switches room 1 on again
+        Assert.Equal("groups/1/action", bridge.Put[^1].Path);
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        var back = bridge.Put.Where(p => p.Path.StartsWith("lights/")).ToList();
+        Assert.Contains(Back("1"), back.Select(Sent)); // the light the bridge refused still comes from the first Match
+        Assert.DoesNotContain("lights/3/state", string.Join(" ", back.Select(p => p.Path))); // the deleted light is not saved
+        Assert.Equal(["lights/1/state", "lights/2/state"], back.Skip(1).Select(p => p.Path));
+        var light2 = back[^1].Body;
+        Assert.True((bool)light2["on"]!);   // light 2 comes back on, the way the user left it
+        Assert.Equal(254, (int)light2["bri"]!);
     }
 
     [Fact]
