@@ -584,20 +584,24 @@ public sealed class WledHubTests : IDisposable
         _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
         await oldInfoEntered.Task;
 
-        var saveNew = new JsonObject
+        var saveNewJson = new JsonObject
         {
-            ["id"] = "wled",
-            ["enabled"] = true,
-            ["devices"] = new JsonArray(new JsonObject
+            ["type"] = "savePlugin",
+            ["payload"] = new JsonObject
             {
-                ["id"] = "d1",
-                ["name"] = "Desk",
-                ["host"] = newFake.Host,
-                ["rules"] = new JsonArray(),
-            }),
-        };
+                ["id"] = "wled",
+                ["enabled"] = true,
+                ["devices"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = "d1",
+                    ["name"] = "Desk",
+                    ["host"] = newFake.Host,
+                    ["rules"] = new JsonArray(),
+                }),
+            },
+        }.ToJsonString();
         int postedAfterChange;
-        _hub.Receive(new JsonObject { ["type"] = "savePlugin", ["payload"] = saveNew }.ToJsonString());
+        _hub.Receive(saveNewJson);
         lock (_posted) postedAfterChange = _posted.Count;
 
         releaseOldInfo.TrySetResult();
@@ -628,7 +632,7 @@ public sealed class WledHubTests : IDisposable
         _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
         await oldFailEntered.Task;
 
-        _hub.Receive(new JsonObject { ["type"] = "savePlugin", ["payload"] = saveNew }.ToJsonString());
+        _hub.Receive(saveNewJson);
         _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
         await WledTestHelpers.Until(() => (string?)WledDeviceJson(_hub, "d1")["testProtocol"] == "http" && DeviceStatus(_hub, "d1") == "connected");
 
