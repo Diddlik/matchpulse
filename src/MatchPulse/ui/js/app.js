@@ -631,6 +631,7 @@
                 </span>
               </div>`}`}`).join('') || `<p class="small muted">${esc(t('pl_no_rules'))}</p>`}
             ${p.id === 'obs' ? `<span class="small muted">${esc(t('pl_placeholders'))}</span>` : ''}
+            ${p.id === 'wled' || p.id === 'hue' ? `<span class="small muted">${esc(t(p.id === 'hue' ? 'hu_flash_hint' : 'wl_flash_hint'))}</span>` : ''}
             <span class="small muted">${esc(t('pl_apply'))}</span>
           </div>`}
         </section>

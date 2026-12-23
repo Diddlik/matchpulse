@@ -64,6 +64,51 @@ public sealed class WledSoundTests
     }
 
     [Fact]
+    public async Task A_flash_of_another_event_replaces_the_running_one_and_then_the_first_state_returns()
+    {
+        // Plates flash first, health flash lands while it runs: the newer flash takes over, the older one is not resumed.
+        var controller = new Controller();
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), Wled(
+            new WledRule("r1", "plates_zero", "flash", "#FF0000", "blink", 1.0),
+            new WledRule("r2", "health_middle", "flash", "#FFFF00", "solid", 0.3)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Event("plates_zero"), default);
+        await sink.SendAsync(Event("health_middle"), default);
+        for (var i = 0; i < 100 && later.Count == 0; i++) await Task.Delay(20);
+        await Task.Delay(100); // the replaced flash must not post anything more
+
+        Assert.Equal(1, controller.StateReads);
+        Assert.Single(later);
+        Assert.Equal(3, controller.Posted.Count);
+        Assert.Equal(("[255,0,0]", 1), (controller.Posted[0]["seg"]![0]!["col"]![0]!.ToJsonString(), (int)controller.Posted[0]["seg"]![0]!["fx"]!));
+        Assert.Equal(("[255,255,0]", 0), (controller.Posted[1]["seg"]![0]!["col"]![0]!.ToJsonString(), (int)controller.Posted[1]["seg"]![0]!["fx"]!));
+        var restore = controller.Posted[2];
+        Assert.Equal((true, 80, "[255,160,40]", 9), ((bool)restore["on"]!, (int)restore["bri"]!, restore["seg"]![0]!["col"]![0]!.ToJsonString(), (int)restore["seg"]![0]!["fx"]!));
+    }
+
+    [Fact]
+    public async Task Two_flash_rules_for_the_same_event_run_in_list_order_and_the_last_stays_visible()
+    {
+        var controller = new Controller();
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), Wled(
+            new WledRule("r1", "kill", "flash", "#00FF00", "solid", 0.3),
+            new WledRule("r2", "kill", "flash", "#0000FF", "blink", 0.3)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Event("kill"), default);
+        for (var i = 0; i < 100 && later.Count == 0; i++) await Task.Delay(20);
+        await Task.Delay(100); // the first flash's replaced restore must not post anything more
+
+        Assert.Equal(1, controller.StateReads);
+        Assert.Single(later);
+        Assert.Equal(3, controller.Posted.Count);
+        Assert.Equal(("[0,255,0]", 0), (controller.Posted[0]["seg"]![0]!["col"]![0]!.ToJsonString(), (int)controller.Posted[0]["seg"]![0]!["fx"]!));
+        Assert.Equal(("[0,0,255]", 1), (controller.Posted[1]["seg"]![0]!["col"]![0]!.ToJsonString(), (int)controller.Posted[1]["seg"]![0]!["fx"]!));
+        Assert.Equal(80, (int)controller.Posted.Last()["bri"]!);
+    }
+
+    [Fact]
     public async Task Preset_and_off_and_events_without_a_rule()
     {
         var controller = new Controller();
