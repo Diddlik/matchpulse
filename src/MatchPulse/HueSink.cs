@@ -149,6 +149,15 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         if (slot.SteadyLights.Count > 0) // the group changed: these lights still show the steady colour
             await SendBackAsync(slot.Saved, slot.SteadyLights.Except(ids).OrderBy(id => id, StringComparer.Ordinal).ToList(), cancellationToken);
         foreach (var id in ids) if (lights[id] is { } light) slot.Saved.TryAdd(id, Restorable(light["state"]));
+        // Every room or zone a rule flashes in is saved too, so its lights go back to what they were before the Match,
+        // even a light that was off; one deleted during the Match is skipped.
+        foreach (var group in bridge.Rules.Where(r => r.Action == "flash").Select(r => r.Group)
+                     .Where(g => g != bridge.SteadyGroup).Distinct(StringComparer.Ordinal))
+        {
+            var flashed = await LightIdsAsync(group, cancellationToken);
+            if (flashed is null) continue;
+            foreach (var id in flashed) if (lights[id] is { } light) slot.Saved.TryAdd(id, Restorable(light["state"]));
+        }
         slot.SteadyGroup = bridge.SteadyGroup;
         slot.SteadyLights = ids;
         slot.SavedReady = true;
@@ -265,8 +274,9 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     }
 
     /// <summary>When the flash is over: the steady colour that is valid by now (a Player state that arrived during the
-    /// flash was only remembered), and without one the lights from before the flash. The flashed lights the steady light
-    /// does not cover go back the way they were. A flash's save that is the only record of the lights from before the
+    /// flash was only remembered) on the steady group of the bridge's state at this moment, and without one the lights
+    /// from before the flash. The flashed lights the steady light does not cover go back the way they were, also when
+    /// the bridge refuses the colour of the group. A flash's save that is the only record of the lights from before the
     /// Match becomes that record either way, so a failed send does not lose it and the end of the Match or the switch-off
     /// can still bring the lights back once the bridge answers again.</summary>
     async Task AfterFlashAsync(BridgeState slot, DateTime ended, double seconds, int flash)
@@ -286,11 +296,15 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             slot.FlashRunning = false;
             try
             {
-                // The group shows the colour that is valid by now; only the lights outside it are sent back one by one.
-                if (steady is { } colour)
-                    await PutAsync($"groups/{bridge.SteadyGroup}/action", Colour(colour.Color, "solid", colour.Brightness), CancellationToken.None);
+                // The group shows the colour that is valid by now, the one the bridge's state names at this moment, so a
+                // group that changed during the flash gets it; only the lights outside it are sent back one by one, also
+                // when the bridge refuses the colour of the group.
+                Exception? steadyFailed = null;
+                if (steady is { } colour && slot.SteadyGroup != "")
+                    try { await PutAsync($"groups/{slot.SteadyGroup}/action", Colour(colour.Color, "solid", colour.Brightness), CancellationToken.None); }
+                    catch (Exception e) { steadyFailed = e; }
                 var failed = await SendBackAsync(saved, steady is null ? flashed : flashed.Where(id => !slot.SteadyLights.Contains(id)).ToList(), CancellationToken.None);
-                later?.Invoke(this, failed.Count > 0 ? failed[0].Error : null);
+                later?.Invoke(this, steadyFailed ?? (failed.Count > 0 ? failed[0].Error : null));
             }
             catch (Exception e)
             {
