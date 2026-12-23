@@ -247,7 +247,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     public Task RunAsync(HueRule rule, CancellationToken cancellationToken) => rule.Action switch
     {
         "flash" => FlashAsync(rule, cancellationToken),
-        "scene" when rule.Scene == "" => throw new HueException(null, "The rule has no scene."),
+        "scene" when rule.Scene == "" => NoSceneAsync(cancellationToken),
         "scene" => UnlessSteadyAsync(() => PutAsync("groups/0/action", new JsonObject { ["scene"] = rule.Scene }, cancellationToken), cancellationToken),
         "color" => UnlessSteadyAsync(() => PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, "solid"), cancellationToken), cancellationToken),
         "on" => UnlessSteadyAsync(() => PutAsync($"groups/{rule.Group}/action", new JsonObject { ["on"] = true }, cancellationToken), cancellationToken),
@@ -291,6 +291,19 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         }
         // Scheduled even when reading or sending failed, so the flash is always taken over by its end.
         finally { _ = AfterFlashAsync(slot, ended, rule.DurationSeconds, flash); }
+    }
+
+    /// <summary>A scene rule without a selected scene. While the steady light owns the lights of a running Match it is
+    /// skipped like every other scene, colour, on or off, so the rules that follow it for the same Event still run;
+    /// outside the Match it stays the error it has always been, reported through the plugin page's play button.</summary>
+    Task NoSceneAsync(CancellationToken cancellationToken)
+    {
+        var slot = State;
+        return WithGateAsync(slot, cancellationToken, async () =>
+        {
+            if (slot.MatchActive && bridge.Steady.Mode != "off") return; // the steady light skips it, whatever scene is missing
+            throw new HueException(null, "The rule has no scene.");
+        });
     }
 
     /// <summary>When the flash is over: the steady colour that is valid by now (a Player state that arrived during the

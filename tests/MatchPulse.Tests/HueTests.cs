@@ -499,6 +499,36 @@ public sealed class HueTests
     }
 
     [Fact]
+    public async Task A_scene_rule_without_a_scene_is_skipped_while_the_steady_light_runs_so_the_flash_after_it_runs()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "0", "spectrum", new HueRule("r1", "kill", "scene"), new HueRule("r2", "kill", "flash", "1", "#FF0000", "blink", 0.3)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Until(() => later.Count > 0);
+        await Task.Delay(50);
+
+        // The scene rule without a scene is skipped like the scene rule with one, and the flash for the same Event runs.
+        Assert.Equal([G("0", "#22C55E"), F("1"), G("0", "#22C55E")], bridge.Put.Select(Sent));
+        Assert.Null(Assert.Single(later));
+    }
+
+    [Fact]
+    public async Task A_scene_rule_without_a_scene_still_errors_outside_a_Match()
+    {
+        var bridge = new FakeBridge(NewHost());
+        var sink = new HueSink(new HttpClient(bridge), Bridge(new HueRule("r1", "kill", "scene")));
+
+        await Assert.ThrowsAsync<HueException>(() => sink.SendAsync(Event("kill"), default));
+        Assert.Empty(bridge.Put);
+    }
+
+    [Fact]
     public async Task Outside_a_Match_the_same_rules_run_as_before()
     {
         var host = NewHost();
