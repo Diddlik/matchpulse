@@ -485,6 +485,98 @@ public sealed class WledSoundTests
     }
 
     [Fact]
+    public async Task After_a_Match_ends_during_a_flash_the_next_Match_shows_its_first_colour_right_away()
+    {
+        // The end of a Match resets the running flash completely, so neither a late send nor a held-back colour remains.
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", DurationSeconds: 0.5)));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default); // the flash runs while the Match ends
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        await sink.SendAsync(Match("match_started", "redsec"), default); // a new Match starts while the old flash still runs
+        await Show(sink, 0, "critical");             // shown right away, not held back by the old flash
+        await Task.Delay(600);                       // the old flash is over by now and must not send anything more
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,0,0]", 255, 1), Warm, ("[122,16,16]", 255, 0)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Switching_the_steady_light_off_during_a_flash_restores_the_lights_and_the_next_Match_shows_right_away()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var first = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", DurationSeconds: 0.5)));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        await first.SendAsync(Event("kill"), default); // the flash runs when the light is switched off
+
+        await first.ReplacedAsync([]); // the dispatcher hands over once the queue is empty: no sink takes over
+
+        var second = new WledSink(new HttpClient(controller), SteadyDevice(host)); // a Match later, with a sink that shows the state
+        await second.SendAsync(Match("match_started", "redsec"), default);
+        await Show(second, 0, "critical");
+
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,0,0]", 255, 1), Warm, ("[122,16,16]", 255, 0)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task While_the_save_is_missing_no_colour_is_sent_and_no_other_rule_changes_the_lights()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { ReadFails = true };
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "preset", Preset: 3)));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        await sink.SendAsync(Event("kill"), default); // the preset is skipped, so it cannot change what has to be saved
+        await Assert.ThrowsAsync<HttpRequestException>(() => Show(sink, 2, "full")); // no colour without the save
+
+        Assert.Empty(controller.Posted);
+        controller.ReadFails = false;
+        await Show(sink, 2, "full");
+        Assert.Equal(("[34,197,94]", 255, 0), Light(Assert.Single(controller.Posted)));
+    }
+
+    [Fact]
+    public async Task A_slow_controller_does_not_shorten_the_flash()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { PostDelay = TimeSpan.FromMilliseconds(800) };
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), new WledDevice("d1", "Desk", host, [new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.4)]), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Event("kill"), default);
+        await Until(() => later.Count > 0);
+
+        // The restore comes its full duration after the flash send was answered, not from when the flash arrived.
+        var afterSend = controller.PostStarts[1] - controller.PostEnds[0];
+        Assert.True(afterSend >= TimeSpan.FromMilliseconds(250), $"the restore came {afterSend.TotalMilliseconds:N0} ms after the flash send ended");
+    }
+
+    [Fact]
+    public async Task A_play_button_action_waits_for_the_state_that_is_being_shown_and_is_then_skipped()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { PostBlocker = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "preset", Preset: 3)));
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+
+        var showing = Show(sink, 2, "full"); // the POST of the steady colour is held mid-flight
+        var playing = sink.RunAsync(sink.Device.Rules[0], default);
+        await Task.Delay(100);
+        Assert.False(playing.IsCompleted); // the play button waits for the controller's gate
+        controller.PostBlocker!.SetResult(true);
+        await showing;
+        await playing;
+
+        Assert.Equal([("[34,197,94]", 255, 0)], controller.Posted.Select(Light)); // behind the colour the preset is skipped
+    }
+
+    [Fact]
     public void A_device_without_rules_gets_a_sink_only_when_its_steady_light_is_on()
     {
         var wled = new WledSettings(true,
@@ -500,14 +592,27 @@ public sealed class WledSoundTests
     }
 
     /// <summary>A WLED controller: GET /json/state returns a warm white state, POSTs are recorded. Reads and writes can
-    /// be told to fail, and the address is free, because the steady light of a controller is kept per address.</summary>
+    /// be told to fail, a write can be held back or slowed down, and the address is free, because the steady light of a
+    /// controller is kept per address.</summary>
     internal sealed class Controller(string host = "192.168.1.50") : HttpMessageHandler
     {
         public string Host { get; } = host;
         public bool Down { get; init; }
         public bool ReadFails { get; set; }
         public bool WriteFails { get; set; }
+
+        /// <summary>Every POST waits for this before it is answered, so a send can be held mid-flight.</summary>
+        public TaskCompletionSource<bool>? PostBlocker { get; init; }
+
+        /// <summary>Every POST takes this long to be answered.</summary>
+        public TimeSpan PostDelay { get; init; }
+
         public List<JsonNode> Posted { get; } = [];
+
+        /// <summary>When each POST arrived and when it was answered.</summary>
+        public List<DateTime> PostStarts { get; } = [];
+        public List<DateTime> PostEnds { get; } = [];
+
         public int StateReads { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -524,6 +629,10 @@ public sealed class WledSoundTests
                 };
             }
             var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))!;
+            PostStarts.Add(DateTime.UtcNow);
+            if (PostBlocker is { } blocker) await blocker.Task;
+            if (PostDelay > TimeSpan.Zero) await Task.Delay(PostDelay, cancellationToken);
+            PostEnds.Add(DateTime.UtcNow);
             if (request.Content.Headers.ContentLength is null) // like WLED on an ESP8266: no chunked bodies
                 return new HttpResponseMessage(HttpStatusCode.BadRequest);
             if (WriteFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);

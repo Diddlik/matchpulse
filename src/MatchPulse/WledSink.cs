@@ -112,16 +112,18 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     }
 
     /// <summary>The steady light begins with the Match and saves the lights as they are for its end. A flash that is
-    /// still running has saved exactly these lights already, and its save is the one the Match starts from.</summary>
+    /// still running has saved exactly these lights already, and its save is the one the Match starts from. The light is
+    /// on from the start of the Match even when the save fails: no colour is sent and no other rule changes the lights
+    /// until the save could be read, which happens again with the next Player state.</summary>
     async Task StartMatchAsync(CancellationToken cancellationToken)
     {
         if (device.Steady.Mode == "off") return;
         var slot = Controllers.GetOrAdd(Url, _ => new());
         await WithGateAsync(slot, cancellationToken, async () =>
         {
-            await SaveAsync(slot, cancellationToken);
             slot.MatchActive = true;
             slot.Steady = null; // nothing is known yet: the lights stay as they are until the first colour
+            await SaveAsync(slot, cancellationToken); // throws when the lights cannot be read; the Match runs on
         });
     }
 
@@ -134,9 +136,9 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         else slot.Saved = Restorable(await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken));
     }
 
-    /// <summary>Ends the steady light: the controller goes back to the lights it had before the Match, and no flash
-    /// that started during it may send anything more. A save that cannot be sent stays, so the next Match does not
-    /// start from the steady colour.</summary>
+    /// <summary>Ends the steady light: the controller goes back to the lights it had before the Match, and a flash that
+    /// is still running is reset completely, so nothing it scheduled sends anything more and the next Match is not held
+    /// back by it. A save that cannot be sent stays, so the next Match does not start from the steady colour.</summary>
     async Task RestoreAsync(CancellationToken cancellationToken)
     {
         var slot = Controllers.GetOrAdd(Url, _ => new());
@@ -146,10 +148,11 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             slot.Flash++;
             slot.MatchActive = false;
             slot.Steady = null;
+            slot.FlashRunning = false;
+            slot.FlashRestore = null;
             if (slot.Saved is not { } saved) return;
             await PostAsync(saved, cancellationToken);
             slot.Saved = null;
-            slot.FlashRestore = null;
         });
     }
 
@@ -172,49 +175,58 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     /// <summary>Runs one rule now (the plugin page's play button).</summary>
     public async Task RunAsync(WledRule rule, CancellationToken cancellationToken)
     {
-        // The steady light owns the lights of a running Match: a preset, a colour, on or off would end it for good.
-        if (rule.Action != "flash" && await ShowingAsync(cancellationToken)) return;
         switch (rule.Action)
         {
             case "flash": await FlashAsync(rule, cancellationToken); break;
-            case "preset": await PostAsync(new JsonObject { ["on"] = true, ["ps"] = rule.Preset }, cancellationToken); break;
-            case "color": await PostAsync(Solid(rule.Color, "solid"), cancellationToken); break;
-            case "on": await PostAsync(new JsonObject { ["on"] = true }, cancellationToken); break;
-            case "off": await PostAsync(new JsonObject { ["on"] = false }, cancellationToken); break;
+            case "preset": await PostUnlessSteadyAsync(() => PostAsync(new JsonObject { ["on"] = true, ["ps"] = rule.Preset }, cancellationToken), cancellationToken); break;
+            case "color": await PostUnlessSteadyAsync(() => PostAsync(Solid(rule.Color, "solid"), cancellationToken), cancellationToken); break;
+            case "on": await PostUnlessSteadyAsync(() => PostAsync(new JsonObject { ["on"] = true }, cancellationToken), cancellationToken); break;
+            case "off": await PostUnlessSteadyAsync(() => PostAsync(new JsonObject { ["on"] = false }, cancellationToken), cancellationToken); break;
             default: throw new InvalidDataException($"Unknown WLED action {rule.Action}.");
         }
     }
 
-    /// <summary>Whether this controller shows the steady light of a running Match right now.</summary>
-    async Task<bool> ShowingAsync(CancellationToken cancellationToken)
+    /// <summary>Posts a preset, a colour, on or off after the one before of this controller, but only while the steady
+    /// light does not own the lights of a running Match: the check and the send run together under the controller's
+    /// gate, so a Player state that arrives at the same time is never painted over.</summary>
+    Task PostUnlessSteadyAsync(Func<Task> post, CancellationToken cancellationToken)
     {
         var slot = Controllers.GetOrAdd(Url, _ => new());
-        await WithGateAsync(slot, cancellationToken, () => Task.CompletedTask);
-        return slot.MatchActive && device.Steady.Mode != "off";
+        return WithGateAsync(slot, cancellationToken, async () =>
+        {
+            if (slot.MatchActive && device.Steady.Mode != "off") return; // a preset, a colour, on or off would end the Match light for good
+            await post();
+        });
     }
 
     async Task FlashAsync(WledRule rule, CancellationToken cancellationToken)
     {
         var slot = Controllers.GetOrAdd(Url, _ => new());
-        var arrived = DateTime.UtcNow; // from when the flash arrived: a slow answer must not let the restore overtake it
-        await WithGateAsync(slot, cancellationToken, async () =>
+        var flash = 0;
+        var ended = DateTime.UtcNow; // used when the gate could not even be reached: the flash is over from now
+        try
         {
-            slot.Flash++;
-            slot.FlashRunning = true;
-            // Scheduled first: this flash replaced the restore of the one before, even if reading or sending fails.
-            _ = AfterFlashAsync(slot, arrived, rule.DurationSeconds, slot.Flash);
-            // Save the state only when no flash is running, so back-to-back kills restore what was there before the first.
-            if (slot.FlashRestore is null)
-                slot.FlashRestore = Restorable(await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken));
-            await PostAsync(Solid(rule.Color, rule.Effect), cancellationToken);
-        });
+            await WithGateAsync(slot, cancellationToken, async () =>
+            {
+                flash = ++slot.Flash; // this flash replaces the restore of the one before
+                slot.FlashRunning = true;
+                // Save the state only when no flash is running, so back-to-back kills restore what was there before the first.
+                if (slot.FlashRestore is null)
+                    slot.FlashRestore = Restorable(await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken));
+                try { await PostAsync(Solid(rule.Color, rule.Effect), cancellationToken); }
+                // The flash counts from the end of the send attempt, so a slow controller does not shorten it.
+                finally { ended = DateTime.UtcNow; }
+            });
+        }
+        // Scheduled even when reading or sending failed, so the flash is always taken over by its end.
+        finally { _ = AfterFlashAsync(slot, ended, rule.DurationSeconds, flash); }
     }
 
     /// <summary>When the flash is over: the steady colour that is valid by now (a Player state that arrived during the
     /// flash was only remembered), and without one the lights from before the flash.</summary>
-    async Task AfterFlashAsync(ControllerState slot, DateTime arrived, double seconds, int flash)
+    async Task AfterFlashAsync(ControllerState slot, DateTime ended, double seconds, int flash)
     {
-        var remaining = arrived.AddSeconds(seconds) - DateTime.UtcNow;
+        var remaining = ended.AddSeconds(seconds) - DateTime.UtcNow;
         if (remaining > TimeSpan.Zero) await Task.Delay(remaining);
         await WithGateAsync(slot, CancellationToken.None, async () =>
         {
