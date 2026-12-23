@@ -10,7 +10,18 @@ public sealed class DiagnosticSnapshotsTests : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(_folder)) Directory.Delete(_folder, true);
+        // Another process (virus scanner, indexer) may still hold the new JPEG for a moment.
+        for (var attempt = 0; attempt < 20 && Directory.Exists(_folder); attempt++)
+        {
+            try
+            {
+                Directory.Delete(_folder, true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(100);
+            }
+        }
     }
 
     [Fact]
