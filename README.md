@@ -88,8 +88,8 @@ Every event is a JSON object, the same for every target:
 | `kill` | you kill an opponent; in REDSEC already when you knock him down (finishing him later adds no second kill) | `kills`: your kills in this match so far |
 | `knockdown` | you knock an opponent down (REDSEC), together with its `kill` | – |
 | `death` | you are eliminated and spectate (REDSEC, German game language so far) | – |
-| `plates_zero`, `plates_one`, `plates_two` | your armour plates in REDSEC changed to 0, 1 or 2 (the first value of a match is only learned, not sent) | `plates`: `0`, `1`, `2` |
-| `health_full`, `health_middle`, `health_critical` | your health in REDSEC crossed a level: full at 80 % and above, middle from 25 %, critical below (the first level of a match is only learned, not sent) | `health`: your health as a whole percent |
+| `plates_zero`, `plates_one`, `plates_two` | your armour plates in REDSEC changed to 0, 1 or 2 (the first value of a match is only learned, not sent; not paused while spectating with the English game language, see Limits) | `plates`: `0`, `1`, `2` |
+| `health_full`, `health_middle`, `health_critical` | your health in REDSEC crossed a level: full at 80 % and above, middle from 25 %, critical below (the first level of a match is only learned, not sent; not paused while spectating with the English game language, see Limits) | `health`: your health as a whole percent |
 | `match_ended` | victory or defeat screen, game closed, or the HUD gone for 2 minutes | `result`: `victory`, `defeat`, `unknown`; `reason`: `end_screen`, `hud_lost`, `game_exited`, `stopped`; `kills`; `game`: `redsec`, `multiplayer` |
 
 `matchId` groups the events of one match; kills in regular multiplayer have `matchId: null`. `sequence` counts the events of a match from 1. `occurredAt` is when the moment was first seen. The **Send test event** button sends `"type": "test"`.
@@ -178,7 +178,7 @@ Turn on **Plugins → Stream overlay** and add `http://localhost:4466/` in OBS a
 
 - REDSEC: matches, kills, knockdowns, deaths, armour plates and health levels. Regular multiplayer: rounds (start, victory, defeat) and kills; knockdowns and deaths follow.
 - 16:9 screens; ultrawide (21:9) is planned.
-- Death detection needs the German game language until an English *Spectating* image is added.
+- Death detection needs the German game language until an English *Spectating* image is added. Without that image there is no death event, and armour plate and health detection does not pause while you spectate: an event may come from the Squad member you watch, or be sent for your first value after a redeploy.
 - A hit marker that shows for a single frame can be missed at 10 checks per second.
 
 ## Build from source

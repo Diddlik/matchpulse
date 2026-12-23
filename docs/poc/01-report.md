@@ -164,7 +164,7 @@ Gaps and limits:
 
 - No clip (German or English) shows a confirmed 0 → 1 or 1 → 2 change inside a running Match; those directions are only covered synthetically (`PlateDetectionTests`).
 - Grey blocks mean "empty" (seen on a living Player in `kill_jammer_1119-2047`); whether the downed state also greys them could not be told, because the knocked-down Player has no panel at all.
-- While spectating, the Player's own row keeps grey bars and the count pauses at the first spectate-label check. Outside the German game language there is no label (as for the death event), so spectated Squad plates could be read — an accepted limit until English footage shows more.
+- While spectating, the Player's own row keeps grey bars and the count pauses at the first spectate-label check. Outside the German game language there is no label template (`fixtures/cues/en/spectate_label.png` does not exist, like for the death event), so neither the pause nor the re-learning of the values after spectating happens: plates of the spectated Squad member may be read, and after a redeploy a new value may be sent as a change, because the health bar check only drops the tally and lets the last confirmed value stay. Evidence: `en_victory_redsec-en1` from 2 s on shows grey bars with shares of 0.00 while the Player spectates, so nothing is read there; one 2 s clip, though, does not prove a reliable feature in its place. That clip shows the text "SPECTATING" and is a possible source for such a template later.
 - No Jammer state is documented for the `en_*` clips; the Jammer behaviour above is measured on the German clips only.
 
 ## Addendum: Health level (ticket MP-48487FA6F3FF)
@@ -176,7 +176,7 @@ The green health bar under the plate blocks is also the fill readout, not just t
 | `HealthLevel` | 672, 1332, 240, 10 (2560×1440, the plate blocks' width) | the vivid `HealthGreen` band |
 | `HealthLevelNative` | 304, 998, 182, 10 (native 1920×1080 layout) | the pale `HealthGreenPale` band |
 
-The level confirms with K = 3 consecutive checks like the plate value (the first level of a Match is only learned; both counters reset at the spectate label's first check, at death and at the Match start): full at 80 % and above, middle from 25 %, critical below; a confirmed change sends `health_full`, `health_middle` or `health_critical` with `data.health` as a whole percent.
+The level confirms with K = 3 consecutive checks like the plate value (the first level of a Match is only learned; both counters reset at the spectate label's first check, at death and at the Match start — the two spectate and death resets need the German game language, because there is no English spectate-label template, see the plate limits above): full at 80 % and above, middle from 25 %, critical below; a confirmed change sends `health_full`, `health_middle` or `health_critical` with `data.health` as a whole percent.
 
 Measured on the fixture clips at 10 checks per second:
 
