@@ -1,7 +1,7 @@
 namespace MatchPulse;
 
 /// <summary>
-/// The steady light of a WLED controller during a REDSEC Match: one colour for the Player's own status, shown from
+/// The steady light of a WLED controller or a Hue Bridge during a REDSEC Match: one colour for the Player's own status, shown from
 /// the start of the Match until its end, while the rules' flashes still run on top of it. <c>off</c> (the default, and
 /// what a config of before has) shows nothing; <c>spectrum</c> takes the colour of the health level and the armour
 /// plates, <c>health</c> only of the health level.
@@ -13,7 +13,7 @@ public sealed record SteadyLightSettings
     /// <summary>The health levels, in the order <see cref="Spectrum"/> and <see cref="Health"/> list their colours.</summary>
     public static readonly string[] HealthLevels = ["full", "middle", "critical"];
 
-    /// <summary>What a device without these settings has: no steady light.</summary>
+    /// <summary>What a device or bridge without these settings has: no steady light.</summary>
     public static readonly SteadyLightSettings Default = new();
 
     public string Mode { get; init; } = "off";

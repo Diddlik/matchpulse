@@ -12,10 +12,18 @@ public sealed record HueSettings(bool Enabled = false, IReadOnlyList<HueBridge>?
     public IReadOnlyList<HueBridge> Bridges { get; init; } = Bridges ?? [];
 }
 
-/// <summary>One Hue Bridge, the app key from pairing (empty until paired) and its own rules.</summary>
-public sealed record HueBridge(string Id, string Name, string Host, string AppKey = "", IReadOnlyList<HueRule>? Rules = null)
+/// <summary>One Hue Bridge, the app key from pairing (empty until paired), its own rules and the steady light that
+/// shows the Player's status during a REDSEC Match (<see cref="SteadyLightSettings"/>, off unless set) on one room or
+/// zone (<see cref="SteadyGroup"/>, "0" for all lights).</summary>
+public sealed record HueBridge(string Id, string Name, string Host, string AppKey = "", IReadOnlyList<HueRule>? Rules = null,
+    SteadyLightSettings? Steady = null, string SteadyGroup = "0")
 {
     public IReadOnlyList<HueRule> Rules { get; init; } = Rules ?? [];
+
+    public SteadyLightSettings Steady { get; init; } = Steady ?? SteadyLightSettings.Default;
+
+    /// <summary>The room or zone the steady light shows; "0" (all lights) unless another one is set.</summary>
+    public string SteadyGroup { get; init; } = SteadyGroup ?? "0";
 }
 
 /// <summary>When <see cref="Event"/> happens, for the lights of room or zone <see cref="Group"/> ("0" = all lights):
@@ -33,20 +41,40 @@ public sealed class HueException(int? type, string message) : Exception(message)
 /// <summary>
 /// Sends the matching Hue rules for each Game Event. A flash saves the state of each light first and restores it
 /// afterwards in the background; a newer flash takes over the restore of the one before.
+/// With a steady light (<see cref="SteadyLightSettings"/>) the bridge shows the Player's own status on one room or zone
+/// (<see cref="HueBridge.SteadyGroup"/>) from the start of a REDSEC Match until its end: the flashes still run on top of
+/// it and then bring that colour back, and at the end every saved light goes back to what it was before the Match.
+/// Scene, colour, on and off are skipped while the steady light owns the lights. Every read and write of one bridge runs
+/// after the one before, so a steady colour is never overtaken by a flash that is still working.
 /// </summary>
-public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink, Exception?>? later = null) : IEventSink
+public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink, Exception?>? later = null) : IEventSink, IPlayerStateSink
 {
     // Per bridge, not per sink: sinks are rebuilt on every settings change and the ▶ button makes its own, and a
-    // flash that saved another flash's colours as "before" would leave the lights blinking.
-    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Flashing> Bridges = new(StringComparer.OrdinalIgnoreCase);
+    // flash that saved another flash's colours as "before" would leave the lights blinking. The same holds for the
+    // lights of a running Match, which have to survive the sink they started in.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, BridgeState> Bridges = new(StringComparer.OrdinalIgnoreCase);
 
-    sealed class Flashing
+    sealed class BridgeState
     {
-        public readonly Dictionary<string, JsonObject> Restore = []; // light id → its state before the running flash
-        public int Latest;                                           // which flash may restore
+        public readonly SemaphoreSlim Gate = new(1, 1);           // one read or write of the bridge at a time
+        public readonly Dictionary<string, JsonObject> Saved = [];        // light id → its state before the Match
+        public readonly Dictionary<string, JsonObject> FlashRestore = []; // light id → its state before the running flash
+        public bool SavedReady;                                      // the lights were read and could come back
+        public bool MatchActive;                                    // a REDSEC Match with a steady light is running
+        public bool FlashRunning;                                   // a flash is on screen; a Player state is only remembered then
+        public (string Color, int Brightness)? Steady;              // the colour the steady light showed last
+        public int Flash;                                           // which flash may still restore
+        public string SteadyGroup = "";                             // the group its lights were saved for
+        public HashSet<string> SteadyLights = [];                  // the lights of that group, the colour is shown on
     }
 
     public HueBridge Bridge => bridge;
+
+    /// <summary>The address the bridge's state is kept under.</summary>
+    string Key => BaseUrl(bridge.Host);
+
+    /// <summary>The state this bridge is in, however many sinks serve it.</summary>
+    BridgeState State => Bridges.GetOrAdd(Key, _ => new());
 
     /// <summary>"192.168.1.60", "http://192.168.1.60/" or "hue.local" all become "http://host/api".</summary>
     static string BaseUrl(string host)
@@ -61,9 +89,105 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
 
     public async Task SendAsync(GameEvent gameEvent, CancellationToken cancellationToken)
     {
+        // The Match ends before its own rules run, so they find the lights back to what they were before it.
+        if (gameEvent.Type == "match_ended") await RestoreAsync(cancellationToken);
+        if (gameEvent.Type == "match_started" && gameEvent.Data.GetValueOrDefault("game") == "redsec") await StartMatchAsync(cancellationToken);
         foreach (var rule in bridge.Rules.Where(r => ObsSettings.Matches(r.Event, gameEvent)))
             await RunAsync(rule, cancellationToken);
     }
+
+    /// <summary>As an Event Sink that shows the Player's state: the colour of it on the steady light's group, once the
+    /// lights from before the Match are saved. A state that shows no colour keeps the one from before, and nothing is
+    /// painted while the save is missing or could not be read: the lights have to be able to come back.</summary>
+    Task IPlayerStateSink.SendStateAsync(PlayerState player, CancellationToken cancellationToken) => ShowAsync(player, cancellationToken);
+
+    async Task ShowAsync(PlayerState player, CancellationToken cancellationToken)
+    {
+        var steady = bridge.Steady.Show(player);
+        if (steady is not { } colour) return;
+        var slot = State;
+        await WithGateAsync(slot, cancellationToken, async () =>
+        {
+            if (bridge.Steady.Mode == "off") return;
+            await SaveAsync(slot, cancellationToken);
+            slot.MatchActive = true;
+            slot.Steady = steady;
+            // A flash on screen must not be cut short: the colour is remembered and sent when the flash ends.
+            if (slot.FlashRunning) return;
+            await PutAsync($"groups/{bridge.SteadyGroup}/action", Colour(colour.Color, "solid", colour.Brightness), cancellationToken);
+        });
+    }
+
+    /// <summary>The steady light begins with the Match and saves the lights as they are for its end. A flash that is
+    /// still running has saved exactly these lights already, and its save is the one the Match starts from. The light is
+    /// on from the start of the Match even when the save fails: no colour is sent and no other rule changes the lights
+    /// until the save could be read, which happens again with the next Player state.</summary>
+    async Task StartMatchAsync(CancellationToken cancellationToken)
+    {
+        if (bridge.Steady.Mode == "off") return;
+        var slot = State;
+        await WithGateAsync(slot, cancellationToken, async () =>
+        {
+            slot.MatchActive = true;
+            slot.Steady = null; // nothing is known yet: the lights stay as they are until the first colour
+            await SaveAsync(slot, cancellationToken); // throws when the lights cannot be read; the Match runs on
+        });
+    }
+
+    /// <summary>Saves the lights the steady light may touch: the steady group's and every group a rule flashes in. The
+    /// save of a running flash comes first, so back-to-back flashes restore what was there before the first. When the
+    /// steady light moves to another group during the Match, the new group's lights are saved before anything is painted
+    /// on them and the lights that left go back to what they were. A save that could not be read is read again with the
+    /// next Player state, before any colour is painted.</summary>
+    async Task SaveAsync(BridgeState slot, CancellationToken cancellationToken)
+    {
+        if (slot.SavedReady && slot.SteadyGroup == bridge.SteadyGroup) return;
+        foreach (var (id, state) in slot.FlashRestore) slot.Saved.TryAdd(id, Copy(state));
+        var lights = (await GetAsync("lights", cancellationToken)).AsObject();
+        var ids = await LightIdsAsync(bridge.SteadyGroup, cancellationToken)
+            ?? throw new HueException(null, $"The steady light group {bridge.SteadyGroup} is not on the bridge any more.");
+        if (slot.SteadyLights.Count > 0) // the group changed: these lights still show the steady colour
+            await SendBackAsync(slot.Saved, slot.SteadyLights.Except(ids).OrderBy(id => id, StringComparer.Ordinal).ToList(), cancellationToken);
+        foreach (var id in ids) if (lights[id] is { } light) slot.Saved.TryAdd(id, Restorable(light["state"]));
+        slot.SteadyGroup = bridge.SteadyGroup;
+        slot.SteadyLights = ids;
+        slot.SavedReady = true;
+    }
+
+    /// <summary>Ends the steady light: every saved light goes back to what it had before the Match, and a flash that is
+    /// still running is reset completely, so nothing it scheduled sends anything more and the next Match is not held back
+    /// by it. A light the bridge refuses stays saved, so the next restore tries it again; when the Match's own save is
+    /// missing, a flash's save is the only record of the lights from before the Match and restores them.</summary>
+    async Task RestoreAsync(CancellationToken cancellationToken)
+    {
+        var slot = State;
+        await WithGateAsync(slot, cancellationToken, async () =>
+        {
+            if (!slot.MatchActive) return; // no steady light: a running flash still restores its own lights
+            slot.Flash++;                 // this Match takes over the restore of a flash that is still running
+            slot.MatchActive = false;
+            slot.Steady = null;
+            slot.FlashRunning = false;
+            var saved = slot.Saved.Count > 0 ? slot.Saved : slot.FlashRestore;
+            if (saved.Count == 0) return;
+            var failed = await SendBackAsync(saved, Order(saved), cancellationToken);
+            if (failed.Count == 0) { slot.Saved.Clear(); slot.FlashRestore.Clear(); }
+            slot.SavedReady = false;
+            slot.SteadyGroup = "";
+            slot.SteadyLights = [];
+            // A light the bridge refused is still saved and goes back with the next Match; the others are done.
+            if (failed.Count > 0) later?.Invoke(this, failed[0].Error);
+        });
+    }
+
+    /// <summary>Called by the Event Dispatcher once this sink's queue is empty and before the sinks that take over
+    /// deliver: a bridge no new sink serves with a steady light gets its lights back, so turning the plugin, the bridge
+    /// or the steady light off during a Match does not leave the last colour on, whether the address is written the same
+    /// way or not. Every other settings change keeps the light as it is.</summary>
+    internal Task ReplacedAsync(IReadOnlyList<IEventSink> successors) =>
+        successors.OfType<HueSink>().Any(s => s.Key.Equals(Key, StringComparison.OrdinalIgnoreCase) && s.Bridge.Steady.Mode != "off")
+            ? Task.CompletedTask
+            : RestoreAsync(CancellationToken.None);
 
     /// <summary>Asks the bridge for an app key; the link button on the bridge must have been pressed just before.</summary>
     public static async Task<string> PairAsync(HttpClient http, string host, CancellationToken cancellationToken)
@@ -95,61 +219,125 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     {
         "flash" => FlashAsync(rule, cancellationToken),
         "scene" when rule.Scene == "" => throw new HueException(null, "The rule has no scene."),
-        "scene" => PutAsync("groups/0/action", new JsonObject { ["scene"] = rule.Scene }, cancellationToken),
-        "color" => PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, "solid"), cancellationToken),
-        "on" => PutAsync($"groups/{rule.Group}/action", new JsonObject { ["on"] = true }, cancellationToken),
-        "off" => PutAsync($"groups/{rule.Group}/action", new JsonObject { ["on"] = false }, cancellationToken),
+        "scene" => UnlessSteadyAsync(() => PutAsync("groups/0/action", new JsonObject { ["scene"] = rule.Scene }, cancellationToken), cancellationToken),
+        "color" => UnlessSteadyAsync(() => PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, "solid"), cancellationToken), cancellationToken),
+        "on" => UnlessSteadyAsync(() => PutAsync($"groups/{rule.Group}/action", new JsonObject { ["on"] = true }, cancellationToken), cancellationToken),
+        "off" => UnlessSteadyAsync(() => PutAsync($"groups/{rule.Group}/action", new JsonObject { ["on"] = false }, cancellationToken), cancellationToken),
         _ => throw new InvalidDataException($"Unknown Hue action {rule.Action}."),
     };
 
+    /// <summary>Sends a scene, a colour, on or off after the one before of this bridge, but only while the steady light
+    /// does not own the lights of a running Match: the check and the send run together under the bridge's gate, so a
+    /// Player state that arrives at the same time is never painted over.</summary>
+    Task UnlessSteadyAsync(Func<Task> send, CancellationToken cancellationToken)
+    {
+        var slot = State;
+        return WithGateAsync(slot, cancellationToken, async () =>
+        {
+            if (slot.MatchActive && bridge.Steady.Mode != "off") return; // a scene, a colour, on or off would end the Match light for good
+            await send();
+        });
+    }
+
     async Task FlashAsync(HueRule rule, CancellationToken cancellationToken)
     {
-        var slot = Bridges.GetOrAdd(BaseUrl(bridge.Host), _ => new());
-        int flash;
-        lock (slot) flash = ++slot.Latest;
-        // Scheduled first: this flash replaced the restore of the one before, even if reading or sending fails.
-        var sent = new TaskCompletionSource();
-        _ = Task.Run(async () =>
+        var slot = State;
+        var flash = -1; // stays -1 when nothing is sent, so no restore takes it for the running one
+        var ended = DateTime.UtcNow; // used when the gate could not even be reached: the flash is over from now
+        try
         {
-            // From when the flash arrived: a slow answer must not let the restore overtake it.
-            await sent.Task;
-            await Task.Delay(TimeSpan.FromSeconds(rule.DurationSeconds));
-            KeyValuePair<string, JsonObject>[] restore;
-            lock (slot)
+            await WithGateAsync(slot, cancellationToken, async () =>
             {
-                if (flash != slot.Latest) return; // a newer flash restores
-                restore = [.. slot.Restore];
-            }
+                var ids = await LightIdsAsync(rule.Group, cancellationToken);
+                if (ids is null) return; // the room or zone was deleted: there is nothing to flash
+                flash = ++slot.Flash; // this flash replaces the restore of the one before
+                slot.FlashRunning = true;
+                var lights = (await GetAsync("lights", cancellationToken)).AsObject();
+                // Keep the state from before the first of back-to-back flashes.
+                foreach (var id in ids) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
+                try { await PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, rule.Effect), cancellationToken); }
+                // The flash counts from the end of the send attempt, so a slow bridge does not shorten it.
+                finally { ended = DateTime.UtcNow; }
+            });
+        }
+        // Scheduled even when reading or sending failed, so the flash is always taken over by its end.
+        finally { _ = AfterFlashAsync(slot, ended, rule.DurationSeconds, flash); }
+    }
+
+    /// <summary>When the flash is over: the steady colour that is valid by now (a Player state that arrived during the
+    /// flash was only remembered), and without one the lights from before the flash. The flashed lights the steady light
+    /// does not cover go back the way they were. A flash's save that is the only record of the lights from before the
+    /// Match becomes that record either way, so a failed send does not lose it and the end of the Match or the switch-off
+    /// can still bring the lights back once the bridge answers again.</summary>
+    async Task AfterFlashAsync(BridgeState slot, DateTime ended, double seconds, int flash)
+    {
+        var remaining = ended.AddSeconds(seconds) - DateTime.UtcNow;
+        if (remaining > TimeSpan.Zero) await Task.Delay(remaining);
+        await WithGateAsync(slot, CancellationToken.None, async () =>
+        {
+            if (flash != slot.Flash) return; // a newer flash, or the end of the Match, takes over
+            var steady = slot.Steady;
+            if (slot.MatchActive) foreach (var (id, state) in slot.FlashRestore) slot.Saved.TryAdd(id, Copy(state));
+            // The Match's own save is kept; the flash's save is dropped, so its states are copied out first. A Match
+            // whose own save failed takes the lights from the flash, the only record of them there is.
+            var saved = slot.MatchActive && slot.Saved.Count > 0 ? slot.Saved : slot.FlashRestore.ToDictionary(p => p.Key, p => p.Value);
+            var flashed = Order(slot.FlashRestore);
+            slot.FlashRestore.Clear();
+            slot.FlashRunning = false;
             try
             {
-                foreach (var (id, state) in restore) await PutAsync($"lights/{id}/state", state, CancellationToken.None);
-                later?.Invoke(this, null);
+                // The group shows the colour that is valid by now; only the lights outside it are sent back one by one.
+                if (steady is { } colour)
+                    await PutAsync($"groups/{bridge.SteadyGroup}/action", Colour(colour.Color, "solid", colour.Brightness), CancellationToken.None);
+                var failed = await SendBackAsync(saved, steady is null ? flashed : flashed.Where(id => !slot.SteadyLights.Contains(id)).ToList(), CancellationToken.None);
+                later?.Invoke(this, failed.Count > 0 ? failed[0].Error : null);
             }
             catch (Exception e)
             {
                 later?.Invoke(this, e);
             }
-            finally
-            {
-                // A flash that started meanwhile still needs the saved states.
-                lock (slot) if (flash == slot.Latest) slot.Restore.Clear();
-            }
         });
-        try
-        {
-            var ids = (await GetAsync($"groups/{rule.Group}", cancellationToken))["lights"]?.AsArray().Select(l => (string)l!).ToHashSet() ?? [];
-            var lights = (await GetAsync("lights", cancellationToken)).AsObject();
-            // Keep the state from before the first of back-to-back flashes.
-            lock (slot)
-                foreach (var (id, light) in lights.Where(l => ids.Contains(l.Key)))
-                    slot.Restore.TryAdd(id, Restorable(light?["state"]));
-            await PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, rule.Effect), cancellationToken);
-        }
-        finally
-        {
-            sent.SetResult();
-        }
     }
+
+    /// <summary>The lights in the order of their ids, so the lights always come back in the same order.</summary>
+    static List<string> Order(Dictionary<string, JsonObject> saved) => [.. saved.Keys.OrderBy(id => id, StringComparer.Ordinal)];
+
+    /// <summary>The saved state of a light, kept apart from the one of a flash.</summary>
+    static JsonObject Copy(JsonObject state) => (JsonObject)state.DeepClone()!;
+
+    /// <summary>Runs one read and write sequence of the bridge after the one before.</summary>
+    static async Task WithGateAsync(BridgeState slot, CancellationToken cancellationToken, Func<Task> action)
+    {
+        await slot.Gate.WaitAsync(cancellationToken);
+        try { await action(); }
+        finally { slot.Gate.Release(); }
+    }
+
+    /// <summary>The lights of a room or zone, or null when the bridge no longer knows it (deleted during the Match).
+    /// A bridge that is not reachable or not paired any more is not swallowed: it has to be reported.</summary>
+    async Task<HashSet<string>?> LightIdsAsync(string group, CancellationToken cancellationToken)
+    {
+        try { return (await GetAsync($"groups/{group}", cancellationToken))["lights"]?.AsArray().Select(l => (string)l!).ToHashSet() ?? []; }
+        catch (HueException e) when (Gone(e)) { return null; }
+    }
+
+    /// <summary>Sends each light back the way it was. A light the bridge refuses stays saved, so the next restore tries
+    /// it again and does not hold up the others; one the bridge does not know any more is dropped.</summary>
+    async Task<List<(string Id, Exception Error)>> SendBackAsync(Dictionary<string, JsonObject> saved, List<string> ids, CancellationToken cancellationToken)
+    {
+        List<(string, Exception)> failed = [];
+        foreach (var id in ids)
+        {
+            if (!saved.TryGetValue(id, out var state)) continue;
+            try { await PutAsync($"lights/{id}/state", state, cancellationToken); }
+            catch (Exception e) when (Gone(e)) { saved.Remove(id); }
+            catch (Exception e) { failed.Add((id, e)); }
+        }
+        return failed;
+    }
+
+    /// <summary>The light is gone from the bridge, not merely refusing: sending it back can never work again.</summary>
+    static bool Gone(Exception e) => e is HueException { Type: 3 or 21 } or HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound };
 
     // Power, brightness and colour in the light's own colour mode; on and off in the same command, so an off light
     // keeps its colour for the next time it is switched on.
@@ -162,7 +350,10 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         return r;
     }
 
-    static JsonObject Colour(string color, string effect)
+    /// <summary>The colour as a Hue command. <paramref name="brightness"/> (1-255) is the steady light's brightness;
+    /// without one the colour is shown at full brightness, as for a flash. xy carries the hue only, so the brightness
+    /// has to come from here: the darker plates of the spectrum stay darker, and the dimmed dead colour stays dimmed.</summary>
+    internal static JsonObject Colour(string color, string effect, int brightness = 0)
     {
         var c = Convert.FromHexString(color.TrimStart('#'));
         static double Linear(byte v)
@@ -173,10 +364,12 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         double r = Linear(c[0]), g = Linear(c[1]), b = Linear(c[2]);
         double x = r * 0.664511 + g * 0.154324 + b * 0.162028, y = r * 0.283881 + g * 0.668433 + b * 0.047685, z = r * 0.000088 + g * 0.072310 + b * 0.986039;
         var sum = x + y + z;
+        // The brightest channel decides how bright a colour can get: a dark colour is dimmed the same way as the dead one.
+        var bri = brightness > 0 ? (int)Math.Clamp(Math.Round(254.0 * Math.Max(c[0], Math.Max(c[1], c[2])) / 255.0 * brightness / 255.0), 1, 254) : 254;
         return new JsonObject
         {
             ["on"] = true,
-            ["bri"] = 254,
+            ["bri"] = bri,
             ["xy"] = sum == 0 ? new JsonArray(0.3127, 0.329) : new JsonArray(Math.Round(x / sum, 4), Math.Round(y / sum, 4)),
             ["transitiontime"] = 0,
             ["alert"] = effect == "blink" ? "lselect" : "none",

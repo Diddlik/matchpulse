@@ -250,6 +250,95 @@ public class EventDispatcherTests
         Assert.DoesNotContain(Warm, controller.Posted.Select(Light));
     }
 
+    // ---------- The Hue steady light across a replacement of the Event Sinks ----------
+
+    /// <summary>A Hue sink of a settings change: the bridge answers, every command is recorded. Sinks that take over can
+    /// share the bridge, so one test can watch all of them.</summary>
+    static (HueSink Sink, HueTests.FakeBridge Bridge) HueLight(string host, string mode = "spectrum", HueTests.FakeBridge? bridge = null)
+    {
+        bridge ??= new HueTests.FakeBridge(host);
+        return (new HueSink(new HttpClient(bridge), new HueBridge("b1", "Bridge", host, "key", [], new SteadyLightSettings { Mode = mode })), bridge);
+    }
+
+    [Fact]
+    public async Task A_Hue_sink_that_is_replaced_without_a_successor_returns_the_lights()
+    {
+        var host = HueTests.NewHost();
+        var (sink, bridge) = HueLight(host);
+        var dispatcher = new EventDispatcher([sink], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.ReplaceSinks([]); // the plugin goes off
+        await dispatcher.CompleteAsync();
+
+        Assert.Contains(HueSteady("#22C55E"), bridge.Put.Select(p => HueSent(p)));
+        Assert.Equal(["lights/1/state", "lights/2/state", "lights/3/state"], bridge.Put.Skip(1).Select(p => p.Path));
+    }
+
+    [Fact]
+    public async Task A_Hue_sink_keeps_the_lights_when_another_sink_serves_the_same_bridge()
+    {
+        var host = HueTests.NewHost();
+        var (before, bridge) = HueLight(host);
+        var (after, _) = HueLight(host, bridge: bridge);
+        var dispatcher = new EventDispatcher([before], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.ReplaceSinks([after]);
+        await dispatcher.CompleteAsync();
+
+        // The sink that takes over is told the state and shows it again; the lights are not brought back in between.
+        Assert.Equal(2, bridge.Put.Count);
+        Assert.All(bridge.Put, p => Assert.Equal("groups/0/action", p.Path));
+        Assert.Equal(HueSteady("#22C55E"), HueSent(bridge.Put[0]));
+        Assert.Equal(HueSent(bridge.Put[0]), HueSent(bridge.Put[1]));
+    }
+
+    [Fact]
+    public async Task Turning_the_Hue_steady_light_off_returns_the_lights()
+    {
+        var host = HueTests.NewHost();
+        var (before, bridge) = HueLight(host);
+        var dispatcher = new EventDispatcher([before], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.ReplaceSinks([HueLight(host, "off").Sink]); // the same bridge, the steady light off
+        await dispatcher.CompleteAsync();
+
+        Assert.Equal([HueSteady("#22C55E"), HueBring("1"), HueBring("2"), HueBring("3")], bridge.Put.Select(HueSent));
+    }
+
+    [Fact]
+    public async Task A_bridge_that_moved_to_another_address_returns_the_lights_of_the_old_one()
+    {
+        var host = HueTests.NewHost();
+        var (before, bridge) = HueLight(host);
+        var dispatcher = new EventDispatcher([before], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.ReplaceSinks([HueLight(HueTests.NewHost()).Sink]); // the bridge now has another address
+        await dispatcher.CompleteAsync();
+
+        Assert.Equal([HueSteady("#22C55E"), HueBring("1"), HueBring("2"), HueBring("3")], bridge.Put.Select(HueSent));
+    }
+
+    /// <summary>The command the steady light shows a colour with, as the sink sends it.</summary>
+    static string HueSteady(string hex) => $"groups/0/action {HueSink.Colour(hex, "solid", 255).ToJsonString()}";
+
+    /// <summary>The command that brings a light back the way the test bridge had it.</summary>
+    static string HueBring(string id) => $"lights/{id}/state " + (id switch
+    {
+        "1" => """{"transitiontime":0,"alert":"none","on":true,"bri":120,"ct":366}""",
+        "2" => """{"transitiontime":0,"alert":"none","on":false,"bri":254,"xy":[0.3,0.3]}""",
+        _ => """{"transitiontime":0,"alert":"none","on":true,"bri":1,"xy":[0.5,0.5]}""",
+    });
+
+    static string HueSent((string Path, JsonNode Body) put) => $"{put.Path} {put.Body.ToJsonString()}";
+
     static (string Col, int Bri, int Fx) Light(JsonNode post) =>
         (post["seg"]![0]!["col"]![0]!.ToJsonString(), (int)post["bri"]!, (int)post["seg"]![0]!["fx"]!);
 

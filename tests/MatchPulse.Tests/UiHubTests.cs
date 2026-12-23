@@ -1191,6 +1191,35 @@ public sealed class UiHubTests : IDisposable
     }
 
     [Fact]
+    public void Saving_a_Hue_bridge_keeps_every_field_of_its_steady_light_and_never_sees_the_app_key()
+    {
+        var steady = new SteadyLightSettings { Mode = "health", DeadBrightness = 60 };
+        _config = _config with { Hue = new HueSettings(true, [new HueBridge("b1", "Bridge", "hue.lan", "key", [new HueRule("r1", "kill", "on")], steady, "2")]) };
+        var plugin = _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "hue")!;
+        var device = Assert.Single(plugin["devices"]!.AsArray());
+
+        Assert.DoesNotContain("key", plugin.ToJsonString()); // the app key stays in the host
+        Assert.Equal("2", (string?)device!["steadyGroup"]!);
+        Assert.Equal(true, (bool?)device["paired"]!);
+        Assert.Equal("health", (string?)device["steady"]!["mode"]!);
+
+        _hub.Receive($$"""{"type":"savePlugin","payload":{{plugin.ToJsonString()}}}""");
+
+        var bridge = Assert.Single(_config.Hue.Bridges);
+        Assert.Equal("b1", bridge.Id);
+        Assert.Equal("Bridge", bridge.Name);
+        Assert.Equal("hue.lan", bridge.Host);
+        Assert.Equal("key", bridge.AppKey); // kept while the address stays
+        Assert.Equal("2", bridge.SteadyGroup);
+        Assert.Equal("health", bridge.Steady.Mode);
+        Assert.Equal(steady.Spectrum, bridge.Steady.Spectrum);
+        Assert.Equal(steady.Health, bridge.Steady.Health);
+        Assert.Equal("#FFFFFF", bridge.Steady.DeadColor);
+        Assert.Equal(60, bridge.Steady.DeadBrightness);
+        Assert.Equal([new HueRule("r1", "kill", "on")], bridge.Rules);
+    }
+
+    [Fact]
     public void A_WLED_device_without_a_steady_light_stays_off()
     {
         var plugin = JsonNode.Parse("""{"id":"wled","enabled":true,"devices":[{"id":"d1","name":"Desk","host":"wled.lan","rules":[]}],"rules":[]}""")!;

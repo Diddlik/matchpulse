@@ -127,12 +127,16 @@ public sealed record Config(
         if (Wled.Devices.Any(d => d is null || string.IsNullOrWhiteSpace(d.Id)) || Wled.Devices.DistinctBy(d => d.Id).Count() != Wled.Devices.Count)
             throw new InvalidDataException($"{path}: each WLED device needs its own id.");
         foreach (var device in Wled.Devices)
-            if (device is not null && (!SteadyLightSettings.Modes.Contains(device.Steady.Mode ?? "")
-                    || device.Steady.Spectrum is null || device.Steady.Spectrum.Count != 9
-                    || device.Steady.Health is null || device.Steady.Health.Count != 3
-                    || device.Steady.DeadColor is null || device.Steady.DeadBrightness is < 1 or > 255
-                    || device.Steady.Spectrum.Concat(device.Steady.Health).Append(device.Steady.DeadColor).Any(c => !Regex.IsMatch(c ?? "", "^#[0-9A-Fa-f]{6}$"))))
-                throw new InvalidDataException($"{path}: a WLED steady light needs one of the modes {string.Join(", ", SteadyLightSettings.Modes)}, nine spectrum colours and three health colours like #FF0000, and a brightness between 1 and 255.");
+            if (device is not null && SteadyProblem(device.Steady) is { } problem)
+                throw new InvalidDataException($"{path}: a WLED steady light needs {problem}.");
+        foreach (var bridge in Hue.Bridges)
+        {
+            if (bridge is null) continue;
+            if (string.IsNullOrWhiteSpace(bridge.SteadyGroup))
+                throw new InvalidDataException($"{path}: a Hue Bridge's steady light needs a group, \"0\" for all lights.");
+            if (SteadyProblem(bridge.Steady) is { } problem)
+                throw new InvalidDataException($"{path}: a Hue Bridge's steady light needs {problem}.");
+        }
         if (Wled.Devices.SelectMany(d => d.Rules).Any(r => r is null || !ObsSettings.Events.Contains(r.Event) || !WledSettings.Actions.Contains(r.Action) || !WledSettings.Effects.Contains(r.Effect)
                 || !Regex.IsMatch(r.Color ?? "", "^#[0-9A-Fa-f]{6}$") || r.DurationSeconds is < 0.1 or > 30 || r.Preset is < 1 or > 250))
             throw new InvalidDataException($"{path}: a WLED rule has an unknown event, action or effect, a colour not like #FF0000, a flash outside 0.1-30 s or a preset outside 1-250.");
@@ -148,6 +152,16 @@ public sealed record Config(
         if (KillMarkerColor is null || !Regex.IsMatch(KillMarkerColor, "^#[0-9A-Fa-f]{6}$"))
             throw new InvalidDataException($"{path}: \"killMarkerColor\" must be a colour like #FF0000.");
     }
+
+    /// <summary>What a steady light of a WLED device or a Hue Bridge has to hold to be usable, or null when it does.</summary>
+    static string? SteadyProblem(SteadyLightSettings steady) =>
+        !SteadyLightSettings.Modes.Contains(steady.Mode ?? "")
+        || steady.Spectrum is null || steady.Spectrum.Count != 9
+        || steady.Health is null || steady.Health.Count != 3
+        || steady.DeadColor is null || steady.DeadBrightness is < 1 or > 255
+        || steady.Spectrum.Concat(steady.Health).Append(steady.DeadColor).Any(c => !Regex.IsMatch(c ?? "", "^#[0-9A-Fa-f]{6}$"))
+            ? $"one of the modes {string.Join(", ", SteadyLightSettings.Modes)}, nine spectrum colours and three health colours like #FF0000, and a brightness between 1 and 255"
+            : null;
 
     static void ValidateObs(string path, ObsSettings obs)
     {

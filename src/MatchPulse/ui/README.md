@@ -161,13 +161,19 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 
 Match-Notiz (`id: "matchnote"`, nach dem Stream-Overlay): `config: { monitor: "auto" | Gerätename, width: 200–600, fontSize: 10–32, opacity: 0.3–1 }`, dazu `monitors: [ { id, number, width, height, primary } ]` (die angeschlossenen Monitore). `savePlugin` ändert die Position nicht; die setzt nur `matchNoteDone`.
 
-WLED-Geräte (`id: "wled"`, Liste `devices`) tragen neben den Regeln ein `steady`:
+WLED-Geräte (`id: "wled"`, Liste `devices`) und Hue-Bridges (`id: "hue"`, Liste `devices`) tragen neben den Regeln ein
+`steady`:
 `{ "mode": "off | spectrum | health", "spectrum": [9 Farben], "health": [3 Farben], "deadColor": "#FFFFFF", "deadBrightness": 40 }`.
 `off` (Standard, auch was eine Config ohne `steady` hat) zeigt nichts. `spectrum` wählt die Farbe nach Gesundheit und
 Panzerplatten (`spectrum` in der Reihenfolge full/0 Platten, full/1, full/2, middle/0, …, critical/2), `health` nur nach
 der Gesundheit (`health` in der Reihenfolge full, middle, critical). Alle Farben sind `#RRGGBB`, `deadBrightness` liegt
 zwischen 1 und 255. Das Dauerlicht gilt ab `match_started` eines REDSEC-Matches bis zu seinem Ende; die Regeln blenden
 darüber weiter und holen die Farbe danach zurück. Fehlende Felder behalten diese Standardwerte.
+
+Eine Hue-Bridge trägt zusätzlich `steadyGroup`: die Nummer des Raums oder der Zone, in der das Dauerlicht gezeigt wird,
+`"0"` (Standard) für alle Lampen. Die Nummer steht in der `rooms`-Liste der Bridge. Der App-Key einer Bridge wird dem
+Fenster nie gesendet (`paired` zeigt nur, ob eine Bridge gekoppelt ist) und bleibt beim Speichern erhalten, solange die
+Adresse gleich bleibt.
 
 Plugin-Aktionen: OBS `start_recording`, `stop_recording`, `save_replay`, `switch_scene` (`param` = Name der Szene). Audio `duck` (senkt die Programme auf ihre `volume` in Prozent), `restore`.
 

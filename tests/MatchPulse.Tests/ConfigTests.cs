@@ -226,6 +226,35 @@ public class ConfigTests
         Assert.Equal(("#FFFFFF", 100), (saved.DeadColor, saved.DeadBrightness));
     }
 
+    [Fact]
+    public void A_Hue_bridge_shows_no_steady_light_unless_it_is_set_and_keeps_its_room()
+    {
+        WriteConfig("""{ "webhooks": [], "hue": { "enabled": true, "bridges": [{ "id": "h1", "name": "Bridge", "host": "hue.lan", "appKey": "key", "rules": [{ "id": "r1", "event": "kill", "action": "on" }] }] } }""");
+        var loaded = Config.Load(_path);
+        Assert.Equal(("off", "0"), (Assert.Single(loaded.Hue.Bridges).Steady.Mode, Assert.Single(loaded.Hue.Bridges).SteadyGroup));
+
+        var steady = new SteadyLightSettings { Mode = "health", DeadBrightness = 100 };
+        loaded = loaded with { Hue = loaded.Hue with { Bridges = [Assert.Single(loaded.Hue.Bridges) with { Steady = steady, SteadyGroup = "2" }] } };
+        loaded.Save(_path);
+        var saved = Assert.Single(Config.Load(_path).Hue.Bridges);
+        Assert.Equal(("health", "2"), (saved.Steady.Mode, saved.SteadyGroup));
+        Assert.Equal(steady.Spectrum, saved.Steady.Spectrum);
+        Assert.Equal(steady.Health, saved.Steady.Health);
+        Assert.Equal(("#FFFFFF", 100), (saved.Steady.DeadColor, saved.Steady.DeadBrightness));
+    }
+
+    [Theory]
+    [InlineData("""{ "id": "h1", "name": "Bridge", "host": "hue.lan", "steady": { "mode": "rainbow" } }""")]
+    [InlineData("""{ "id": "h1", "name": "Bridge", "host": "hue.lan", "steady": { "mode": "spectrum", "deadBrightness": 0 } }""")]
+    [InlineData("""{ "id": "h1", "name": "Bridge", "host": "hue.lan", "steadyGroup": "" }""")]
+    [InlineData("""{ "id": "h1", "name": "Bridge", "host": "hue.lan", "steadyGroup": "  " }""")]
+    public void A_Hue_bridge_with_an_unknown_steady_light_or_no_room_is_rejected(string bridge)
+    {
+        WriteConfig($$"""{ "webhooks": [], "hue": { "enabled": true, "bridges": [ {{bridge}} ] } }""");
+
+        Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+    }
+
     [Theory]
     [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "rainbow" } }""")]
     [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "spectrum", "spectrum": ["#FF0000"] } }""")]
