@@ -170,4 +170,5 @@ Plugin-Aktionen: OBS `start_recording`, `stop_recording`, `save_replay`, `switch
 - **Text:** Schlüssel in `de` und `en` von `js/i18n.js` ergänzen, im Code `t('schlüssel')`.
 - **Seite:** Funktion `pageXyz()` in `app.js`, in `PAGES` und `NAV` eintragen, Icon-Pfad in `ICONS`, Text `nav_xyz`.
 - **Plugin:** Eintrag im `snapshot`, Texte `pl_<id>`, `pl_<id>_d`, Icon `ICONS.<id>`, Aktionsliste in `pagePlugins()` und eigener Konfigurationsblock.
+- **Ereignis:** neue Art in `MP_EVENTS` in `js/app.js` (daraus bildet sich die Regelliste `RULE_EVENTS`), in `ObsSettings.Events` und – wenn sie ein eigenes Topic bekommt – in `HomeAssistant.Triggers`; Texte `ev_<art>` in `i18n.js`.
 - **Aktion:** Element bekommt `data-act="name"`, Funktion in `ACT`. Feldänderungen über `data-change` (`CHG`), Tippen ohne Neuaufbau über `data-input` (`INP`).

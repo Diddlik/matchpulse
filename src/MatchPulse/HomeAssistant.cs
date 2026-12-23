@@ -8,7 +8,9 @@ namespace MatchPulse;
 /// </summary>
 public static class HomeAssistant
 {
-    public static readonly string[] Triggers = ["match_started", "kill", "knockdown", "death", "match_ended"];
+    // The Game Event types MatchPulse publishes on its event topics; `redsec_victory` has no topic of its own (it is a
+    // `match_ended` of a won REDSEC Match), so it is no trigger here.
+    public static readonly string[] Triggers = ["match_started", "kill", "knockdown", "death", "plates_zero", "plates_one", "plates_two", "health_full", "health_middle", "health_critical", "match_ended"];
 
     /// <summary>The discovery topics and their config payloads for a topic prefix.</summary>
     public static IEnumerable<(string Topic, JsonObject Config)> Discovery(MqttSettings mqtt, HomeAssistantSettings ha, string version)

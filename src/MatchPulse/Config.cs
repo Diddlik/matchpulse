@@ -570,7 +570,7 @@ public sealed record ObsSettings
     internal bool BuildsHighlight(ObsOutcomeRule outcome) => Highlight.Enabled && outcome.Highlight.Action != "delete";
 
     /// <summary>Game Event types a rule can react to, plus <c>redsec_victory</c>: a <c>match_ended</c> of a won REDSEC Match.</summary>
-    public static readonly string[] Events = ["match_started", "kill", "knockdown", "death", "match_ended", "redsec_victory"];
+    public static readonly string[] Events = ["match_started", "kill", "knockdown", "death", "plates_zero", "plates_one", "plates_two", "health_full", "health_middle", "health_critical", "match_ended", "redsec_victory"];
 
     /// <summary>Whether a rule for <paramref name="ruleEvent"/> runs for <paramref name="e"/>.</summary>
     public static bool Matches(string ruleEvent, GameEvent e) => ruleEvent == e.Type

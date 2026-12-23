@@ -23,6 +23,7 @@ MatchPulse runs quietly in the tray while you play. It watches the game on scree
 
 - **Kills** in every mode, also under a Jammer, without counting kills your Squad finishes
 - **Knockdowns** and **your death** in REDSEC
+- **Armour plates** and **health levels** in REDSEC, as soon as they change
 - **Matches** in REDSEC and multiplayer rounds (Conquest, Team Deathmatch, Escalation, Annihilation): start, victory, defeat
 - **OBS plugin**: start and stop recording, save the replay buffer, chapter markers, scenes, texts, overlays, streaming
 - **Match recording**: set separate outcomes for REDSEC and multiplayer. Each outcome keeps, moves or deletes the recording, replays and highlight video, or hands the recording to OBS with a shortcut
@@ -124,7 +125,7 @@ QoS 0, 1 or 2 can be chosen.
 Turn on **Plugins → Home Assistant** (with the MQTT plugin pointing at your Home Assistant's broker, e.g. the Mosquitto add-on). Through MQTT discovery a device **MatchPulse** appears in Home Assistant by itself, with:
 
 - **Sensors:** match running, kills, knockdowns and deaths in the match, last event, plus availability
-- **Device triggers** for automations: match started, kill, knockdown, death, match ended
+- **Device triggers** for automations: match started, kill, knockdown, death, 0, 1 or 2 armour plates, full, medium or critical health, match ended
 
 So an automation like *"when MatchPulse kill → flash the desk light red"* or *"when MatchPulse match started → turn off the doorbell chime"* takes a few clicks. Turning the plugin off removes the device again.
 
@@ -175,7 +176,7 @@ Turn on **Plugins → Stream overlay** and add `http://localhost:4466/` in OBS a
 
 ## Limits
 
-- REDSEC: matches, kills, knockdowns, deaths. Regular multiplayer: rounds (start, victory, defeat) and kills; knockdowns and deaths follow.
+- REDSEC: matches, kills, knockdowns, deaths, armour plates and health levels. Regular multiplayer: rounds (start, victory, defeat) and kills; knockdowns and deaths follow.
 - 16:9 screens; ultrawide (21:9) is planned.
 - Death detection needs the German game language until an English *Spectating* image is added.
 - A hit marker that shows for a single frame can be missed at 10 checks per second.

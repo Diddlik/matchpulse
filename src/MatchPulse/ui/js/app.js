@@ -14,6 +14,11 @@
   const clone = (o) => JSON.parse(JSON.stringify(o));
   // Every mode outcome has an action and folder for each medium.
   const OBS_MEDIA = [['recording', 'obs_del_recording'], ['replays', 'obs_del_replays'], ['highlight', 'obs_del_highlight']];
+  // The Game Event types MatchPulse sends (ObsSettings.Events in Config.cs); redsec_victory is only a rule of a won
+  // REDSEC Match, a match_ended with result victory, so it has no type of its own.
+  const MP_EVENTS = ['match_started', 'kill', 'knockdown', 'death', 'plates_zero', 'plates_one', 'plates_two', 'health_full', 'health_middle', 'health_critical', 'match_ended'];
+  const RULE_EVENTS = [...MP_EVENTS, 'redsec_victory'];
+  const eventOptions = (current) => RULE_EVENTS.map((e) => `<option value="${e}" ${current === e ? 'selected' : ''}>${esc(t('ev_' + e))}</option>`).join('');
   const obsOutcomeOf = (c, cond) => (c.modeOutcomes || []).find((x) => x.game === S.obsTab && x.condition === cond);
   const obsMediaOf = (c, cond, medium) => { const x = obsOutcomeOf(c, cond); return (x && x[medium]) || { action: 'keep', folder: '' }; };
   const obsKillKey = (game) => game === 'redsec' ? 'killThresholdRedsec' : 'killThresholdMultiplayer';
@@ -468,7 +473,7 @@
                 ${triggers.length ? triggers.map((r) => `
                 <div class="rule">
                   <span class="small muted" style="width:40px">${esc(t('pl_when'))}</span>
-                  <select class="select" aria-label="${esc(t('pl_event'))}" data-change="ruleEvent" data-id="${esc(r.id)}">${['match_started', 'kill', 'knockdown', 'death', 'match_ended', 'redsec_victory'].map((e) => `<option value="${e}" ${r.event === e ? 'selected' : ''}>${esc(t('ev_' + e))}</option>`).join('')}</select>
+                  <select class="select" aria-label="${esc(t('pl_event'))}" data-change="ruleEvent" data-id="${esc(r.id)}">${eventOptions(r.event)}</select>
                   <span class="small muted">→</span>
                   <span class="small" style="flex:0 0 auto">${esc(t('a_save_replay'))}</span>
                   <input class="input" type="text" style="flex:1 1 140px" placeholder="${esc(t('ph_replay_name'))}" aria-label="${esc(t('ph_replay_name'))}" value="${esc(r.param)}" data-change="ruleParam" data-id="${esc(r.id)}">
@@ -551,7 +556,7 @@
                 <h3>${esc(t('ha_entities'))}</h3>
                 ${[['ha_e_match', 'binary_sensor', 'match'], ['ha_e_kills', 'sensor', 'kills'], ['ha_e_knockdowns', 'sensor', 'knockdowns'], ['ha_e_deaths', 'sensor', 'deaths'], ['ha_e_last', 'sensor', 'last_event']].map(([k, kind, st]) =>
                   `<div class="row-flex small" style="gap:10px"><span style="flex:0 0 220px">${esc(t(k))}</span><span class="mono muted">${kind} · ${esc(p.config.topicPrefix)}/state/${st}</span></div>`).join('')}
-                <div class="row-flex small" style="gap:10px"><span style="flex:0 0 220px">${esc(t('ha_e_triggers'))}</span><span class="muted">${['match_started', 'kill', 'knockdown', 'death', 'match_ended'].map((e) => esc(t('ev_' + e))).join(', ')}</span></div>
+                <div class="row-flex small" style="gap:10px"><span style="flex:0 0 220px">${esc(t('ha_e_triggers'))}</span><span class="muted">${MP_EVENTS.map((e) => esc(t('ev_' + e))).join(', ')}</span></div>
               </div>
             </div>` : p.id === 'mqtt' ? `
             <div class="stack" style="gap:12px">
@@ -598,7 +603,7 @@
             ${(p.id === 'obs' ? rulesOf(p).filter((r) => r.action !== 'save_replay') : rulesOf(p)).map((r) => `
               <div class="rule">
                 <span class="small muted" style="width:40px">${esc(t('pl_when'))}</span>
-                <select class="select" aria-label="${esc(t('pl_event'))}" data-change="ruleEvent" data-id="${esc(r.id)}">${['match_started', 'kill', 'knockdown', 'death', 'match_ended', 'redsec_victory'].map((e) => `<option value="${e}" ${r.event === e ? 'selected' : ''}>${esc(t('ev_' + e))}</option>`).join('')}</select>
+                <select class="select" aria-label="${esc(t('pl_event'))}" data-change="ruleEvent" data-id="${esc(r.id)}">${eventOptions(r.event)}</select>
                 <span class="small muted">→</span>
                 ${p.id === 'sound' ? `
                 <select class="select" aria-label="${esc(t('so_sound'))}" data-change="soSound" data-id="${esc(r.id)}">${['ding', 'double', 'low', 'fanfare', 'file'].map((x) => `<option value="${x}" ${(x === 'file' ? soIsFile(r.sound) : r.sound === x) ? 'selected' : ''}>${esc(t('so_' + x))}</option>`).join('')}</select>
