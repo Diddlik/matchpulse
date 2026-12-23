@@ -187,6 +187,16 @@ public sealed class MatchDetector
     // bar): each share is taken from the layout that shows it.
     void PlatesAndHealth(Frame frame, List<GameEvent> events)
     {
+        // Dead until a value is read again: both values are unknown then, and Dead outlasts DeathRearm, which ends
+        // before the tallies have learned anything. This is checked first, so the dead state arrives the moment Death
+        // confirms it (before PlatesAndHealth runs in the same frame), even while the spectate label still shows.
+        if (_dead)
+        {
+            _plates.Reset();
+            _health.Reset();
+            ReportState(null, null, dead: true);
+            return;
+        }
         // The spectate label pauses both counts from its first check, before the death is confirmed, and the values are
         // learned again after spectating. Without a label for the game language (none for English so far, like for the
         // death) neither happens: see docs/poc/01-report.md, "Armour Plates", gaps and limits.
@@ -197,15 +207,6 @@ public sealed class MatchDetector
             // stands, so a Squad member's plates and health never reach it.
             _plates.Reset();
             _health.Reset();
-            return;
-        }
-        if (_dead)
-        {
-            _plates.Reset();
-            _health.Reset();
-            // Dead until a value is read again: both values are unknown then, and Dead outlasts DeathRearm, which ends
-            // before the tallies have learned anything.
-            ReportState(null, null, dead: true);
             return;
         }
         // No health bar above Cue.HealthBar's visibility threshold in either layout means no plate bar on screen

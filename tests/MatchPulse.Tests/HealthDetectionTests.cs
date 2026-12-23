@@ -306,14 +306,23 @@ public class HealthDetectionTests
     [Fact]
     public void Death_reports_a_dead_state_until_a_value_is_read_again()
     {
-        // The bar back at 2 %: too little green for the plate bar's visibility check, so only the health is read.
-        var states = States(Health(100, 10), Spectating(100, 6), Blank(60), Health(2, 10));
-
-        // The death: both values unknown.
-        var dead = states[^2];
+        // The death is confirmed while the label still shows (Spectating.K checks in, three more to follow): the dead
+        // state arrives there, before a single frame without the label.
+        var confirmed = States(Health(100, 10), Spectating(100, 6));
+        Assert.Equal(2, confirmed.Count);
+        var dead = confirmed[^1];
         Assert.True(dead.Dead);
         Assert.Null(dead.Plates);
         Assert.Null(dead.Health);
+
+        // The bar back at 2 %: too little green for the plate bar's visibility check, so only the health is read.
+        var states = States(Health(100, 10), Spectating(100, 6), Blank(60), Health(2, 10));
+
+        // The death: both values unknown, reported once.
+        var deadAll = states[^2];
+        Assert.True(deadAll.Dead);
+        Assert.Null(deadAll.Plates);
+        Assert.Null(deadAll.Health);
         // Dead stays through the blank frames, well past DeathRearm (5 s), and ends with the first level learned
         // again; the plates stay unknown until one is read, they are not taken from before the death.
         var back = states[^1];
