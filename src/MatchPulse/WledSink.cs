@@ -138,7 +138,8 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
 
     /// <summary>Ends the steady light: the controller goes back to the lights it had before the Match, and a flash that
     /// is still running is reset completely, so nothing it scheduled sends anything more and the next Match is not held
-    /// back by it. A save that cannot be sent stays, so the next Match does not start from the steady colour.</summary>
+    /// back by it. When the Match's own save is missing, a flash's save is the only record of the lights from before the
+    /// Match and restores them. A save that cannot be sent stays, so the next Match does not start from the steady colour.</summary>
     async Task RestoreAsync(CancellationToken cancellationToken)
     {
         var slot = Controllers.GetOrAdd(Url, _ => new());
@@ -149,19 +150,20 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             slot.MatchActive = false;
             slot.Steady = null;
             slot.FlashRunning = false;
-            slot.FlashRestore = null;
-            if (slot.Saved is not { } saved) return;
+            var saved = slot.Saved ?? slot.FlashRestore;
+            if (saved is null) return;
             await PostAsync(saved, cancellationToken);
             slot.Saved = null;
+            slot.FlashRestore = null;
         });
     }
 
     /// <summary>Called by the Event Dispatcher once this sink's queue is empty and before the sinks that take over
     /// deliver: a controller no new sink serves with a steady light gets its lights back, so turning the plugin, the
-    /// device or the steady light off during a Match does not leave the last colour on. Every other settings change
-    /// keeps the light as it is.</summary>
+    /// device or the steady light off during a Match does not leave the last colour on, whether the address is written
+    /// the same way or not. Every other settings change keeps the light as it is.</summary>
     internal Task ReplacedAsync(IReadOnlyList<IEventSink> successors) =>
-        successors.OfType<WledSink>().Any(s => s.Url == Url && s.Device.Steady.Mode != "off")
+        successors.OfType<WledSink>().Any(s => s.Url.Equals(Url, StringComparison.OrdinalIgnoreCase) && s.Device.Steady.Mode != "off")
             ? Task.CompletedTask
             : RestoreAsync(CancellationToken.None);
 

@@ -525,6 +525,73 @@ public sealed class WledSoundTests
     }
 
     [Fact]
+    public async Task The_end_of_the_Match_uses_the_flash_save_when_the_Match_save_failed()
+    {
+        // The save at the start of the Match failed; the flash that ran in between holds the only record of the lights.
+        var host = NewHost();
+        var controller = new Controller(host) { ReadFails = true };
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", DurationSeconds: 0.3)));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        controller.ReadFails = false;
+        await sink.SendAsync(Event("kill"), default); // the flash's read is the only save of the lights from before the Match
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(500); // the flash's own restore must not come after
+
+        Assert.Equal([("[255,0,0]", 255, 1), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Switching_off_after_a_failed_Match_save_restores_with_the_flash_save()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { ReadFails = true };
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", DurationSeconds: 0.3)));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        controller.ReadFails = false;
+        await sink.SendAsync(Event("kill"), default);
+
+        await sink.ReplacedAsync([]); // no sink takes over: the flash's save brings the lights back
+        await Task.Delay(500);
+
+        Assert.Equal([("[255,0,0]", 255, 1), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task A_successor_whose_address_differs_only_in_case_keeps_the_lights()
+    {
+        var controller = new Controller("wled-desk.local");
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice("wled-desk.local"));
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+
+        var successor = new WledSink(new HttpClient(controller),
+            new WledDevice("d1", "Desk", "WLED-Desk.Local", null, new SteadyLightSettings { Mode = "health" }));
+
+        await sink.ReplacedAsync([successor]); // the retyped address is the same controller: no restore
+
+        Assert.Equal([("[34,197,94]", 255, 0)], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task A_successor_with_the_steady_light_off_restores_whatever_the_address_case_is()
+    {
+        var controller = new Controller("wled-desk.local");
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice("wled-desk.local"));
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+
+        var successor = new WledSink(new HttpClient(controller), new WledDevice("d1", "Desk", "WLED-Desk.Local"));
+
+        await sink.ReplacedAsync([successor]); // the steady light is off in the successor: the lights come back
+
+        Assert.Equal([("[34,197,94]", 255, 0), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
     public async Task While_the_save_is_missing_no_colour_is_sent_and_no_other_rule_changes_the_lights()
     {
         var host = NewHost();
