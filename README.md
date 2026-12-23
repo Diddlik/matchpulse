@@ -162,12 +162,12 @@ Turn on **Plugins → Stream overlay** and add `http://localhost:4466/` in OBS a
 
 **WLED** — under **Plugins → WLED**, add one or more WLED controllers (name and address). Each controller has its own rules: *flash* a colour (solid, blink or strobe) for a moment, *load a preset*, *set a colour*, or turn the lights *on* or *off*. After a flash MatchPulse puts the lights back the way they were; several kills in a row restore the state from before the first.
 
-Every rule reacts to exactly one event, and a flash is a moment, not a permanent state: a critical health level does not keep the lights red. When two flashes overlap on the same controller, the newer one takes over right away and the older one is not continued; after the last flash the lights come back to what was on before the first. If plates and health change in the same frame, MatchPulse sends the plates event first and the health event after, so the health colour is what stays visible. When more than one flash rule matches the same event, they run in list order and the bottom one wins. A flash only ends when its time (0.1–30 s) is up. For example:
+Every rule reacts to exactly one event, and a flash is a moment, not a permanent state: a critical health level does not keep the lights red. When two flashes overlap on the same controller, the newer one takes over right away and the older one is not continued; after the last flash the lights come back to what was on before the first. If plates and health change in the same frame, MatchPulse sends the plates event first and the health event after, so the health colour is what stays visible. When more than one flash rule matches the same event, they run in list order and the bottom one wins. Each flash runs for the time you set (0.1–30 s) or until a newer flash takes over, whichever comes first — so a running flash can be replaced before its duration has elapsed. For example:
 
 | Event | Action | Effect | Colour | Duration |
 |---|---|---|---|---|
 | `plates_zero` | flash | blink | `#FF0000` | 2 s |
-| `plates_one` | flash | blink | `#FF8000` | 2 s |
+| `plates_one` | flash | blink | `#FFFF00` | 2 s |
 | `plates_two` | flash | blink | `#00FF00` | 2 s |
 | `health_critical` | flash | solid | `#FF0000` | 5 s |
 | `health_middle` | flash | solid | `#FFFF00` | 5 s |
