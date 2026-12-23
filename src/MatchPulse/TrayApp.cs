@@ -24,6 +24,8 @@ sealed class TrayApp : ApplicationContext
     readonly ILogger _log;
     readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
     readonly HttpClient _download = new() { Timeout = TimeSpan.FromMinutes(10) };
+    // The WLED connections, kept across settings saves; the HttpClient stays the app's and outlives them.
+    readonly WledConnections _wled;
     System.Threading.Timer? _updateTimer, _pluginTimer;
     readonly NotifyIcon _tray = new() { Visible = true };
     static readonly Icon AppIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? Icons[TrayState.MatchRunning];
@@ -49,7 +51,9 @@ sealed class TrayApp : ApplicationContext
         _configPath = configPath;
         _log = log;
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
-        _hub = new UiHub(() => Config, Apply, c => Program.Sinks(c, _http), Path.GetDirectoryName(configPath)!);
+        _wled = new WledConnections(log, _http);
+        _hub = new UiHub(() => Config, Apply, c => Program.Sinks(c, _http, wled: _wled), Path.GetDirectoryName(configPath)!) { Wled = _wled };
+        _hub.TrackWledConnections(_wled); // the hub's WLED status follows the connection states from here on
         _hub.WindowRequested += page => _ui.Post(_ => ShowLiveWindow(), null);
         _hub.Monitors = Monitors;
         _hub.MatchNotePreview += open => _ui.Post(_ => ShowNotePreview(open), null);
@@ -70,6 +74,7 @@ sealed class TrayApp : ApplicationContext
         }
         _overlay.Started += _hub.OverlayResult;
         _overlay.Configure(Config.Overlay);
+        _wled.Configure(Config.Wled); // the status messages of the connections reach the hub from here on
         Dispatcher = new EventDispatcher(Sinks(), log);
         Dispatcher.Delivered += _hub.Delivered;
         _hub.Problem += (key, page) => _ui.Post(_ => Notify(key, page), null);
@@ -117,14 +122,15 @@ sealed class TrayApp : ApplicationContext
     /// <summary>The Event Dispatcher; its Event Sinks are replaced when settings are saved.</summary>
     public EventDispatcher Dispatcher { get; }
 
-    IEnumerable<IEventSink> Sinks() => [Status, _hub, _overlay, _note, .. Program.Sinks(Config, _http, Later, message => _log.LogInformation("OBS: {Message}", message), _recording)];
+    IEnumerable<IEventSink> Sinks() => [Status, _hub, _overlay, _note, .. Program.Sinks(Config, _http, Later, message => _log.LogInformation("OBS: {Message}", message), _recording, wled: _wled)];
 
     readonly MatchRecording _recording = new(); // kept across settings saves
 
     // Results of delayed rules and highlight videos: the Event Dispatcher does not see them, so they are logged here.
     void Later(IEventSink sink, Exception? error)
     {
-        if (error is not null) _log.LogWarning(error, "Event Sink {Sink} failed later", sink);
+        // A WLED controller that is not reachable is reported once by the connection itself, not per rule.
+        if (error is not null && error is not WledUnavailableException) _log.LogWarning(error, "Event Sink {Sink} failed later", sink);
         _hub.Delivered(sink, error);
     }
 
@@ -149,6 +155,7 @@ sealed class TrayApp : ApplicationContext
             }
         }, null);
         _overlay.Configure(config.Overlay);
+        _wled.Configure(config.Wled); // before the sinks: they pick up the kept connections of the new settings
         Dispatcher.ReplaceSinks(Sinks());
         _log.LogInformation("Settings applied: game language {Language}, Kill Marker colour {Color}, {Webhooks} webhook(s), {Scripts} script(s)",
             config.GameLanguage, config.KillMarkerColor, config.Webhooks.Count, config.Scripts.Count);
@@ -186,7 +193,7 @@ sealed class TrayApp : ApplicationContext
             _ui.Post(_ => ShowInstalledUpdate(), null);
             _ = updates.Tick();
         }, null, TimeSpan.FromSeconds(15), TimeSpan.FromMinutes(1));
-        _pluginTimer = new System.Threading.Timer(_ => { _ = _hub.CheckWledAsync(); _ = _hub.CheckHueAsync(); _ = _hub.CheckObsAsync(); }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(30));
+        _pluginTimer = new System.Threading.Timer(_ => { _ = _hub.CheckHueAsync(); _ = _hub.CheckObsAsync(); }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(30));
 
         _ = LoadInstalledUpdateAsync(updater);
     }
@@ -523,6 +530,9 @@ sealed class TrayApp : ApplicationContext
         _ = _recording.EndNowAsync(); // a recording still running after a Victory
         Dispatcher.CompleteAsync().Wait(TimeSpan.FromSeconds(5));
         _overlay.Dispose();
+        // On a worker thread with a limit: closing a connection waits for its loop, and waiting on the UI thread
+        // directly could deadlock until the limit runs out.
+        Task.Run(_wled.DisposeAsync).Wait(TimeSpan.FromSeconds(5));
         _http.Dispose();
         _download.Dispose();
         base.ExitThreadCore();

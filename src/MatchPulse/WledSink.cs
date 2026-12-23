@@ -49,22 +49,27 @@ public sealed class WledSink : IEventSink
     {
         public WledState? Restore; // the state before the running flash
         public int Latest;         // which flash may restore
+        public int Sent;           // commands sent successfully since the flash; a restore that fails is only
+                                   // retried while no newer command went through
+        public bool RetryPending;  // a failed restore waits for the connection and then retries once
     }
 
     readonly IWledTransport transport;
     readonly WledDevice device;
     readonly Action<IEventSink, Exception?>? later;
     readonly string slotKey; // the normalized address, so sinks of the same controller share a slot
+    readonly HttpClient? http; // the app's client, for the direct HTTP send after a failed retry; null over the HTTP transport
 
     public WledSink(HttpClient http, WledDevice device, Action<IEventSink, Exception?>? later = null)
-        : this(new WledHttpClient(http, device.Host), WledHttpClient.BaseUrl(device.Host), device, later) { }
+        : this(new WledHttpClient(http, device.Host), WledHttpClient.BaseUrl(device.Host), device, later, http) { }
 
-    internal WledSink(IWledTransport transport, string slotKey, WledDevice device, Action<IEventSink, Exception?>? later = null)
+    internal WledSink(IWledTransport transport, string slotKey, WledDevice device, Action<IEventSink, Exception?>? later = null, HttpClient? http = null)
     {
         this.transport = transport;
         this.slotKey = slotKey;
         this.device = device;
         this.later = later;
+        this.http = http;
     }
 
     public WledDevice Device => device;
@@ -86,19 +91,30 @@ public sealed class WledSink : IEventSink
     public Task RunAsync(WledRule rule, CancellationToken cancellationToken) => rule.Action switch
     {
         "flash" => FlashAsync(rule, cancellationToken),
-        "preset" => transport.SendAsync(new JsonObject { ["on"] = true, ["ps"] = rule.Preset }, cancellationToken),
-        "color" => transport.SendAsync(Solid(rule.Color, "solid"), cancellationToken),
-        "on" => transport.SendAsync(new JsonObject { ["on"] = true }, cancellationToken),
-        "off" => transport.SendAsync(new JsonObject { ["on"] = false }, cancellationToken),
+        "preset" => CommandAsync(new JsonObject { ["on"] = true, ["ps"] = rule.Preset }, cancellationToken),
+        "color" => CommandAsync(Solid(rule.Color, "solid"), cancellationToken),
+        "on" => CommandAsync(new JsonObject { ["on"] = true }, cancellationToken),
+        "off" => CommandAsync(new JsonObject { ["on"] = false }, cancellationToken),
         _ => throw new InvalidDataException($"Unknown WLED action {rule.Action}."),
     };
+
+    /// <summary>A command that is not a flash: once it went through, a failed restore is no longer retried.</summary>
+    async Task CommandAsync(JsonObject state, CancellationToken cancellationToken)
+    {
+        await transport.SendAsync(state, cancellationToken);
+        lock (Controllers.GetOrAdd(slotKey, _ => new()))
+        {
+            var slot = Controllers[slotKey];
+            slot.Sent++;
+        }
+    }
 
     async Task FlashAsync(WledRule rule, CancellationToken cancellationToken)
     {
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
         int flash;
         bool save;
-        lock (slot) { flash = ++slot.Latest; save = slot.Restore is null; }
+        lock (slot) { flash = ++slot.Latest; save = slot.Restore is null; slot.RetryPending = false; }
         // Scheduled first: this flash replaced the restore of the one before, even if reading or sending fails.
         var sent = new TaskCompletionSource();
         _ = Task.Run(async () =>
@@ -107,25 +123,31 @@ public sealed class WledSink : IEventSink
             await sent.Task;
             await Task.Delay(TimeSpan.FromSeconds(rule.DurationSeconds));
             WledState? restore;
+            int sentBefore;
             lock (slot)
             {
                 if (flash != slot.Latest) return; // a newer flash restores
                 restore = slot.Restore;
+                sentBefore = slot.Sent;
             }
             if (restore is null) return;
             try
             {
                 await transport.SendAsync(Restorable(restore), CancellationToken.None);
+                lock (slot) if (flash == slot.Latest) slot.Restore = null; // a flash that started meanwhile keeps its saved state
                 later?.Invoke(this, null);
             }
             catch (Exception e)
             {
+                // A connection that went down keeps the saved state for one retry after the reconnect;
+                // a controller that answered with an error keeps nothing (it would answer the same again).
+                lock (slot)
+                {
+                    if (flash == slot.Latest && e is WledUnavailableException) slot.RetryPending = true;
+                    else if (flash == slot.Latest) slot.Restore = null;
+                }
                 later?.Invoke(this, e);
-            }
-            finally
-            {
-                // A flash that started meanwhile still needs the saved state.
-                lock (slot) if (flash == slot.Latest) slot.Restore = null;
+                if (e is WledUnavailableException) _ = RetryRestoreAsync(slot, flash, restore, sentBefore);
             }
         });
         try
@@ -137,12 +159,54 @@ public sealed class WledSink : IEventSink
                 lock (slot) slot.Restore ??= state;
             }
             await transport.SendAsync(Solid(rule.Color, rule.Effect), cancellationToken);
+            lock (slot) slot.Sent++; // the flash itself: from now on a failed restore is only retried when nothing newer went through
         }
         finally
         {
             sent.SetResult();
         }
     }
+
+    /// <summary>A restore that failed at the connection: after the connection is up again, the saved state goes
+    /// once more, but only while it is still the one to restore, no newer command went through and the device
+    /// still shows the flash. With no connection to wait for (the HTTP transport, or one being disposed) the
+    /// restore goes once directly over HTTP, so the lights do not stay in the flash.</summary>
+    async Task RetryRestoreAsync(Flashing slot, int flash, WledState restore, int sentBefore)
+    {
+        var connection = transport as WledConnection;
+        var body = Restorable(restore);
+        try
+        {
+            if (connection is not null) await connection.WaitUntilUpAsync(RetryToken);
+            else await Task.Delay(RetryWait);
+        }
+        catch (Exception) { return; } // canceled (shutdown): the saved state stays as it is
+        lock (slot)
+        {
+            if (!slot.RetryPending || flash != slot.Latest || slot.Restore is null || slot.Sent > sentBefore) { slot.RetryPending = false; return; }
+        }
+        try
+        {
+            await transport.SendAsync(body, CancellationToken.None);
+            lock (slot) if (flash == slot.Latest) slot.Restore = null;
+            later?.Invoke(this, null);
+        }
+        catch (Exception e)
+        {
+            // The connection went down again (or closed the connection): the last chance is a direct HTTP send,
+            // but only right away, while the device is still showing the flash.
+            if (connection is not null && http is not null && e is WledUnavailableException)
+                try { await new WledHttpClient(http, device.Host).SendAsync(body, CancellationToken.None); }
+                catch (Exception) { return; } // the device is gone anyway; nothing more can be done
+            lock (slot) if (flash == slot.Latest) slot.Restore = null;
+            later?.Invoke(this, e);
+        }
+    }
+
+    // The retry waits for the connection, but never forever: after this the device counts as gone.
+    static readonly TimeSpan RetryWait = TimeSpan.FromSeconds(30);
+    static readonly CancellationTokenSource RetryCancellation = new();
+    static CancellationToken RetryToken => RetryCancellation.Token;
 
     // The parts of a state that a flash changes: power, brightness and each segment's id, colours and effect.
     // Fields the state does not have are left out of the body.

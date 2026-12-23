@@ -7,13 +7,12 @@ namespace MatchPulse.Tests;
 [CollectionDefinition("WLED", DisableParallelization = true)]
 public sealed class WledCollection;
 
-// The WledConnection against a fake WLED controller on the loopback address, with a real HttpClient and ClientWebSocket.
+// @@WLEDTESTHELPERS@@
+
+// The WLED tests run against a fake WLED controller on the loopback address, with a real HttpClient and ClientWebSocket.
 [Collection("WLED")]
 public sealed class WledConnectionTests
 {
-    /// <summary>Upper limit for an expected condition; only reached when the test fails, so it can be generous for slow CI runners.</summary>
-    static readonly TimeSpan Patience = TimeSpan.FromSeconds(20);
-
     static WledConnectionOptions Fast(double backoffMs = 50) => new()
     {
         InitialBackoff = TimeSpan.FromMilliseconds(backoffMs),
@@ -29,20 +28,10 @@ public sealed class WledConnectionTests
         CacheLockout = TimeSpan.FromMilliseconds(100),
     };
 
-    static async Task Until(Func<bool> condition)
-    {
-        var deadline = DateTime.UtcNow + Patience;
-        while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(10);
-        Assert.True(condition(), "The condition did not come true in time.");
-    }
+    static Task Until(Func<bool> condition) => WledTestHelpers.Until(condition);
 
     /// <summary>Dispose with a limit: a hung DisposeAsync fails the test instead of stalling it.</summary>
-    static async Task DisposeWithLimit(IAsyncDisposable disposable)
-    {
-        var dispose = disposable.DisposeAsync().AsTask();
-        Assert.Same(dispose, await Task.WhenAny(dispose, Task.Delay(Patience)));
-        await dispose;
-    }
+    static Task DisposeWithLimit(IAsyncDisposable disposable) => WledTestHelpers.DisposeWithLimit(disposable);
 
     [Theory]
     [InlineData("192.168.1.50", "ws://192.168.1.50/ws")]
@@ -238,7 +227,7 @@ public sealed class WledConnectionTests
 
         // After the lockout the cache answers again without a new HTTP read.
         var settled = false;
-        var deadline = DateTime.UtcNow + Patience;
+        var deadline = DateTime.UtcNow + WledTestHelpers.Patience;
         while (!settled && DateTime.UtcNow < deadline)
         {
             var before = fake.StateReads;
@@ -457,11 +446,191 @@ public sealed class WledConnectionTests
         Assert.Equal(max, WledConnection.ComputeBackoffWait(TimeSpan.FromDays(1), 0.25, 1.0, max));
     }
 
+    [Fact]
+    public async Task After_Dispose_commands_fail_as_not_reachable()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        var connection = new WledConnection(http, fake.Host, new LogCollector(), Fast());
+        await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        await DisposeWithLimit(connection);
+        await Assert.ThrowsAsync<WledUnavailableException>(() => connection.SendAsync(new JsonObject { ["on"] = true }, default));
+        await Assert.ThrowsAsync<WledUnavailableException>(() => connection.ReadStateAsync(default));
+    }
+
+    [Fact]
+    public async Task A_command_waiting_for_the_gate_fails_when_the_connection_is_disposed()
+    {
+        using var fake = new FakeWled { HttpPostDelay = TimeSpan.FromSeconds(5) };
+        using var http = new HttpClient();
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(),
+            Fast() with { SendTimeout = TimeSpan.FromSeconds(10) });
+        await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        // Commands over the message limit run as HTTP POST; the first holds the gate while its answer is delayed.
+        var big = new JsonObject
+        {
+            ["seg"] = new JsonArray([.. Enumerable.Range(0, 40)
+                .Select(_ => (JsonNode)new JsonObject { ["col"] = new JsonArray(new JsonArray(1, 2, 3), new JsonArray(4, 5, 6)) })]),
+        };
+        var first = Task.Run(() => connection.SendAsync(big, default));
+        await Until(() => fake.Commands.Count > 0); // the POST arrived, its answer is still delayed
+        var waiting = Task.Run(() => connection.SendAsync(new JsonObject { ["on"] = true }, default));
+        await Task.Delay(100); // the second command now waits for the gate
+
+        await DisposeWithLimit(connection); // releases the gate: the waiting command must not hang or throw ObjectDisposedException
+        await Assert.ThrowsAsync<WledUnavailableException>(() => waiting);
+        await first; // the running POST ran to its end when Dispose did not abort it
+    }
+
+    [Fact]
+    public async Task The_read_limit_makes_a_silent_device_not_reachable()
+    {
+        // The device answers no HTTP request at all (the port stays bound, like an outage): the read must end
+        // as "not reachable" on its own limit, not on the caller's.
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        var log = new LogCollector();
+        await using var connection = new WledConnection(http, fake.Host, log,
+            Fast() with { ReadTimeout = TimeSpan.FromMilliseconds(200) });
+        await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        // Until the connection notices, reads still run over the bound port and get their (delayed) answer;
+        // once it is down, a read fails at once as not reachable.
+        fake.Outage = true; // the WebSocket dies and HTTP stops answering too
+        fake.DropConnections();
+        await Until(() => connection.State == WledConnectionState.Disconnected);
+        await Assert.ThrowsAsync<WledUnavailableException>(() => connection.ReadStateAsync(default));
+        Assert.Contains(log.Lines, l => l.Level == LogLevel.Warning);
+    }
+
+    // ---------- the manager of the kept connections ----------
+
+    static WledSettings Settings(params (string Host, bool Enabled)[] devices) =>
+        new(true, [.. devices.Select((d, i) => new WledDevice($"d{i}", $"Desk {i}", d.Host))]);
+
+    [Fact]
+    public async Task Devices_of_the_same_address_share_one_connection_and_Configure_keeps_it()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(new LogCollector(), http, Fast());
+
+        var settings = new WledSettings(true,
+        [
+            new WledDevice("d1", "Desk", fake.Host),
+            new WledDevice("d2", "Living", $"http://{fake.Host.ToUpperInvariant()}/"), // the same address in another spelling
+        ]);
+        var first = connections.Configure(settings);
+        var second = connections.Configure(settings);
+        Assert.NotNull(first);
+        Assert.Same(first, second);
+        Assert.Same(first, connections.For(fake.Host));
+        Assert.Same(first, connections.For($"HTTP://{fake.Host}/json"));
+        await Until(() => first!.State == WledConnectionState.ConnectedWebSocket);
+        Assert.Equal(1, fake.WsAttempts); // one connection, so one connect attempt
+
+        // Configuring again with the same addresses keeps the instance: no new connection, no new attempt.
+        Assert.Same(first, connections.Configure(settings));
+        Assert.Equal(1, fake.WsAttempts);
+        Assert.Equal(WledConnectionState.ConnectedWebSocket, connections.StateOf(fake.Host));
+    }
+
+    [Fact]
+    public async Task Removing_a_device_or_switching_the_plugin_off_closes_its_connection_without_waiting()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(new LogCollector(), http, Fast());
+
+        var connection = connections.Configure(Settings((fake.Host, true)));
+        Assert.NotNull(connection);
+        await Until(() => connection!.State == WledConnectionState.ConnectedWebSocket);
+
+        // Configure returns at once even while the connection is still closing in the background.
+        var start = DateTime.UtcNow;
+        Assert.Null(connections.Configure(new WledSettings(true, [])));
+        Assert.True(DateTime.UtcNow - start < TimeSpan.FromSeconds(5), "Configure waited for the closing connection.");
+        Assert.Null(connections.For(fake.Host));
+        await DisposeWithLimit(connection!); // the background close had ended by now
+        await Assert.ThrowsAsync<WledUnavailableException>(() => connection.SendAsync(new JsonObject { ["on"] = true }, default));
+
+        // Disabled: no connections at all.
+        connection = connections.Configure(Settings((fake.Host, true)));
+        Assert.NotNull(connection);
+        Assert.Null(connections.Configure(new WledSettings(false, [new WledDevice("d1", "Desk", fake.Host)])));
+        Assert.Null(connections.For(fake.Host));
+        await DisposeWithLimit(connection!);
+    }
+
+    [Fact]
+    public async Task An_invalid_host_is_skipped_and_the_other_devices_still_connect()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        var log = new LogCollector();
+        await using var connections = new WledConnections(log, http, Fast());
+
+        // "not a host" normalizes to an address no Uri accepts.
+        Assert.NotNull(connections.Configure(new WledSettings(true,
+        [
+            new WledDevice("bad", "Broken", "not a host"),
+            new WledDevice("good", "Desk", fake.Host),
+        ])));
+        Assert.NotNull(connections.For(fake.Host));
+        Assert.Null(connections.For("not a host"));
+        await WledTestHelpers.Until(() => { lock (log.Lines) return log.Lines.Any(l => l.Level == LogLevel.Warning && l.Message.Contains("not a valid address")); });
+
+        // The valid device connects and commands run over it.
+        await Until(() => connections.StateOf(fake.Host) == WledConnectionState.ConnectedWebSocket);
+        var connection = connections.For(fake.Host);
+        await connection!.SendAsync(new JsonObject { ["on"] = true }, default);
+        await Until(() => fake.Commands.Count > 0);
+    }
+
     /// <summary>Reads until one read is served from the cache (no HTTP read) with the pushed brightness.</summary>
-    static async Task UntilCacheServes(WledConnection connection, FakeWled fake, int brightness)
+    static Task UntilCacheServes(WledConnection connection, FakeWled fake, int brightness) =>
+        WledTestHelpers.UntilCacheServes(connection, fake, brightness);
+
+    static Task Until(Func<Task<bool>> condition) => WledTestHelpers.UntilAsync(condition);
+}
+
+/// <summary>The helpers the WLED tests share (also used by <see cref="WledConnectionsTests"/> and
+/// <see cref="WledIntegrationTests"/>): short, real-time limits and waiting for conditions instead of fixed pauses.</summary>
+static class WledTestHelpers
+{
+    /// <summary>Upper limit for an expected condition; only reached when the test fails, so it can be generous for slow CI runners.</summary>
+    public static readonly TimeSpan Patience = TimeSpan.FromSeconds(20);
+
+    public static async Task Until(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow + Patience;
+        while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(10);
+        Assert.True(condition(), "The condition did not come true in time.");
+    }
+
+    /// <summary>An async condition poller: runs the condition until it is true or the patience runs out.</summary>
+    public static async Task UntilAsync(Func<Task<bool>> condition)
+    {
+        var deadline = DateTime.UtcNow + Patience;
+        while (!await condition() && DateTime.UtcNow < deadline) await Task.Delay(10);
+        Assert.True(await condition(), "The condition did not come true in time.");
+    }
+
+    /// <summary>Dispose with a limit: a hung DisposeAsync fails the test instead of stalling it.</summary>
+    public static async Task DisposeWithLimit(IAsyncDisposable disposable)
+    {
+        var dispose = disposable.DisposeAsync().AsTask();
+        Assert.Same(dispose, await Task.WhenAny(dispose, Task.Delay(Patience)));
+        await dispose;
+    }
+
+    /// <summary>Reads until one read is served from the cache (no HTTP read) with the pushed brightness.</summary>
+    public static async Task UntilCacheServes(WledConnection connection, FakeWled fake, int brightness)
     {
         WledState? state = null;
-        await Until(async () =>
+        await UntilAsync(async () =>
         {
             var before = fake.StateReads;
             state = await connection.ReadStateAsync(default);
@@ -469,25 +638,17 @@ public sealed class WledConnectionTests
         });
         Assert.NotNull(state);
     }
+}
 
-    /// <summary>An async condition poller: runs the condition until it is true or the patience runs out.</summary>
-    static async Task Until(Func<Task<bool>> condition)
+sealed class LogCollector : ILogger
+{
+    public List<(LogLevel Level, string Message)> Lines { get; } = [];
+
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
     {
-        var deadline = DateTime.UtcNow + Patience;
-        while (!await condition() && DateTime.UtcNow < deadline) await Task.Delay(10);
-        Assert.True(await condition(), "The condition did not come true in time.");
-    }
-
-    sealed class LogCollector : ILogger
-    {
-        public List<(LogLevel Level, string Message)> Lines { get; } = [];
-
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => true;
-
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-        {
-            lock (Lines) Lines.Add((logLevel, formatter(state, exception)));
-        }
+        lock (Lines) Lines.Add((logLevel, formatter(state, exception)));
     }
 }

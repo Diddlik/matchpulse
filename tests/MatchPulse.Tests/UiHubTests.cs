@@ -1,7 +1,141 @@
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MatchPulse.Tests;
+
+// The WLED plugin's status from the kept connections: run them on their own, like the other WLED tests.
+[Collection("WLED")]
+public sealed class WledHubTests : IDisposable
+{
+    readonly string _data = Path.Combine(Path.GetTempPath(), "mp-wledhub-" + Guid.NewGuid().ToString("N"));
+    readonly List<(string Type, JsonNode? Payload)> _posted = [];
+    Config _config = new([]);
+    readonly UiHub _hub;
+
+    public WledHubTests()
+    {
+        _hub = new UiHub(() => _config, c => _config = c, c => [], _data);
+        _hub.Post += (type, payload) => { lock (_posted) _posted.Add((type, payload)); };
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_data)) Directory.Delete(_data, true);
+    }
+
+    static WledSettings Settings(params WledDevice[] devices) => new(true, devices);
+
+    static string? DeviceStatus(UiHub hub, string id)
+    {
+        var wled = hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "wled")!;
+        return (string?)wled["devices"]!.AsArray().First(d => (string?)d!["id"] == id)!["status"];
+    }
+
+    static string? PluginStatus(UiHub hub) =>
+        (string?)hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "wled")!["status"];
+
+    [Fact]
+    public async Task The_connection_state_reports_connected_and_error_and_only_real_changes()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, new WledConnectionOptions
+        {
+            InitialBackoff = TimeSpan.FromMilliseconds(50), MaxBackoff = TimeSpan.FromMilliseconds(200), BackoffJitter = 0,
+            StableConnectionTime = TimeSpan.FromMilliseconds(200), ConnectTimeout = TimeSpan.FromSeconds(30),
+            KeepAliveInterval = TimeSpan.FromSeconds(1), KeepAliveTimeout = TimeSpan.FromSeconds(2),
+            ResponseTimeout = TimeSpan.FromMilliseconds(300), SendTimeout = TimeSpan.FromMilliseconds(500),
+        });
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", fake.Host)) };
+        _hub.Wled = connections;
+        _hub.TrackWledConnections(connections);
+        connections.Configure(_config.Wled);
+        // The window's list of plugins only shows the devices the settings have.
+        var devices = _hub.Snapshot()["plugins"]!.AsArray().First(p => (string?)p!["id"] == "wled")!["devices"]!;
+        Assert.Single(devices.AsArray());
+
+        // Connecting changes nothing; the first WebSocket state reports "connected".
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected");
+        await WledTestHelpers.Until(() => PluginStatus(_hub) == "connected");
+
+        // Down: the WebSocket attempts drop without an answer until the connection counts it disconnected.
+        // One command then fails at the connection and reports the device as an error, as a Game Event would.
+        fake.Outage = true;
+        fake.DropConnections();
+        await WledTestHelpers.UntilAsync(async () =>
+        {
+            try { await connections.For(fake.Host)!.SendAsync(new JsonObject { ["on"] = true }, default); }
+            catch (WledUnavailableException) { return true; }
+            return false;
+        });
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "error");
+        Assert.Equal("error", PluginStatus(_hub));
+
+        // Back up: the connection reports "connected" on its own, the device and the plugin follow.
+        fake.Outage = false;
+        await WledTestHelpers.Until(() => connections.StateOf(fake.Host) == WledConnectionState.ConnectedWebSocket);
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected");
+        Assert.Equal("connected", PluginStatus(_hub));
+    }
+
+    [Fact]
+    public async Task Two_devices_of_the_same_address_share_one_status()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, new WledConnectionOptions
+        {
+            InitialBackoff = TimeSpan.FromMilliseconds(50), MaxBackoff = TimeSpan.FromMilliseconds(200), BackoffJitter = 0,
+            StableConnectionTime = TimeSpan.FromMilliseconds(200), ConnectTimeout = TimeSpan.FromSeconds(30),
+            KeepAliveInterval = TimeSpan.FromSeconds(1), KeepAliveTimeout = TimeSpan.FromSeconds(2),
+            ResponseTimeout = TimeSpan.FromMilliseconds(300), SendTimeout = TimeSpan.FromMilliseconds(500),
+        });
+        _config = new Config([]) with { Wled = Settings(
+            new WledDevice("d1", "Desk", fake.Host),
+            new WledDevice("d2", "Living", $"http://{fake.Host.ToUpperInvariant()}/")) };
+        _hub.Wled = connections;
+        _hub.TrackWledConnections(connections);
+        connections.Configure(_config.Wled);
+
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected" && DeviceStatus(_hub, "d2") == "connected");
+        Assert.Same(connections.For(fake.Host), connections.For($"HTTP://{fake.Host.ToUpperInvariant()}/"));
+    }
+
+    static WledSink Device() => new(new WledHttpClient(new HttpClient(), "wled.local"),
+        "http://wled.local/json", new WledDevice("d1", "Desk", "wled.local"));
+
+    [Fact]
+    public void A_rule_that_failed_is_not_a_connection_failure()
+    {
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", "wled.local")) };
+        _hub.Delivered(Device(), new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
+        Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
+    }
+
+    [Fact]
+    public async Task A_command_the_connection_overtook_is_no_error_while_the_connection_is_up()
+    {
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", "wled.local")) };
+
+        // A manager that knows the controller as up: the overtook command is not a connection problem and not a
+        // failed rule either, so the status stays as it is.
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http);
+        _hub.Wled = connections;
+        connections.Configure(new WledSettings(true, [new WledDevice("d1", "Desk", "http://localhost:1/json")])); // no controller there, but the connection exists
+        _hub.Delivered(Device(), new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
+        Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
+
+        // Without a manager (the replay mode, plain HTTP): "not reachable" stays a connection problem.
+        _hub.Wled = null;
+        _hub.Delivered(Device(), new WledUnavailableException("wled.local"));
+        Assert.Equal("error", DeviceStatus(_hub, "d1"));
+        // A failed rule stays visible while it is the last report.
+        _hub.Delivered(Device(), new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
+        Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
+    }
+}
 
 // The main window's host side: messages in, state and messages out. No WebView2 involved.
 public sealed class UiHubTests : IDisposable
