@@ -218,27 +218,46 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         _ = await SendCoreAsync(state, cancellationToken, trackWsDelivery: false).ConfigureAwait(false);
     }
 
-    /// <summary>Sends <paramref name="state"/> and, when it went over the WebSocket, waits until the controller
-    /// answers (or the socket drops / <see cref="WledConnectionOptions.ResponseTimeout"/> aborts it). Throws
-    /// <see cref="WledUnavailableException"/> if the connection loss generation changed since
-    /// <paramref name="expectedLossGeneration"/> or if the socket failed before an answer arrived.</summary>
-    internal async Task SendWithDeliveryCheckAsync(JsonObject state, int expectedLossGeneration, CancellationToken cancellationToken)
+    /// <summary>Sends <paramref name="state"/> and invokes <paramref name="onSucceeded"/> right after a successful
+    /// send while the send gate is still held, so a waiting conditional restore sees the updated state.</summary>
+    internal async Task SendAsync(JsonObject state, Action? onSucceeded, CancellationToken cancellationToken)
     {
-        var ack = await SendCoreAsync(state, cancellationToken, trackWsDelivery: true, expectedLossGeneration).ConfigureAwait(false);
-        if (ack is not null && !await ack.Task.ConfigureAwait(false))
-            throw new WledUnavailableException(_host);
+        _ = await SendCoreAsync(state, cancellationToken, trackWsDelivery: false, onSucceeded: onSucceeded).ConfigureAwait(false);
     }
 
-    async Task<TaskCompletionSource<bool>?> SendCoreAsync(JsonObject state, CancellationToken cancellationToken, bool trackWsDelivery, int? expectedLossGeneration = null)
+    /// <summary>Sends <paramref name="state"/> only if <paramref name="canSend"/> still returns true both before
+    /// and after acquiring the send gate; returns false when skipped without sending.</summary>
+    internal async Task<bool> SendIfAsync(JsonObject state, Func<bool> canSend, CancellationToken cancellationToken)
     {
+        var (sent, _) = await SendCoreAsync(state, cancellationToken, trackWsDelivery: false, canSend: canSend).ConfigureAwait(false);
+        return sent;
+    }
+
+    /// <summary>Sends <paramref name="state"/> if <paramref name="canSend"/> still returns true when serialized,
+    /// and when it went over the WebSocket, waits until the controller answers (or the socket drops /
+    /// <see cref="WledConnectionOptions.ResponseTimeout"/> aborts it). Throws <see cref="WledUnavailableException"/>
+    /// if the connection loss generation changed since <paramref name="expectedLossGeneration"/> or if the socket
+    /// failed before an answer arrived.</summary>
+    internal async Task<bool> SendWithDeliveryCheckAsync(JsonObject state, int expectedLossGeneration, Func<bool> canSend, CancellationToken cancellationToken)
+    {
+        var (sent, ack) = await SendCoreAsync(state, cancellationToken, trackWsDelivery: true, expectedLossGeneration, canSend: canSend).ConfigureAwait(false);
+        if (!sent) return false;
+        if (ack is not null && !await ack.Task.ConfigureAwait(false))
+            throw new WledUnavailableException(_host);
+        return true;
+    }
+
+    async Task<(bool Sent, TaskCompletionSource<bool>? Ack)> SendCoreAsync(JsonObject state, CancellationToken cancellationToken, bool trackWsDelivery, int? expectedLossGeneration = null, Func<bool>? canSend = null, Action? onSucceeded = null)
+    {
+        if (canSend is not null && !canSend()) return (false, null);
         // Disconnected or disposed fails before waiting on the gate, so commands do not pile up behind a dead controller.
-        int seq;
+        int seq = 0;
         CancellationToken stopToken;
         lock (_gateLock)
         {
             if (_disposed || _state == WledConnectionState.Disconnected) throw new WledUnavailableException(_host);
             if (expectedLossGeneration is { } gen && _connectionLossGeneration != gen) throw new WledUnavailableException(_host);
-            seq = ++_commandSeq;
+            if (canSend is null) seq = ++_commandSeq;
             stopToken = _stopping.Token;
         }
         try
@@ -248,18 +267,24 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            if (canSend is not null && !canSend()) return (false, null);
             throw new WledUnavailableException(_host);
         }
         catch (ObjectDisposedException)
         {
+            if (canSend is not null && !canSend()) return (false, null);
             throw new WledUnavailableException(_host);
         }
+        bool counted = canSend is null;
         try
         {
+            // Re-check outside _gateLock while holding _sendGate so a preceding command's onSucceeded has already run.
+            if (canSend is not null && !canSend()) return (false, null);
             lock (_gateLock)
             {
                 if (_disposed || _state == WledConnectionState.Disconnected) throw new WledUnavailableException(_host);
                 if (expectedLossGeneration is { } gen && _connectionLossGeneration != gen) throw new WledUnavailableException(_host);
+                if (canSend is not null) { seq = ++_commandSeq; counted = true; }
                 _lastCommandAt = DateTimeOffset.UtcNow; // from now on the cache counts as stale
             }
             string json = state.ToJsonString();
@@ -271,8 +296,13 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                 foreach (var (key, value) in state) if (key != "v") reply[key] = value is null ? null : value.DeepClone();
                 reply["v"] = true;
                 var (sent, ack) = await SendOverWebSocketAsync(reply.ToJsonString(), seq, trackWsDelivery, expectedLossGeneration).ConfigureAwait(false);
-                if (sent) return ack;
+                if (sent)
+                {
+                    onSucceeded?.Invoke();
+                    return (true, ack);
+                }
             }
+            if (canSend is not null && !canSend()) return (false, null);
             // A regular HTTP command runs serialized like every other one, also while newer commands wait behind
             // it; only the retry after a failed WebSocket send gives up on an overtaken command (that check sits
             // in SendOverWebSocketAsync, which threw already when a newer command took over).
@@ -283,7 +313,8 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             {
                 await _api.SendAsync(state, sendDeadline.Token).ConfigureAwait(false);
                 ClearFailure();
-                return null;
+                onSucceeded?.Invoke();
+                return (true, null);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
@@ -295,7 +326,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         }
         finally
         {
-            lock (_gateLock) _commandDone++; // a read only caches an answer that overlaps no command
+            if (counted) lock (_gateLock) _commandDone++; // a read only caches an answer that overlaps no command
             _sendGate.Release();
         }
     }

@@ -632,6 +632,101 @@ public sealed class WledIntegrationTests
         Assert.Equal(2, fake.Commands.Count); // flash and "off" only; no old restore
         Assert.Equal(false, (bool?)fake.Commands[1].Body["on"]);
     }
+
+    /// <summary>When the WebSocket drops directly to HTTP and the retry restore queues behind a delayed "off"
+    /// command on the send gate, the restore must re-check validity once serialized and skip sending.</summary>
+    [Fact]
+    public async Task No_restore_is_sent_after_WebSocket_fallback_to_HTTP_when_restore_waits_behind_a_delayed_off()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast() with { SendTimeout = TimeSpan.FromSeconds(5) });
+        var device = new WledDevice("d1", "d1", fake.Host,
+        [
+            new WledRule("r1", "kill", "flash", "#00FF00", "strobe", 0.5),
+            new WledRule("r2", "death", "off"),
+        ]);
+        connections.Configure(Settings(device));
+        var connection = connections.For(fake.Host);
+        Assert.NotNull(connection);
+        var states = new List<WledConnectionState>();
+        connection!.StateChanged += s => { lock (states) states.Add(s); };
+        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        var later = new List<Exception?>();
+        var sink = new WledSink(connection, connection.BaseUrl, device, (_, e) => later.Add(e), http);
+
+        await sink.SendAsync(Kill(1), default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 1);
+
+        // WebSocket drops directly to HTTP while the controller still shows the flash state.
+        fake.State = FlashState();
+        fake.WebSocketEnabled = false;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => connection.State == WledConnectionState.ConnectedHttp);
+
+        var readsBefore = fake.StateReads;
+        fake.HttpPostDelay = TimeSpan.FromMilliseconds(1200);
+        var off = sink.RunAsync(device.Rules[1], default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 2); // "off" reached FakeWled and holds _sendGate
+        await WledTestHelpers.Until(() => fake.StateReads > readsBefore); // retry read FlashState()
+        Assert.False(off.IsCompleted);
+        await Task.Delay(100); // let the retry restore queue behind "off" on _sendGate
+        Assert.False(off.IsCompleted);
+
+        await off;
+        await Task.Delay(250);
+
+        lock (states) Assert.DoesNotContain(WledConnectionState.Disconnected, states);
+        Assert.Equal(2, fake.Commands.Count); // flash and "off" only; no old restore
+        Assert.Equal(false, (bool?)fake.Commands[1].Body["on"]);
+        Assert.Empty(later);
+
+        // slot.Restore was cleared: a subsequent flash reads the device's new state instead of reusing the old one.
+        fake.HttpPostDelay = TimeSpan.Zero;
+        fake.State = new JsonObject { ["on"] = true, ["bri"] = 77 };
+        await sink.RunAsync(device.Rules[0], default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 4);
+        Assert.Equal(77, (int?)fake.Commands.Last().Body["bri"]);
+    }
+
+    /// <summary>When a normal restore queues behind a delayed "off" command on the send gate, the restore must
+    /// re-check validity once serialized and skip sending.</summary>
+    [Fact]
+    public async Task No_restore_is_sent_when_normal_restore_waits_behind_a_delayed_off()
+    {
+        using var fake = new FakeWled { WebSocketEnabled = false };
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast() with { SendTimeout = TimeSpan.FromSeconds(5) });
+        var device = new WledDevice("d1", "d1", fake.Host,
+        [
+            new WledRule("r1", "kill", "flash", "#00FF00", "strobe", 0.4),
+            new WledRule("r2", "death", "off"),
+        ]);
+        connections.Configure(Settings(device));
+        var connection = connections.For(fake.Host);
+        Assert.NotNull(connection);
+        await WledTestHelpers.Until(() => connection!.State == WledConnectionState.ConnectedHttp);
+
+        var later = new List<Exception?>();
+        var sink = new WledSink(connection, connection.BaseUrl, device, (_, e) => later.Add(e), http);
+
+        await sink.SendAsync(Kill(1), default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 1);
+
+        fake.HttpPostDelay = TimeSpan.FromMilliseconds(1000);
+        var off = sink.RunAsync(device.Rules[1], default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 2);
+        await Task.Delay(600); // past the 0.4s flash timer so the restore queues behind "off" on _sendGate
+        Assert.False(off.IsCompleted);
+
+        await off;
+        await Task.Delay(250);
+
+        Assert.Equal(2, fake.Commands.Count); // flash and "off" only; no old restore
+        Assert.Equal(false, (bool?)fake.Commands[1].Body["on"]);
+        Assert.Empty(later);
+    }
 }
 
 public class EventDispatcherTests

@@ -101,13 +101,27 @@ public sealed class WledSink : IEventSink
     /// <summary>A command that is not a flash: once it went through, a failed restore is no longer retried.</summary>
     async Task CommandAsync(JsonObject state, CancellationToken cancellationToken)
     {
-        await transport.SendAsync(state, cancellationToken).ConfigureAwait(false);
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
-        lock (slot)
+        void RecordSent()
         {
-            slot.Sent++;
-            slot.Restore = null;
+            lock (slot)
+            {
+                slot.Sent++;
+                slot.Restore = null;
+            }
         }
+        if (transport is WledConnection connection)
+            await connection.SendAsync(state, RecordSent, cancellationToken).ConfigureAwait(false);
+        else
+        {
+            await transport.SendAsync(state, cancellationToken).ConfigureAwait(false);
+            RecordSent();
+        }
+    }
+
+    static bool IsRestoreValid(Flashing slot, int flash, int sentBefore)
+    {
+        lock (slot) return flash == slot.Latest && slot.Sent == sentBefore;
     }
 
     async Task FlashAsync(WledRule rule, CancellationToken cancellationToken)
@@ -120,8 +134,8 @@ public sealed class WledSink : IEventSink
             slot.InFlight++;
             slot.Settled ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
-        int flash;
-        int sentAfterFlash;
+        int flash = 0;
+        int sentAfterFlash = 0;
         int lossAtFlash;
         try
         {
@@ -130,14 +144,23 @@ public sealed class WledSink : IEventSink
             if (save)
                 savedState = await transport.ReadStateAsync(cancellationToken).ConfigureAwait(false);
             lossAtFlash = transport is WledConnection c ? c.ConnectionLossGeneration : 0;
-            await transport.SendAsync(Solid(rule.Color, rule.Effect), cancellationToken).ConfigureAwait(false);
             // Claim ownership only after the flash actually went out: a failed send must never replace a running
             // flash's restore or schedule an unchecked restore of its own.
-            lock (slot)
+            void ClaimOwnership()
             {
-                if (savedState is not null) slot.Restore ??= savedState;
-                flash = ++slot.Latest;
-                sentAfterFlash = ++slot.Sent;
+                lock (slot)
+                {
+                    if (savedState is not null) slot.Restore ??= savedState;
+                    flash = ++slot.Latest;
+                    sentAfterFlash = ++slot.Sent;
+                }
+            }
+            if (transport is WledConnection connection)
+                await connection.SendAsync(Solid(rule.Color, rule.Effect), ClaimOwnership, cancellationToken).ConfigureAwait(false);
+            else
+            {
+                await transport.SendAsync(Solid(rule.Color, rule.Effect), cancellationToken).ConfigureAwait(false);
+                ClaimOwnership();
             }
         }
         finally
@@ -179,12 +202,16 @@ public sealed class WledSink : IEventSink
         }
         try
         {
+            bool sent;
             if (transport is WledConnection connection)
-                await connection.SendWithDeliveryCheckAsync(body, lossAtFlash, CancellationToken.None).ConfigureAwait(false);
+                sent = await connection.SendWithDeliveryCheckAsync(body, lossAtFlash, () => IsRestoreValid(slot, flash, sentBefore), CancellationToken.None).ConfigureAwait(false);
             else
+            {
                 await transport.SendAsync(body, CancellationToken.None).ConfigureAwait(false);
+                sent = true;
+            }
             lock (slot) if (flash == slot.Latest && slot.Sent == sentBefore) slot.Restore = null;
-            later?.Invoke(this, null);
+            if (sent) later?.Invoke(this, null);
         }
         catch (WledUnavailableException e) when (transport is WledConnection connection)
         {
@@ -275,8 +302,8 @@ public sealed class WledSink : IEventSink
             if (!MatchesFlash(current, rule)) return;
             try
             {
-                await connection.SendAsync(body, CancellationToken.None).ConfigureAwait(false);
-                later?.Invoke(this, null);
+                if (await connection.SendIfAsync(body, () => IsRestoreValid(slot, flash, sentBefore), CancellationToken.None).ConfigureAwait(false))
+                    later?.Invoke(this, null);
             }
             catch (WledUnavailableException e)
             {
