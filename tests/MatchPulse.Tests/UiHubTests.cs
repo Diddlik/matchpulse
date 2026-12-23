@@ -731,7 +731,6 @@ public sealed class WledHubTests : IDisposable
         await Task.Delay(30);
         var beforeHttpTest = conn.LastContactAt!.Value;
         DateTimeOffset? afterInfoBeforeWs = null;
-        var wsProbeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         fake.WebSocketEnabled = true;
         fake.SendWsState = false;
         fake.InitialWsText = """{"success":true}""";
@@ -749,21 +748,28 @@ public sealed class WledHubTests : IDisposable
         Assert.True(afterHttpProbeTest >= afterInfoBeforeWs.Value);
         Assert.True(afterHttpProbeTest > beforeHttpTest);
 
-        // Restore normal WS state so controller is quiet HTTP for error-status check.
+        // Restore quiet ConnectedWebSocket so no background /json/info probes race with steps 3-5.
         fake.SendWsState = true;
         fake.InitialWsText = null;
-        fake.WebSocketEnabled = false;
+        fake.WebSocketEnabled = true;
         fake.DropConnections();
-        await WledTestHelpers.Until(() => conn.State == WledConnectionState.ConnectedHttp);
+        await WledTestHelpers.Until(() => conn.State == WledConnectionState.ConnectedWebSocket);
         await Task.Delay(30);
 
         // 3. HTTP 500 response on /json/info still advances LastContactAt while failing the test with testProtocol = null.
-        var beforeErrorStatus = conn.LastContactAt!.Value;
         fake.InfoStatus = System.Net.HttpStatusCode.InternalServerError;
+        var beforeErrorStatus = conn.LastContactAt!.Value;
+        int postedBeforeError;
+        lock (_posted) postedBeforeError = _posted.Count;
         await Task.Delay(30);
         _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
-        await WledTestHelpers.Until(() => conn.LastContactAt > beforeErrorStatus);
-        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "error");
+        await WledTestHelpers.Until(() =>
+        {
+            lock (_posted) return _posted.Skip(postedBeforeError).Any(p => p.Type == "wledConnection"
+                && p.Payload?["devices"]?["d1"] is JsonObject obj
+                && obj.ContainsKey("testProtocol") && obj["testProtocol"] is null);
+        });
+        Assert.Equal("error", DeviceStatus(_hub, "d1"));
         Assert.Null(WledDeviceJson(_hub, "d1")["testProtocol"]);
         var afterErrorStatus = conn.LastContactAt!.Value;
         Assert.True(afterErrorStatus > beforeErrorStatus);
@@ -771,15 +777,22 @@ public sealed class WledHubTests : IDisposable
         // 4. Outage (no HTTP response) does NOT advance LastContactAt.
         fake.InfoStatus = null;
         fake.Outage = true;
-        var beforeOutageTest = conn.LastContactAt!.Value;
-        var outageStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         fake.OnInfoRequest = null;
+        var beforeOutageTest = conn.LastContactAt!.Value;
+        int postedBeforeOutage;
+        lock (_posted) postedBeforeOutage = _posted.Count;
         _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
-        await Task.Delay(150);
+        await WledTestHelpers.Until(() =>
+        {
+            lock (_posted) return _posted.Skip(postedBeforeOutage).Any(p => p.Type == "wledConnection"
+                && p.Payload?["devices"]?["d1"] is JsonObject obj
+                && obj.ContainsKey("testProtocol") && obj["testProtocol"] is null);
+        });
         Assert.Equal(beforeOutageTest, conn.LastContactAt!.Value);
 
         // 5. In-flight test whose device address changes before /json/info completes must not update either controller.
         fake.Outage = false;
+        await WledTestHelpers.Until(() => conn.State == WledConnectionState.ConnectedWebSocket);
         var infoEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseInfo = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         fake.OnInfoRequest = async () =>
@@ -787,13 +800,13 @@ public sealed class WledHubTests : IDisposable
             infoEntered.TrySetResult();
             await releaseInfo.Task;
         };
-        using var otherFake = new FakeWled();
-        await WledTestHelpers.Until(() => conn.State == WledConnectionState.ConnectedHttp);
         var oldBeforeStale = conn.LastContactAt!.Value;
+        var infoReadsBefore = fake.InfoReads;
         _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
         await infoEntered.Task;
 
         // Change device host to otherFake before oldFake responds.
+        using var otherFake = new FakeWled();
         _config = _config with { Wled = Settings(new WledDevice("d1", "Desk", otherFake.Host)) };
         connections.Configure(_config.Wled);
         await WledTestHelpers.Until(() =>
@@ -803,11 +816,10 @@ public sealed class WledHubTests : IDisposable
         var newBeforeRelease = newConn.LastContactAt!.Value;
 
         releaseInfo.TrySetResult();
-        await Task.Delay(150);
+        await WledTestHelpers.Until(() => fake.InfoReads > infoReadsBefore);
+        await Task.Delay(100);
         Assert.Equal(oldBeforeStale, conn.LastContactAt!.Value);
         Assert.Equal(newBeforeRelease, newConn.LastContactAt!.Value);
-        wsProbeEntered.TrySetResult();
-        outageStarted.TrySetResult();
     }
 
     [Fact]
