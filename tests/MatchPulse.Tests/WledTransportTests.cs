@@ -147,6 +147,45 @@ public sealed class WledTransportTests
     }
 
     [Fact]
+    public void State_drops_colours_with_wrongly_typed_channels_instead_of_making_zeros()
+    {
+        // The first colour has a string channel, the second a null one: both count as missing colour data,
+        // only the valid RGBW colour survives, with every channel.
+        var state = WledState.Parse(JsonNode.Parse(
+            """{"seg":[{"id":0,"col":[["r",2,3],[null,5,6],[10,20,30,255]]}]}"""), When);
+
+        Assert.NotNull(state);
+        Assert.Equal([new[] { 10, 20, 30, 255 }], state!.Segments[0].Colors);
+        Assert.Equal(new[] { 10, 20, 30, 255 }, state.Color);
+    }
+
+    [Fact]
+    public void State_is_immutable_even_when_it_is_built_from_mutable_lists()
+    {
+        var colors = new List<int> { 1, 2, 3 };
+        var segmentColors = new List<List<int>> { colors };
+        var segments = new List<WledSegment> { new() { Id = 0, Colors = segmentColors } };
+
+        var state = new WledState { Color = colors, Segments = segments };
+        colors.Add(4);
+        colors[0] = 99;
+        segmentColors.Clear();
+        segments.Clear();
+
+        Assert.Equal(new[] { 1, 2, 3 }, state.Color);
+        Assert.Single(state.Segments);
+        Assert.Equal(new[] { 1, 2, 3 }, state.Segments[0].Colors[0]);
+
+        // A parsed state is copied too: changing the node afterwards does not reach into the record.
+        var node = JsonNode.Parse("""{"seg":[{"col":[[7,8,9]]}]}""")!.AsObject();
+        var parsed = WledState.Parse(node, When);
+        node["seg"]!.AsArray().Add(new JsonObject { ["col"] = new JsonArray(new JsonArray(1, 2, 3)) });
+
+        Assert.Single(parsed!.Segments);
+        Assert.Equal(new[] { 7, 8, 9 }, parsed.Segments[0].Colors[0]);
+    }
+
+    [Fact]
     public async Task A_flash_restores_every_saved_segment_field()
     {
         var transport = new FakeTransport

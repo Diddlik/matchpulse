@@ -4,30 +4,54 @@ namespace MatchPulse;
 
 /// <summary>
 /// One segment of a WLED state with the values a flash has to restore: id, colours and effect.
-/// Colours keep every channel, including white on RGBW strips.
+/// Colours keep every channel, including white on RGBW strips. A colour whose channels are not all numbers counts
+/// as missing colour data and stays out of <see cref="Colors"/>, so a restore never sends made-up zeros.
+/// The record is immutable: the colour lists are copied on assignment, so later changes to a caller's lists are not visible.
 /// </summary>
 public sealed record WledSegment
 {
+    IReadOnlyList<IReadOnlyList<int>> _colors = [];
+
     public int? Id { get; init; }
-    public IReadOnlyList<IReadOnlyList<int>> Colors { get; init; } = [];
+    public IReadOnlyList<IReadOnlyList<int>> Colors
+    {
+        get => _colors;
+        init => _colors = [.. (value ?? []).Select(CopyColor)];
+    }
     public int? Fx { get; init; }
     public int? Sx { get; init; }
     public int? Pal { get; init; }
+
+    // Copied into an array, so a caller who keeps a mutable list cannot change the record afterwards.
+    static IReadOnlyList<int> CopyColor(IReadOnlyList<int> color) => [.. color];
 }
 
 /// <summary>
 /// A snapshot of a WLED state, read tolerantly: a field that is missing, null or of the wrong type stays null
 /// (or an empty list) instead of throwing, so controller answers of any shape can be parsed. <see cref="Color"/> and
 /// <see cref="Effect"/> come from the main segment, or the first segment when there is no main one.
+/// The record is immutable: the colour and segment lists are copied on assignment, so later changes to a caller's
+/// lists are not visible.
 /// </summary>
 public sealed record WledState
 {
+    IReadOnlyList<int>? _color;
+    IReadOnlyList<WledSegment> _segments = [];
+
     public bool? On { get; init; }
     public int? Brightness { get; init; }
     public int? Preset { get; init; }
-    public IReadOnlyList<int>? Color { get; init; }
+    public IReadOnlyList<int>? Color
+    {
+        get => _color;
+        init => _color = value is null ? null : [.. value];
+    }
     public int? Effect { get; init; }
-    public IReadOnlyList<WledSegment> Segments { get; init; } = [];
+    public IReadOnlyList<WledSegment> Segments
+    {
+        get => _segments;
+        init => _segments = [.. value ?? []];
+    }
     public DateTimeOffset UpdatedAt { get; init; }
 
     /// <summary>Parses a <c>/json/state</c> answer: the object under "state" when there is one, otherwise the node itself.
@@ -66,9 +90,26 @@ public sealed record WledState
     static int? ReadInt(JsonObject o, string key) =>
         o[key] is JsonValue jv && jv.TryGetValue(out int i) ? i : null;
 
-    static IReadOnlyList<IReadOnlyList<int>> ReadColors(JsonNode? col) =>
-        col is not JsonArray array ? [] : [.. array.Select(ReadColor)];
+    // A colour entry that is not an array, or whose channels are not all numbers, counts as missing colour data
+    // and stays out of the list, so a restore never sends zeros made up from invalid values.
+    static IReadOnlyList<IReadOnlyList<int>> ReadColors(JsonNode? col)
+    {
+        if (col is not JsonArray array) return [];
+        var colors = new List<IReadOnlyList<int>>();
+        foreach (var v in array)
+            if (ReadColor(v) is { } color) colors.Add(color);
+        return colors;
+    }
 
-    static IReadOnlyList<int> ReadColor(JsonNode? color) =>
-        color is not JsonArray array ? [] : [.. array.Select(v => v is JsonValue { } jv && jv.TryGetValue(out int i) ? i : 0)];
+    static IReadOnlyList<int>? ReadColor(JsonNode? color)
+    {
+        if (color is not JsonArray array) return null;
+        var channels = new List<int>(array.Count);
+        foreach (var v in array)
+        {
+            if (v is not JsonValue jv || !jv.TryGetValue(out int channel)) return null;
+            channels.Add(channel);
+        }
+        return channels;
+    }
 }
