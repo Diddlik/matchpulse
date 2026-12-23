@@ -30,7 +30,19 @@ sealed class MainWindow : Form
         _passive = passive;
         Text = passive ? "MatchPulse – Live" : "MatchPulse";
         Icon = icon;
-        ClientSize = passive ? new Size(1100, 760) : new Size(1240, 820);
+        if (passive)
+        {
+            ClientSize = new Size(1100, 760);
+        }
+        else
+        {
+            var wanted = new Size(LogicalToDeviceUnits(1640), LogicalToDeviceUnits(1020));
+            ClientSize = wanted;
+            // The frame (border and title bar) is what the outer Size adds to the ClientSize.
+            var chrome = Size - ClientSize;
+            var workingArea = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
+            ClientSize = FitClientSize(wanted, chrome, workingArea);
+        }
         MinimumSize = new Size(760, 520);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(0x16, 0x18, 0x1c);
@@ -41,6 +53,15 @@ sealed class MainWindow : Form
     }
 
     protected override bool ShowWithoutActivation => _passive;
+
+    /// <summary>
+    /// Clamps a wanted client size to the working area, allowing for the window frame (<paramref name="chrome"/>:
+    /// outer size minus client size). Each dimension is clamped on its own; a frame larger than the working
+    /// area yields a zero-sized dimension rather than a negative one.
+    /// </summary>
+    internal static Size FitClientSize(Size wanted, Size chrome, Size workingArea) => new(
+        Math.Max(0, Math.Min(wanted.Width, workingArea.Width - chrome.Width)),
+        Math.Max(0, Math.Min(wanted.Height, workingArea.Height - chrome.Height)));
 
     /// <summary>Shows a page, e.g. after a click on a problem notification.</summary>
     public void Navigate(string page)
