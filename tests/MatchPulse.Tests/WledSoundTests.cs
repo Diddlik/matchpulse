@@ -77,6 +77,18 @@ public sealed class WledSoundTests
     }
 
     [Fact]
+    public async Task A_rule_on_a_health_event_runs_for_that_event_alone()
+    {
+        var controller = new Controller();
+        var sink = new WledSink(new HttpClient(controller), Wled(new WledRule("r1", "health_critical", "on")));
+
+        await sink.SendAsync(Event("health_middle"), default);
+        await sink.SendAsync(Event("health_critical"), default);
+
+        Assert.Equal("""{"on":true}""", controller.Posted.Single().ToJsonString());
+    }
+
+    [Fact]
     public async Task Address_with_scheme_and_slash_is_accepted()
     {
         var controller = new Controller();

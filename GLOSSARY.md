@@ -61,11 +61,11 @@ The Player being eliminated from the Match (spectating the Squad afterwards). Be
 _Avoid_: elimination
 
 **Plates** (armour plates):
-The Player's armour in REDSEC, shown as up to two blocks above the health bar. A confirmed change of the block count is reported as `plates_zero`, `plates_one` or `plates_two`; the first value of a Match is only learned, not sent.
+The Player's armour in REDSEC, shown as up to two blocks above the health bar. A confirmed change of the block count is reported as `plates_zero`, `plates_one` or `plates_two`; the first value of a Match is only learned, not sent. Rules of the OBS, WLED, Hue and Sound plugins and Home Assistant device triggers can react to these events.
 _Avoid_: shield, vest, armour points
 
 **Health** (health level):
-The Player's health in REDSEC, shown as the green bar under the plate blocks, read from the bar's fill. A confirmed change of its level is reported as `health_full` (80 % and above), `health_middle` (25-79 %) or `health_critical` (below 25 %), with the percent in `data.health`; the first level of a Match is only learned, not sent.
+The Player's health in REDSEC, shown as the green bar under the plate blocks, read from the bar's fill. A confirmed change of its level is reported as `health_full` (80 % and above), `health_middle` (25-79 %) or `health_critical` (below 25 %), with the percent in `data.health`; the first level of a Match is only learned, not sent. Rules of the OBS, WLED, Hue and Sound plugins and Home Assistant device triggers can react to these events.
 _Avoid_: HP, hitpoints
 
 **Cue**:

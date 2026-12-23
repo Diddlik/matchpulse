@@ -414,6 +414,58 @@ public class ConfigTests
         Assert.Throws<InvalidDataException>(() => Config.Load(_path));
     }
 
+    [Theory]
+    [InlineData("plates_zero")]
+    [InlineData("plates_one")]
+    [InlineData("plates_two")]
+    [InlineData("health_full")]
+    [InlineData("health_middle")]
+    [InlineData("health_critical")]
+    public void A_rule_on_a_plate_or_health_event_loads_and_matches_only_that_event(string gameEvent)
+    {
+        WriteConfig($$"""
+            { "webhooks": [],
+              "obs": { "replayTriggers": [{ "id": "t1", "event": "{{gameEvent}}" }],
+                       "rules": [{ "id": "r1", "event": "{{gameEvent}}", "action": "switch_scene", "param": "S" }] },
+              "wled": { "devices": [{ "id": "w1", "name": "Desk", "host": "wled.lan",
+                       "rules": [{ "id": "wl1", "event": "{{gameEvent}}", "action": "flash" }] }] },
+              "hue": { "bridges": [{ "id": "b1", "name": "Bridge", "host": "hue.lan", "appKey": "key",
+                       "rules": [{ "id": "h1", "event": "{{gameEvent}}", "action": "scene", "group": "0", "scene": "abc" }] }] },
+              "sound": { "rules": [{ "id": "s1", "event": "{{gameEvent}}", "sound": "ding" }] } }
+            """);
+
+        var loaded = Config.Load(_path);
+        Assert.Equal(gameEvent, Assert.Single(loaded.Obs.ReplayTriggers).Event);
+        Assert.Equal(gameEvent, Assert.Single(loaded.Obs.ActionRules).Event);
+        Assert.Equal(gameEvent, Assert.Single(loaded.Wled.Devices).Rules.Single().Event);
+        Assert.Equal(gameEvent, Assert.Single(loaded.Hue.Bridges).Rules.Single().Event);
+        Assert.Equal(gameEvent, Assert.Single(loaded.Sound.Rules).Event);
+
+        // A rule of that event runs for that event only.
+        var e = new GameEvent(gameEvent, "m1", 1, DateTimeOffset.UnixEpoch, new Dictionary<string, string>());
+        Assert.True(ObsSettings.Matches(gameEvent, e));
+        Assert.False(ObsSettings.Matches(gameEvent, e with { Type = "kill" }));
+
+        loaded.Save(_path);
+        var saved = Config.Load(_path);
+        Assert.Equal(gameEvent, Assert.Single(saved.Obs.ReplayTriggers).Event);
+        Assert.Equal(gameEvent, Assert.Single(saved.Obs.ActionRules).Event);
+        Assert.Equal(gameEvent, Assert.Single(saved.Wled.Devices).Rules.Single().Event);
+        Assert.Equal(gameEvent, Assert.Single(saved.Hue.Bridges).Rules.Single().Event);
+        Assert.Equal(gameEvent, Assert.Single(saved.Sound.Rules).Event);
+    }
+
+    [Theory]
+    [InlineData("""{ "webhooks": [], "wled": { "devices": [{ "id": "w1", "name": "Desk", "host": "wled.lan", "rules": [{ "id": "wl1", "event": "jump", "action": "flash" }] }] } }""")]
+    [InlineData("""{ "webhooks": [], "hue": { "bridges": [{ "id": "b1", "name": "Bridge", "host": "hue.lan", "appKey": "key", "rules": [{ "id": "h1", "event": "jump", "action": "flash" }] }] } }""")]
+    [InlineData("""{ "webhooks": [], "sound": { "rules": [{ "id": "s1", "event": "jump", "sound": "ding" }] } }""")]
+    public void An_unknown_event_of_a_light_or_sound_rule_is_rejected(string config)
+    {
+        WriteConfig(config);
+
+        Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+    }
+
     [Fact]
     public void Kill_threshold_is_validated_when_the_kills_outcome_exists()
     {

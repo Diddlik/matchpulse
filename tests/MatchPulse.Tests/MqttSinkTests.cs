@@ -133,13 +133,15 @@ public sealed class MqttSinkTests : IAsyncLifetime
         (string Topic, string Payload, bool Retain)[] configs;
         lock (_published) configs = [.. _published.Where(p => p.Topic.StartsWith("ha/"))];
 
-        Assert.Equal(10, configs.Length); // 1 binary sensor, 4 sensors, 5 device triggers
+        Assert.Equal(16, configs.Length); // 1 binary sensor, 4 sensors, 11 device triggers
         Assert.All(configs, c => Assert.True(c.Retain));
         var match = JsonNode.Parse(configs.Single(c => c.Topic == "ha/binary_sensor/bf6_matchpulse/match/config").Payload)!;
         Assert.Equal(("bf6/matchpulse/state/match", "bf6/matchpulse/status", "MatchPulse"),
             ((string?)match["state_topic"], (string?)match["availability_topic"], (string?)match["device"]!["name"]));
         var kill = JsonNode.Parse(configs.Single(c => c.Topic == "ha/device_automation/bf6_matchpulse/kill/config").Payload)!;
         Assert.Equal(("trigger", "bf6/matchpulse/events/kill"), ((string?)kill["automation_type"], (string?)kill["topic"]));
+        var health = JsonNode.Parse(configs.Single(c => c.Topic == "ha/device_automation/bf6_matchpulse/health_critical/config").Payload)!;
+        Assert.Equal(("trigger", "bf6/matchpulse/events/health_critical"), ((string?)health["automation_type"], (string?)health["topic"]));
     }
 
     [Fact]
@@ -152,7 +154,7 @@ public sealed class MqttSinkTests : IAsyncLifetime
         lock (_published)
         {
             var configs = _published.Where(p => p.Topic.StartsWith("ha/")).ToList();
-            Assert.Equal(10, configs.Count);
+            Assert.Equal(16, configs.Count);
             Assert.All(configs, c => Assert.Equal(("", true), (c.Payload ?? "", c.Retain))); // an empty retained message deletes the config
         }
     }
