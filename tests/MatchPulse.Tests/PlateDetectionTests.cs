@@ -19,15 +19,20 @@ public class PlateDetectionTests
         Assert.Empty(Run(Plates("plates-two.png", 10)));
     }
 
+    // The snippets carry health bars of their own (plates-two and plates-one full, plates-zero at about 48 %), so a
+    // change of the plates to or from plates-zero.png also changes the health level; these tests follow the plate
+    // events only, the health levels are covered in HealthDetectionTests.
+    static IEnumerable<GameEvent> Plates_(IEnumerable<GameEvent> events) => events.Where(e => e.Type.StartsWith("plates_"));
+
     [Fact]
     public void Two_to_one_to_zero_yields_one_event_per_change()
     {
         var events = Run(Plates("plates-two.png", 10), Plates("plates-one.png", 10), Plates("plates-zero.png", 10));
 
-        Assert.Equal(["plates_one", "plates_zero"], events.Select(e => e.Type));
-        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(2)], events.Select(e => e.OccurredAt));
-        Assert.Equal(["1", "0"], events.Select(e => e.Data["plates"]));
-        Assert.Equal([2, 3], events.Select(e => e.Sequence));
+        var plates = Plates_(events).ToList();
+        Assert.Equal(["plates_one", "plates_zero"], plates.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(2)], plates.Select(e => e.OccurredAt));
+        Assert.Equal(["1", "0"], plates.Select(e => e.Data["plates"]));
         Assert.Single(events.Select(e => e.MatchId).Distinct());
     }
 
@@ -36,8 +41,8 @@ public class PlateDetectionTests
     {
         var events = Run(Plates("plates-zero.png", 10), Plates("plates-one.png", 10), Plates("plates-two.png", 10));
 
-        Assert.Equal(["plates_one", "plates_two"], events.Select(e => e.Type));
-        Assert.Equal(["1", "2"], events.Select(e => e.Data["plates"]));
+        Assert.Equal(["plates_one", "plates_two"], Plates_(events).Select(e => e.Type));
+        Assert.Equal(["1", "2"], Plates_(events).Select(e => e.Data["plates"]));
     }
 
     [Fact]
@@ -45,7 +50,7 @@ public class PlateDetectionTests
     {
         var events = Run(Plates("plates-two.png", 10), Plates("plates-zero.png", 10));
 
-        var plates = Assert.Single(events);
+        var plates = Assert.Single(Plates_(events));
         Assert.Equal("plates_zero", plates.Type);
         Assert.Equal("0", plates.Data["plates"]);
     }
@@ -82,7 +87,7 @@ public class PlateDetectionTests
     {
         var events = Run(Plates("plates-two.png", 10), Blank(10), Plates("plates-zero.png", 10));
 
-        var plates = Assert.Single(events);
+        var plates = Assert.Single(Plates_(events));
         Assert.Equal("plates_zero", plates.Type);
         Assert.Equal(Start.AddSeconds(2), plates.OccurredAt);
     }
@@ -93,7 +98,7 @@ public class PlateDetectionTests
         // The spectate label shows from its first check on; while it shows the Squad members' plates must not be read.
         var events = Run(Plates("plates-two.png", 10), Spectating("plates-zero.png", 10), Spectating("plates-two.png", 10), Plates("plates-two.png", 10));
 
-        Assert.DoesNotContain(events, e => e.Type.StartsWith("plates_"));
+        Assert.DoesNotContain(events, e => e.Type.StartsWith("plates_") || e.Type.StartsWith("health_"));
     }
 
     [Fact]
@@ -128,8 +133,8 @@ public class PlateDetectionTests
 
         var events = Run(At1080p(Plates("plates-two.png", 10)), At1080p(Plates("plates-one.png", 10)), At1080p(Plates("plates-zero.png", 10)));
 
-        Assert.Equal(["plates_one", "plates_zero"], events.Select(e => e.Type));
-        Assert.Equal(["1", "0"], events.Select(e => e.Data["plates"]));
+        Assert.Equal(["plates_one", "plates_zero"], Plates_(events).Select(e => e.Type));
+        Assert.Equal(["1", "0"], Plates_(events).Select(e => e.Data["plates"]));
     }
 
     [Fact]
@@ -141,9 +146,9 @@ public class PlateDetectionTests
         // the measured right block of en-plates-one.png onto the left one.
         var events = Run(NativePlates("en-plates-two.png", 10), NativePlates("en-plates-one.png", 10), NativePlates("en-plates-zero.png", 10));
 
-        Assert.Equal(["plates_one", "plates_zero"], events.Select(e => e.Type));
-        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(2)], events.Select(e => e.OccurredAt));
-        Assert.Equal(["1", "0"], events.Select(e => e.Data["plates"]));
+        Assert.Equal(["plates_one", "plates_zero"], Plates_(events).Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(2)], Plates_(events).Select(e => e.OccurredAt));
+        Assert.Equal(["1", "0"], Plates_(events).Select(e => e.Data["plates"]));
     }
 
     // The panel snippet of the native 1920x1080 layout on a 1920x1080 frame, at the spot the en_* clips show it.

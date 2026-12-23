@@ -1,0 +1,374 @@
+using OpenCvSharp;
+
+namespace MatchPulse.Tests;
+
+// The Player's health level: a synthetic 2560x1440 frame showing the in-match HUD with a green health bar of a known
+// fill drawn over the bar's own region (Cue.HealthLevel), each sequence inside a Match that started a second before
+// it, at 10 checks per second. The native 1920x1080 layout draws its paler bar at Cue.HealthLevelNative's spot.
+public class HealthDetectionTests
+{
+    static readonly DateTimeOffset Start = new(2026, 11, 22, 20, 0, 0, TimeSpan.FromHours(1));
+    static readonly string Cues = Path.Combine(AppContext.BaseDirectory, "cues");
+    static readonly string PlatesDir = FindPlatesDir();
+
+    static string FindPlatesDir()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!Directory.Exists(Path.Combine(dir.FullName, "fixtures"))) dir = dir.Parent!;
+        return Path.Combine(dir.FullName, "fixtures", "plates");
+    }
+
+    [Theory]
+    [InlineData(100, "full")]
+    [InlineData(80, "full")]
+    [InlineData(79, "middle")]
+    [InlineData(25, "middle")]
+    [InlineData(24, "critical")]
+    [InlineData(0, "critical")]
+    public void The_step_boundaries_are_80_and_25_percent(int percent, string step) =>
+        Assert.Equal(step, MatchDetector.HealthStep(percent));
+
+    [Fact]
+    public void The_first_health_value_is_learned_without_an_event()
+    {
+        Assert.Empty(Run(Health(100, 10)));
+    }
+
+    [Fact]
+    public void Damage_through_the_levels_yields_one_event_per_change()
+    {
+        var events = Run(Health(100, 10), Health(50, 10), Health(10, 10));
+
+        Assert.Equal(["health_middle", "health_critical"], events.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(2)], events.Select(e => e.OccurredAt));
+        Assert.Equal(["50", "10"], events.Select(e => e.Data["health"]));
+        Assert.Equal([2, 3], events.Select(e => e.Sequence));
+        Assert.Single(events.Select(e => e.MatchId).Distinct());
+    }
+
+    [Fact]
+    public void Healing_back_yields_one_event_per_change()
+    {
+        var events = Run(Health(100, 10), Health(50, 10), Health(100, 10));
+
+        Assert.Equal(["health_middle", "health_full"], events.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(2)], events.Select(e => e.OccurredAt));
+        Assert.Equal(["50", "100"], events.Select(e => e.Data["health"]));
+    }
+
+    [Theory]
+    [InlineData(80, 1, "health_full")] // from critical: 80 % confirms full; from full (100) it would stay full
+    [InlineData(79, 100, "health_middle")]
+    [InlineData(25, 100, "health_middle")]
+    [InlineData(24, 100, "health_critical")]
+    public void A_drawn_bar_at_a_boundary_yields_its_step_and_its_percent(int percent, int before, string type)
+    {
+        // The drawn bar of exactly this percent, read back through the detector from a bar at another level:
+        // its event type and its health value.
+        var events = Run(Health(before, 10), Health(percent, 10));
+
+        var health = Assert.Single(events);
+        Assert.Equal(type, health.Type);
+        Assert.Equal(percent.ToString(), health.Data["health"]);
+    }
+
+    [Fact]
+    public void A_near_empty_bar_below_the_visibility_threshold_still_confirms_its_change()
+    {
+        // 2 % fills about 5 of the 240 columns, too little green to pass Cue.HealthBar's 0.03 visibility check;
+        // the clean fill reading recognises the bar anyway, so the confirmed change is a single health_critical.
+        var events = Run(Health(100, 10), Health(2, 10));
+
+        var health = Assert.Single(events);
+        Assert.Equal("health_critical", health.Type);
+        Assert.Equal("2", health.Data["health"]);
+    }
+
+    [Fact]
+    public void A_clean_low_bar_still_confirms_when_the_other_layout_has_stronger_unreadable_green()
+    {
+        // Standard 2560x1440 layout: clean 2 % vivid bar alongside a stronger detached pale green patch in the native region.
+        var standardFrame = Health(2, 1)[0];
+        DrawDetachedPatch(standardFrame, Cue.HealthLevelNative, PaleGreen(55, 60, 240));
+        var standardEvents = Run(Health(100, 10), Enumerable.Repeat(standardFrame, 3).ToArray());
+
+        var standard = Assert.Single(standardEvents);
+        Assert.Equal("health_critical", standard.Type);
+        Assert.Equal("2", standard.Data["health"]);
+        Assert.Equal(Start.AddSeconds(1), standard.OccurredAt);
+
+        // Native 1920x1080 layout: clean 2 % pale bar alongside a stronger detached vivid green patch in the standard region.
+        var nativeFrame = NativeHealth(2, 1)[0];
+        DrawDetachedPatch(nativeFrame, Cue.HealthLevel, new Scalar(0, 200, 0));
+        var nativeEvents = Run(NativeHealth(100, 10), Enumerable.Repeat(nativeFrame, 3).ToArray());
+
+        var native = Assert.Single(nativeEvents);
+        Assert.Equal("health_critical", native.Type);
+        Assert.Equal("2", native.Data["health"]);
+        Assert.Equal(Start.AddSeconds(1), native.OccurredAt);
+
+        // Both layouts unreadable: detached patches in both regions must keep the previous level with no event.
+        var bothUnreadable = BlankFrame();
+        DrawDetachedPatch(bothUnreadable, Cue.HealthLevel, new Scalar(0, 200, 0));
+        DrawDetachedPatch(bothUnreadable, Cue.HealthLevelNative, PaleGreen(55, 60, 240));
+        Assert.Empty(Run(Health(100, 10), Enumerable.Repeat(bothUnreadable, 3).ToArray(), Health(100, 10)));
+    }
+
+    [Fact]
+    public void A_direct_jump_from_full_to_critical_yields_a_single_health_critical()
+    {
+        var events = Run(Health(100, 10), Health(10, 10));
+
+        var health = Assert.Single(events);
+        Assert.Equal("health_critical", health.Type);
+        Assert.Equal("10", health.Data["health"]);
+    }
+
+    [Fact]
+    public void A_change_within_a_level_yields_nothing()
+    {
+        // 100 -> 85 -> 81 stays full; the level, not the percent, is what confirms.
+        Assert.Empty(Run(Health(100, 10), Health(85, 10), Health(81, 10)));
+    }
+
+    [Fact]
+    public void Flickering_for_fewer_than_K_checks_yields_nothing()
+    {
+        Assert.Empty(Run(Health(100, 10), Health(50, 2), Health(100, 10)));
+    }
+
+    [Fact]
+    public void The_bar_gone_and_back_at_the_same_level_yields_nothing()
+    {
+        // Knocked down or a menu: the health bar is gone, so nothing is read and the level stays.
+        Assert.Empty(Run(Health(100, 10), Blank(10), Health(100, 10)));
+    }
+
+    [Fact]
+    public void A_confirmation_interrupted_by_a_gone_bar_starts_over_afterwards()
+    {
+        // Two checks of the new level confirm nothing; the bar going away drops the running count, and the two
+        // checks after it are still not enough for the third: no event until K consecutive checks again.
+        Assert.Empty(Run(Health(100, 10), Health(50, 2), Blank(1), Health(50, 2)));
+        var events = Run(Health(100, 10), Health(50, 2), Blank(1), Health(50, 3));
+
+        var health = Assert.Single(events);
+        Assert.Equal("health_middle", health.Type);
+        Assert.Equal("50", health.Data["health"]);
+    }
+
+    [Fact]
+    public void A_bar_not_connected_to_its_left_edge_is_not_read()
+    {
+        // A green patch over the bar's spot (a scene object or a covered bar): no level, the last one stays.
+        Assert.Empty(Run(Health(100, 10), Patch(10), Health(100, 10)));
+    }
+
+    [Fact]
+    public void A_bar_with_green_beyond_its_fill_is_not_read()
+    {
+        // The fill ends at 90 % and more green shows at the bar's right edge: contradictory, nothing is read.
+        Assert.Empty(Run(Health(100, 10), Contradiction(10), Health(100, 10)));
+        // After it, a clean lower bar still confirms its change.
+        var events = Run(Health(100, 10), Contradiction(10), Health(50, 10));
+
+        var health = Assert.Single(events);
+        Assert.Equal("health_middle", health.Type);
+    }
+
+    [Fact]
+    public void Spectating_pauses_the_count_and_learns_the_level_again()
+    {
+        // The spectate label shows from its first check on; while it shows the Squad members' health must not be
+        // read. The death it confirms is the Death event's business, not this test's.
+        var events = Run(Health(100, 10), Spectating(10, 10), Spectating(100, 10), Health(100, 10));
+
+        Assert.DoesNotContain(events, e => e.Type.StartsWith("health_") || e.Type.StartsWith("plates_"));
+    }
+
+    [Fact]
+    public void Multiplayer_has_no_health_events()
+    {
+        var detector = new MatchDetector();
+        var events = new List<GameEvent>();
+        var i = 0;
+        foreach (var image in Multiplayer(20).Concat(Health(100, 10)).Concat(Health(10, 10)))
+            events.AddRange(detector.Process(new Frame(Start.AddMilliseconds(i++ * 100), image)));
+
+        Assert.Equal(["match_started"], events.Select(e => e.Type)); // the round started, its health never does
+    }
+
+    [Fact]
+    public void The_health_level_is_not_taken_into_the_next_Match()
+    {
+        var detector = new MatchDetector();
+        RunWith(detector, Health(100, 10));
+        detector.GameExited(Start.AddSeconds(1.1));
+        // The warm-up of RunWith starts the next Match (its match_started is not returned), then a low bar follows.
+        var events = RunWith(detector, Blank(10), Health(10, 10));
+
+        Assert.Empty(events); // the level is learned again, full to critical across the Match end is no change
+    }
+
+    [Fact]
+    public void Health_at_1920x1080_yield_the_same_events_as_at_2560x1440()
+    {
+        static Mat[] At1080p(Mat[] frames) => frames.Select(f => f.Resize(new Size(1920, 1080), 0, 0, InterpolationFlags.Area)).ToArray();
+
+        var events = Run(At1080p(Health(100, 10)), At1080p(Health(50, 10)), At1080p(Health(10, 10)));
+
+        Assert.Equal(["health_middle", "health_critical"], events.Select(e => e.Type));
+        Assert.Equal(["50", "10"], events.Select(e => e.Data["health"]));
+    }
+
+    [Fact]
+    public void Health_in_the_native_1920x1080_layout_yields_events_with_its_paler_green()
+    {
+        // The en_* uploads place the squad panel further left and draw a paler green (Cue.HealthLevelNative).
+        var events = Run(NativeHealth(100, 10), NativeHealth(50, 10), NativeHealth(10, 10));
+
+        Assert.Equal(["health_middle", "health_critical"], events.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(2)], events.Select(e => e.OccurredAt));
+        Assert.Equal(["50", "10"], events.Select(e => e.Data["health"]));
+    }
+
+    [Fact]
+    public void A_plate_change_at_unchanged_health_yields_no_health_event()
+    {
+        // plates-two and plates-one carry full health bars (100 % and about 90 %), both full.
+        var events = Run(Plate("plates-two.png", 10), Plate("plates-one.png", 10));
+
+        Assert.Equal(["plates_one"], events.Select(e => e.Type));
+    }
+
+    [Fact]
+    public void A_health_change_at_unchanged_plates_yields_no_plate_event()
+    {
+        // No plate bar in these frames, so the plate count stays 0.
+        var events = Run(Health(100, 10), Health(50, 10));
+
+        Assert.Equal(["health_middle"], events.Select(e => e.Type));
+    }
+
+    [Fact]
+    public void Plates_and_health_changing_together_yield_one_event_each()
+    {
+        // plates-zero carries health at about 48 %, middle.
+        var events = Run(Plate("plates-two.png", 10), Plate("plates-zero.png", 10));
+
+        Assert.Equal(["plates_zero", "health_middle"], events.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(1)], events.Select(e => e.OccurredAt));
+        Assert.Equal("0", events[0].Data["plates"]);
+        Assert.Equal("48", events[1].Data["health"]);
+    }
+
+    static List<GameEvent> Run(params Mat[][] segments) => RunWith(new MatchDetector(), segments);
+
+    static List<GameEvent> RunWith(MatchDetector detector, params Mat[][] segments)
+    {
+        foreach (var (image, n) in Blank(10).Select((f, n) => (f, n)))
+            detector.Process(new Frame(Start.AddMilliseconds((n - 10) * 100), image));
+        var events = new List<GameEvent>();
+        var i = 0;
+        foreach (var image in segments.SelectMany(s => s))
+            events.AddRange(detector.Process(new Frame(Start.AddMilliseconds(i++ * 100), image)));
+        return events;
+    }
+
+    static Mat[] Blank(int checks) => Enumerable.Repeat(BlankFrame(), checks).ToArray();
+
+    // The health bar of a known fill: green from the bar's left edge (x 672) rightwards, Cue.HealthLevel's rows.
+    static Mat[] Health(int percent, int checks) => Fill(BlankFrame(), percent, checks);
+
+    static Mat[] Fill(Mat frame, int percent, int checks)
+    {
+        var region = Cue.HealthLevel.Region(frame.Size());
+        var width = (int)Math.Round(region.Width * percent / 100.0);
+        Cv2.Rectangle(frame, new Rect(region.X, region.Y, width, region.Height), new Scalar(0, 200, 0), -1);
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
+    // Green over the bar's rows but not connected to its left edge.
+    static Mat[] Patch(int checks)
+    {
+        var frame = BlankFrame();
+        var region = Cue.HealthLevel.Region(frame.Size());
+        Cv2.Rectangle(frame, new Rect(region.X + region.Width * 2 / 3, region.Y, region.Width / 6, region.Height), new Scalar(0, 200, 0), -1);
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
+    static void DrawDetachedPatch(Mat frame, Cue cue, Scalar colour)
+    {
+        var region = cue.Region(frame.Size());
+        Cv2.Rectangle(frame, new Rect(region.X + region.Width / 2, region.Y, region.Width / 3, region.Height), colour, -1);
+    }
+
+    // A 90 % fill with more green at the bar's right edge: green beyond the run, contradictory.
+    static Mat[] Contradiction(int checks)
+    {
+        var frame = BlankFrame();
+        var region = Cue.HealthLevel.Region(frame.Size());
+        Cv2.Rectangle(frame, new Rect(region.X, region.Y, region.Width * 9 / 10, region.Height), new Scalar(0, 200, 0), -1);
+        Cv2.Rectangle(frame, new Rect(region.X + region.Width - region.Width / 12, region.Y, region.Width / 12, region.Height), new Scalar(0, 200, 0), -1);
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
+    static Mat[] Spectating(int percent, int checks)
+    {
+        var frames = Health(percent, checks);
+        using var label = Cv2.ImRead(Path.Combine(Cues, "de", "spectate_label.png"));
+        label.CopyTo(frames[0][new Rect(Cue.Spectating.Region(frames[0].Size()).Location, label.Size())]);
+        return frames;
+    }
+
+    static Mat[] Plate(string file, int checks)
+    {
+        // The snippet was cut at 0.260, 0.9105 of a 2560x1440 frame (PlateDetectionTests) and goes back there.
+        var frame = BlankFrame();
+        using var snippet = Cv2.ImRead(Path.Combine(PlatesDir, file));
+        snippet.CopyTo(frame[new Rect((int)(0.260 * 2560), (int)(0.9105 * 1440), snippet.Width, snippet.Height)]);
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
+    // A multiplayer round: the team score boxes at the top centre in team blue and red, the health bar below.
+    static Mat[] Multiplayer(int checks) => Fill(MultiplayerFrame(), 100, checks);
+
+    static Mat MultiplayerFrame()
+    {
+        var frame = new Mat(1440, 2560, MatType.CV_8UC3, new Scalar(40, 40, 40));
+        Cv2.Rectangle(frame, Cue.MpScoreBlue.Region(frame.Size()), new Scalar(255, 170, 0), -1); // team blue in HSV
+        Cv2.Rectangle(frame, Cue.MpScoreRed.Region(frame.Size()), new Scalar(0, 0, 255), -1); // team red
+        return frame;
+    }
+
+    // The native 1920x1080 layout on a 1920x1080 frame: the pale bar at Cue.HealthLevelNative's spot.
+    static Mat[] NativeHealth(int percent, int checks)
+    {
+        var frame = new Mat(1080, 1920, MatType.CV_8UC3, new Scalar(40, 40, 40));
+        using var hud = Cv2.ImRead(Path.Combine(Cues, "in_match_hud.png"));
+        var scaled = hud.Resize(new Size((int)(hud.Width * 0.75), (int)(hud.Height * 0.75)), 0, 0, InterpolationFlags.Area);
+        scaled.CopyTo(frame[new Rect(Cue.InMatchHud.Region(frame.Size()).Location, scaled.Size())]);
+        var region = Cue.HealthLevelNative.Region(frame.Size());
+        var width = (int)Math.Round(region.Width * percent / 100.0);
+        Cv2.Rectangle(frame, new Rect(region.X, region.Y, width, region.Height), PaleGreen(55, 60, 240), -1);
+        return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
+    // The BGR colour of an HSV colour, so the drawn bar sits inside the detector's pale band whatever the units.
+    static Scalar PaleGreen(int h, int s, int v)
+    {
+        using var hsv = new Mat(1, 1, MatType.CV_8UC3, new Scalar(h, s, v));
+        using var bgr = hsv.CvtColor(ColorConversionCodes.HSV2BGR);
+        var px = bgr.At<Vec3b>(0, 0);
+        return new Scalar(px[0], px[1], px[2]);
+    }
+
+    // In the middle of a Match: the in-match HUD shows at the left of the counter bar.
+    static Mat BlankFrame()
+    {
+        var frame = new Mat(1440, 2560, MatType.CV_8UC3, new Scalar(40, 40, 40));
+        using var hud = Cv2.ImRead(Path.Combine(Cues, "in_match_hud.png"));
+        hud.CopyTo(frame[new Rect(2190, 80, hud.Width, hud.Height)]);
+        return frame;
+    }
+}

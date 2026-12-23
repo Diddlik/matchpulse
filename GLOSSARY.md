@@ -64,6 +64,10 @@ _Avoid_: elimination
 The Player's armour in REDSEC, shown as up to two blocks above the health bar. A confirmed change of the block count is reported as `plates_zero`, `plates_one` or `plates_two`; the first value of a Match is only learned, not sent.
 _Avoid_: shield, vest, armour points
 
+**Health** (health level):
+The Player's health in REDSEC, shown as the green bar under the plate blocks, read from the bar's fill. A confirmed change of its level is reported as `health_full` (80 % and above), `health_middle` (25-79 %) or `health_critical` (below 25 %), with the percent in `data.health`; the first level of a Match is only learned, not sent.
+_Avoid_: HP, hitpoints
+
 **Cue**:
 A visual element on screen whose presence tells MatchPulse that something happened or that the game is in a certain state.
 _Avoid_: marker, template, indicator

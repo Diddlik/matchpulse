@@ -9,8 +9,9 @@ namespace MatchPulse;
 /// A Match starts when the in-match HUD is confirmed and ends on an end-of-match screen, or when the
 /// in-match HUD has been absent for <c>hudLostAfter</c>. A REDSEC Match has the counter bar top right and ends on the
 /// REDSEC end screen; a multiplayer Match (a round) has the score bar top centre and ends on the round's SIEG or
-/// NIEDERLAGE banner. Inside a REDSEC Match it also reports the Player's knockdowns, death (spectating) and the
-/// confirmed changes of their armour plates (plates_zero, plates_one, plates_two).
+/// NIEDERLAGE banner. Inside a REDSEC Match it also reports the Player's knockdowns, death (spectating), the
+/// confirmed changes of their armour plates (plates_zero, plates_one, plates_two) and the confirmed changes of
+/// their health level (health_full, health_middle, health_critical).
 /// Kills are reported everywhere; in multiplayer (inside a round or outside any Match, then without matchId) they
 /// are found by the plain Kill Badge, which there also counts without a Kill Marker when it opens an empty Score
 /// Popup, and again when it is redrawn after a Kill Marker (multi-kill).
@@ -86,11 +87,15 @@ public sealed class MatchDetector
     bool _dead;
     DateTimeOffset _spectateSeenAt;
 
-    // REDSEC: the Player's armour plates (0-2 blocks above the health bar). Read only while the plate bar is on
-    // screen (health bar visible) and the Player neither spectates nor is dead; the first value is only learned and
-    // a change needs Cue.PlatesLeft.K consecutive checks. The count stops at the spectate label's first check and is
-    // learned again afterwards. Only confirmed changes are sent, as plates_zero, plates_one or plates_two.
-    readonly PlateTally _plates = new(Cue.PlatesLeft.K);
+    // REDSEC: the Player's armour plates (0-2 blocks above the health bar) and the level of their health bar, read
+    // column-wise over its width. Both stop at the spectate label's first check (while the Player spectates or is
+    // dead) and are learned again afterwards; the first value is only learned and a change needs K consecutive checks
+    // (Cue.PlatesLeft.K, Cue.HealthLevel.K). The plates need the health bar above Cue.HealthBar's visibility threshold;
+    // the health is read on its own, so a bar that reads cleanly is read even below it. Only confirmed changes are
+    // sent: plates_zero, plates_one or plates_two, and health_full, health_middle or health_critical
+    // (>= 80 %, 25-79 %, < 25 %) with the measured health as a whole percent.
+    readonly LevelTally<int> _plates = new(Cue.PlatesLeft.K);
+    readonly LevelTally<string> _health = new(Cue.HealthLevel.K);
 
     // A Kill Badge is a Kill only shortly after a Kill Marker, and each Kill Marker confirms at most one kill:
     // the Squad finishing the Player's knockdown, or a squad wipe killing it, adds a Kill Badge without one.
@@ -165,43 +170,111 @@ public sealed class MatchDetector
         {
             Knockdowns(frame, events);
             Death(frame, events);
-            Plates(frame, events);
+            PlatesAndHealth(frame, events);
         }
         return events;
     }
 
-    void Plates(Frame frame, List<GameEvent> events)
+    // REDSEC: the Player's armour plates and the level of their health bar, both read in both HUD layouts (the own
+    // recordings and the native 1920x1080 uploads, which place the panel further left and draw a paler green health
+    // bar): each share is taken from the layout that shows it.
+    void PlatesAndHealth(Frame frame, List<GameEvent> events)
     {
-        // The spectate label pauses the count from its first check, before the death is confirmed; the value is
+        // The spectate label pauses both counts from its first check, before the death is confirmed; the values are
         // learned again after spectating (there is no label outside the German game language, like for the death).
         var spectating = _spectate is not null && GrayScore(frame.Image, Cue.Spectating, _spectate) >= Cue.Spectating.Threshold;
         if (spectating || _dead)
         {
             _plates.Reset();
+            _health.Reset();
             return;
         }
-        // The plate bar is read in both HUD layouts (the own recordings and the native 1920x1080 uploads, which place
-        // the panel further left and draw a paler green health bar): each share is taken from the layout that shows it.
-        // No health bar in either layout means no plate bar on screen (knocked down, menus, redeploy): the running
-        // confirmation is dropped and the last confirmed value stays, so checks across the gap never add up to a change.
+        // No health bar above Cue.HealthBar's visibility threshold in either layout means no plate bar on screen
+        // (knocked down, menus, redeploy): the running plate confirmation is dropped and the last confirmed value
+        // stays, so checks across the gap never add up to a change. The fill reading below does not share the gate:
+        // a bar that reads cleanly is read even below the threshold (a bar on its last sliver of health).
         var healthVisible = ColourShare(frame.Image, Cue.HealthBar, HealthGreen) >= Cue.HealthBar.Threshold
             || ColourShare(frame.Image, Cue.HealthBarNative, HealthGreenPale) >= Cue.HealthBar.Threshold;
-        if (!healthVisible)
+        if (healthVisible)
         {
-            _plates.Update(null, frame.Timestamp);
-            return;
+            var left = Math.Max(ColourShare(frame.Image, Cue.PlatesLeft, PlatesPurple), ColourShare(frame.Image, Cue.PlatesLeftNative, PlatesPurple));
+            var right = Math.Max(ColourShare(frame.Image, Cue.PlatesRight, PlatesPurple), ColourShare(frame.Image, Cue.PlatesRightNative, PlatesPurple));
+            var plates = (left >= Cue.PlatesLeft.Threshold ? 1 : 0) + (right >= Cue.PlatesLeft.Threshold ? 1 : 0);
+            if (_plates.Update(plates, frame.Timestamp) is { } change)
+            {
+                _log.LogInformation("Cue {Cue} seen: {Plates} plates at {At:O}", Cue.PlatesLeft.Name, change.Value, change.At);
+                events.Add(Emit(PlateEvent(change.Value), change.At, new() { ["plates"] = Count(change.Value) }));
+            }
         }
-        var left = Math.Max(ColourShare(frame.Image, Cue.PlatesLeft, PlatesPurple), ColourShare(frame.Image, Cue.PlatesLeftNative, PlatesPurple));
-        var right = Math.Max(ColourShare(frame.Image, Cue.PlatesRight, PlatesPurple), ColourShare(frame.Image, Cue.PlatesRightNative, PlatesPurple));
-        var plates = (left >= Cue.PlatesLeft.Threshold ? 1 : 0) + (right >= Cue.PlatesLeft.Threshold ? 1 : 0);
-        if (_plates.Update(plates, frame.Timestamp) is { } change)
+        else _plates.Drop();
+        // The health is read on its own: a missing bar reads nothing (no green at the region's left edge) and a
+        // covered or contradictory one reads nothing either, so those keep the last confirmed level.
+        if (HealthPercent(frame.Image) is { } percent)
         {
-            _log.LogInformation("Cue {Cue} seen: {Plates} plates at {At:O}", Cue.PlatesLeft.Name, change.Value, change.At);
-            events.Add(Emit(PlateEvent(change.Value), change.At, new() { ["plates"] = Count(change.Value) }));
+            if (_health.Update(HealthStep(percent), frame.Timestamp) is { } level)
+            {
+                _log.LogInformation("Cue {Cue} seen: {Level} health ({Percent} %) at {At:O}", Cue.HealthLevel.Name, level.Value, percent, level.At);
+                events.Add(Emit("health_" + level.Value, level.At, new() { ["health"] = Count(percent) }));
+            }
         }
+        else _health.Drop();
     }
 
     static string PlateEvent(int plates) => plates switch { 0 => "plates_zero", 1 => "plates_one", _ => "plates_two" };
+
+    /// <summary>The health level of a whole percent of health: full at 80 % and above, middle from 25 %, critical below.</summary>
+    public static string HealthStep(int percent) => percent >= 80 ? "full" : percent >= 25 ? "middle" : "critical";
+
+    // The Player's health as a whole percent, from the layout whose health bar shows more (the vivid green of the own
+    // recordings or the pale green of the native 1920x1080 uploads), falling back to the other layout when the higher
+    // share does not read cleanly (e.g. a near-empty bar alongside background green in the other layout's spot).
+    // Null while neither bar reads cleanly.
+    int? HealthPercent(Mat image)
+    {
+        var vivid = ColourShare(image, Cue.HealthBar, HealthGreen);
+        var pale = ColourShare(image, Cue.HealthBarNative, HealthGreenPale);
+        return vivid >= pale
+            ? FillLevel(image, Cue.HealthLevel, HealthGreen) ?? FillLevel(image, Cue.HealthLevelNative, HealthGreenPale)
+            : FillLevel(image, Cue.HealthLevelNative, HealthGreenPale) ?? FillLevel(image, Cue.HealthLevel, HealthGreen);
+    }
+
+    /// <summary>
+    /// The fill of a health bar as a whole percent: the run of green columns from the bar's left edge rightwards, a
+    /// small gap tolerated within it. Null while the bar does not read cleanly:
+    /// nothing green at its left edge, or green beyond the run (the bar covered, or the scene matching the band).
+    /// A column counts as green once enough of its rows fall in the bands.
+    /// </summary>
+    internal static int? FillLevel(Mat image, Cue cue, (Scalar Low, Scalar High)[] bands)
+    {
+        using var region = cue.Crop(image);
+        if (region.Empty()) return null;
+        using var hsv = region.CvtColor(ColorConversionCodes.BGR2HSV);
+        using var mask = new Mat(hsv.Size(), MatType.CV_8UC1, Scalar.All(0));
+        foreach (var (low, high) in bands)
+        {
+            using var band = hsv.InRange(low, high);
+            Cv2.BitwiseOr(mask, band, mask);
+        }
+        const int FillMinRows = 3, FillMaxGap = 3;
+        var (width, height) = (mask.Cols, mask.Rows);
+        var green = new bool[width];
+        for (var x = 0; x < width; x++)
+        {
+            var rows = 0;
+            for (var y = 0; y < height; y++) if (mask.At<byte>(y, x) != 0) rows++;
+            green[x] = rows >= FillMinRows;
+        }
+        if (!green[0]) return null;
+        var end = 0;
+        var gap = 0;
+        for (var x = 0; x < green.Length; x++)
+        {
+            if (green[x]) { end = x; gap = 0; }
+            else if (++gap > FillMaxGap) break;
+        }
+        for (var x = end + 1; x < green.Length; x++) if (green[x]) return null;
+        return (int)Math.Round(100.0 * (end + 1) / green.Length);
+    }
 
     void Knockdowns(Frame frame, List<GameEvent> events)
     {
@@ -377,6 +450,7 @@ public sealed class MatchDetector
         _openKnockdowns.Clear();
         _pendingFinish = null;
         _plates.Reset();
+        _health.Reset();
     }
 
     // A held knockdown or kill counter flash belongs to the Match that ends, so it is sent before match_ended.
@@ -622,48 +696,53 @@ public sealed class MatchDetector
         }
     }
 
-    /// <summary>The Player's plate count (0-2) or null while it is not readable. Null drops the running count and
-    /// keeps the last value; the first readable value is only learned; a different value confirms after K consecutive
-    /// checks and is reported once with the time of its first check, so a direct 2 to 0 jump gives one change.</summary>
-    sealed class PlateTally(int k)
+    /// <summary>A level that is readable or null while it is not (the Player's plate count 0-2, a health level).
+    /// Null drops the running count and keeps the last value; the first readable value is only learned; a different
+    /// value confirms after K consecutive checks and is reported once with the time of its first check, so a direct
+    /// jump over several levels gives one change.</summary>
+    sealed class LevelTally<T>(int k) where T : IEquatable<T>
     {
-        int? _value;
-        int? _pending;
+        T _value = default!, _pending = default!;
+        bool _known, _hasPending; // no T? for a value type: default is a value, not "no value yet"
         int _checks;
         DateTimeOffset _from;
 
-        public (DateTimeOffset At, int Value)? Update(int? value, DateTimeOffset at)
+        /// <summary>A readable value. Unreadable checks call <see cref="Drop"/> instead.</summary>
+        public (DateTimeOffset At, T Value)? Update(T value, DateTimeOffset at)
         {
-            if (value is not { } v)
+            if (!_hasPending || !_pending.Equals(value))
             {
-                _pending = null;
-                _checks = 0;
-                return null;
-            }
-            if (v != _pending)
-            {
-                _pending = v;
+                _pending = value;
+                _hasPending = true;
                 _checks = 1;
                 _from = at;
             }
             else _checks++;
             if (_checks < k) return null;
             _checks = 0;
-            if (_value is null)
+            if (!_known)
             {
-                _value = v; // learned silently: the first value of a Match is no change
+                _known = true;
+                _value = value; // learned silently: the first value of a Match is no change
                 return null;
             }
-            if (v == _value) return null;
-            _value = v;
-            return (_from, v);
+            if (value.Equals(_value)) return null;
+            _value = value;
+            return (_from, value);
+        }
+
+        /// <summary>The value is not readable: the running confirmation is dropped and the last value stays, so
+        /// checks across the gap never add up to a change.</summary>
+        public void Drop()
+        {
+            _hasPending = false;
+            _checks = 0;
         }
 
         public void Reset()
         {
-            _value = null;
-            _pending = null;
-            _checks = 0;
+            _known = false;
+            Drop();
         }
     }
 
