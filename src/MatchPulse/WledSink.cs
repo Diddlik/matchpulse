@@ -1,4 +1,3 @@
-using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
@@ -38,7 +37,7 @@ public sealed record WledRule(string Id, string Event, string Action, string Col
 /// Sends the matching WLED rules for each Game Event. A flash saves the current state first and restores it afterwards,
 /// in the background, so the next Game Event is not held up; a newer flash takes over the restore of the one before.
 /// </summary>
-public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSink, Exception?>? later = null) : IEventSink
+public sealed class WledSink : IEventSink
 {
     static readonly Dictionary<string, int> EffectIds = new() { ["solid"] = 0, ["blink"] = 1, ["strobe"] = 23 };
 
@@ -48,22 +47,27 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
 
     sealed class Flashing
     {
-        public JsonNode? Restore; // the state before the running flash
-        public int Latest;        // which flash may restore
+        public WledState? Restore; // the state before the running flash
+        public int Latest;         // which flash may restore
+    }
+
+    readonly IWledTransport transport;
+    readonly WledDevice device;
+    readonly Action<IEventSink, Exception?>? later;
+    readonly string slotKey; // the normalized address, so sinks of the same controller share a slot
+
+    public WledSink(HttpClient http, WledDevice device, Action<IEventSink, Exception?>? later = null)
+        : this(new WledHttpClient(http, device.Host), WledHttpClient.BaseUrl(device.Host), device, later) { }
+
+    internal WledSink(IWledTransport transport, string slotKey, WledDevice device, Action<IEventSink, Exception?>? later = null)
+    {
+        this.transport = transport;
+        this.slotKey = slotKey;
+        this.device = device;
+        this.later = later;
     }
 
     public WledDevice Device => device;
-
-    string Url => BaseUrl(device.Host);
-
-    /// <summary>"192.168.1.50", "http://192.168.1.50/" or "wled.local" all become "http://host/json".</summary>
-    static string BaseUrl(string host)
-    {
-        var h = host.Trim();
-        if (h.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) h = h[7..];
-        else if (h.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) h = h[8..];
-        return $"http://{h.Split('/')[0]}/json";
-    }
 
     public async Task SendAsync(GameEvent gameEvent, CancellationToken cancellationToken)
     {
@@ -74,7 +78,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     /// <summary>Asks the controller for its name and version; throws when it cannot be reached.</summary>
     public static async Task<string> TestAsync(HttpClient http, string host, CancellationToken cancellationToken)
     {
-        var info = await http.GetFromJsonAsync<JsonObject>($"{BaseUrl(host)}/info", cancellationToken);
+        var info = await new WledHttpClient(http, host).ReadInfoAsync(cancellationToken);
         return $"{(string?)info?["name"] ?? "WLED"} {(string?)info?["ver"]}".Trim();
     }
 
@@ -82,16 +86,16 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     public Task RunAsync(WledRule rule, CancellationToken cancellationToken) => rule.Action switch
     {
         "flash" => FlashAsync(rule, cancellationToken),
-        "preset" => PostAsync(new JsonObject { ["on"] = true, ["ps"] = rule.Preset }, cancellationToken),
-        "color" => PostAsync(Solid(rule.Color, "solid"), cancellationToken),
-        "on" => PostAsync(new JsonObject { ["on"] = true }, cancellationToken),
-        "off" => PostAsync(new JsonObject { ["on"] = false }, cancellationToken),
+        "preset" => transport.SendAsync(new JsonObject { ["on"] = true, ["ps"] = rule.Preset }, cancellationToken),
+        "color" => transport.SendAsync(Solid(rule.Color, "solid"), cancellationToken),
+        "on" => transport.SendAsync(new JsonObject { ["on"] = true }, cancellationToken),
+        "off" => transport.SendAsync(new JsonObject { ["on"] = false }, cancellationToken),
         _ => throw new InvalidDataException($"Unknown WLED action {rule.Action}."),
     };
 
     async Task FlashAsync(WledRule rule, CancellationToken cancellationToken)
     {
-        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
         int flash;
         bool save;
         lock (slot) { flash = ++slot.Latest; save = slot.Restore is null; }
@@ -102,7 +106,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             // From when the flash arrived: a slow answer must not let the restore overtake it.
             await sent.Task;
             await Task.Delay(TimeSpan.FromSeconds(rule.DurationSeconds));
-            JsonNode? restore;
+            WledState? restore;
             lock (slot)
             {
                 if (flash != slot.Latest) return; // a newer flash restores
@@ -111,7 +115,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             if (restore is null) return;
             try
             {
-                await PostAsync(restore.AsObject(), CancellationToken.None);
+                await transport.SendAsync(Restorable(restore), CancellationToken.None);
                 later?.Invoke(this, null);
             }
             catch (Exception e)
@@ -129,10 +133,10 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             // Save the state only when no flash is running, so back-to-back kills restore what was there before the first.
             if (save)
             {
-                var state = Restorable(await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken));
+                var state = await transport.ReadStateAsync(cancellationToken);
                 lock (slot) slot.Restore ??= state;
             }
-            await PostAsync(Solid(rule.Color, rule.Effect), cancellationToken);
+            await transport.SendAsync(Solid(rule.Color, rule.Effect), cancellationToken);
         }
         finally
         {
@@ -140,20 +144,39 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         }
     }
 
-    // The parts of a state that a flash changes: power, brightness, preset and each segment's colours and effect.
-    static JsonNode? Restorable(JsonObject? state) => state is null ? null : new JsonObject
+    // The parts of a state that a flash changes: power, brightness and each segment's id, colours and effect.
+    // Fields the state does not have are left out of the body.
+    static JsonObject Restorable(WledState state)
     {
-        ["on"] = state["on"]?.DeepClone(),
-        ["bri"] = state["bri"]?.DeepClone(),
-        ["seg"] = new JsonArray([.. (state["seg"]?.AsArray() ?? []).Select(s => (JsonNode)new JsonObject
+        var body = new JsonObject();
+        if (state.On is { } on) body["on"] = on;
+        if (state.Brightness is { } bri) body["bri"] = bri;
+        body["seg"] = new JsonArray([.. state.Segments.Select(s => (JsonNode)RestorableSegment(s))]);
+        return body;
+    }
+
+    static JsonObject RestorableSegment(WledSegment segment)
+    {
+        var o = new JsonObject();
+        if (segment.Id is { } id) o["id"] = id;
+        if (segment.Colors.Count > 0) o["col"] = Colors(segment.Colors);
+        if (segment.Fx is { } fx) o["fx"] = fx;
+        if (segment.Sx is { } sx) o["sx"] = sx;
+        if (segment.Pal is { } pal) o["pal"] = pal;
+        return o;
+    }
+
+    static JsonArray Colors(IReadOnlyList<IReadOnlyList<int>> colors)
+    {
+        var array = new JsonArray();
+        foreach (var color in colors)
         {
-            ["id"] = s?["id"]?.DeepClone(),
-            ["col"] = s?["col"]?.DeepClone(),
-            ["fx"] = s?["fx"]?.DeepClone(),
-            ["sx"] = s?["sx"]?.DeepClone(),
-            ["pal"] = s?["pal"]?.DeepClone(),
-        })]),
-    };
+            var c = new JsonArray();
+            foreach (var channel in color) c.Add(JsonValue.Create(channel));
+            array.Add(c);
+        }
+        return array;
+    }
 
     static JsonObject Solid(string color, string effect)
     {
@@ -169,15 +192,6 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                 ["sx"] = 200,
             }),
         };
-    }
-
-    async Task PostAsync(JsonObject state, CancellationToken cancellationToken)
-    {
-        // With a fixed length: WLED's web server (ESP8266/ESP32) answers 400 to a chunked request body.
-        using var body = new StringContent(state.ToJsonString(), System.Text.Encoding.UTF8, "application/json");
-        using var response = await http.PostAsync($"{Url}/state", body, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"WLED answered {(int)response.StatusCode} {response.ReasonPhrase}.", null, response.StatusCode);
     }
 
     public override string ToString() => $"WLED {device.Name} ({device.Host})";
