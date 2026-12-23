@@ -169,7 +169,7 @@ Gaps and limits:
 
 ## Addendum: Health level (ticket MP-48487FA6F3FF)
 
-The green health bar under the plate blocks is also the fill readout, not just the plate bar's visibility check. Its fill is measured column-wise over the bar's whole width: a column counts as green once at least 3 of its rows fall in the layout's green band, and the fill is the run of green columns from the bar's left edge rightwards, a gap of up to 3 columns tolerated within it. The result is a whole percent. The reading is null (unreadable, the last level stays) when nothing green sits at the bar's left edge or when green shows beyond the run — a covered bar or the scene matching the band. The layout is chosen by the health bar share (`HealthBar` vs `HealthBarNative`), as for the plates; the regions are wider than the visibility checks:
+The green health bar under the plate blocks is also the fill readout, not just the plate bar's visibility check. Its fill is measured column-wise over the bar's whole width: a column counts as green once at least 3 of its rows fall in the layout's green band, and the fill is the run of green columns from the bar's left edge rightwards, a gap of up to 3 columns tolerated within it. The result is a whole percent. The reading is null (unreadable, the last level stays) when nothing green sits at the bar's left edge or when green shows beyond the run — a covered bar or the scene matching the band. The layout with the higher health bar share (`HealthBar` vs `HealthBarNative`) is tried first, falling back to the other layout when it does not read cleanly; the regions are wider than the visibility checks:
 
 | Cue | Region at (x, y, w, h) | Band |
 |---|---|---|

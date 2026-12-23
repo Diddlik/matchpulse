@@ -226,12 +226,16 @@ public sealed class MatchDetector
     public static string HealthStep(int percent) => percent >= 80 ? "full" : percent >= 25 ? "middle" : "critical";
 
     // The Player's health as a whole percent, from the layout whose health bar shows more (the vivid green of the own
-    // recordings or the pale green of the native 1920x1080 uploads). Null while no bar reads cleanly.
+    // recordings or the pale green of the native 1920x1080 uploads), falling back to the other layout when the higher
+    // share does not read cleanly (e.g. a near-empty bar alongside background green in the other layout's spot).
+    // Null while neither bar reads cleanly.
     int? HealthPercent(Mat image)
     {
         var vivid = ColourShare(image, Cue.HealthBar, HealthGreen);
         var pale = ColourShare(image, Cue.HealthBarNative, HealthGreenPale);
-        return vivid >= pale ? FillLevel(image, Cue.HealthLevel, HealthGreen) : FillLevel(image, Cue.HealthLevelNative, HealthGreenPale);
+        return vivid >= pale
+            ? FillLevel(image, Cue.HealthLevel, HealthGreen) ?? FillLevel(image, Cue.HealthLevelNative, HealthGreenPale)
+            : FillLevel(image, Cue.HealthLevelNative, HealthGreenPale) ?? FillLevel(image, Cue.HealthLevel, HealthGreen);
     }
 
     /// <summary>

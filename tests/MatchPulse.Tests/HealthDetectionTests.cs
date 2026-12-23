@@ -85,6 +85,36 @@ public class HealthDetectionTests
     }
 
     [Fact]
+    public void A_clean_low_bar_still_confirms_when_the_other_layout_has_stronger_unreadable_green()
+    {
+        // Standard 2560x1440 layout: clean 2 % vivid bar alongside a stronger detached pale green patch in the native region.
+        var standardFrame = Health(2, 1)[0];
+        DrawDetachedPatch(standardFrame, Cue.HealthLevelNative, PaleGreen(55, 60, 240));
+        var standardEvents = Run(Health(100, 10), Enumerable.Repeat(standardFrame, 3).ToArray());
+
+        var standard = Assert.Single(standardEvents);
+        Assert.Equal("health_critical", standard.Type);
+        Assert.Equal("2", standard.Data["health"]);
+        Assert.Equal(Start.AddSeconds(1), standard.OccurredAt);
+
+        // Native 1920x1080 layout: clean 2 % pale bar alongside a stronger detached vivid green patch in the standard region.
+        var nativeFrame = NativeHealth(2, 1)[0];
+        DrawDetachedPatch(nativeFrame, Cue.HealthLevel, new Scalar(0, 200, 0));
+        var nativeEvents = Run(NativeHealth(100, 10), Enumerable.Repeat(nativeFrame, 3).ToArray());
+
+        var native = Assert.Single(nativeEvents);
+        Assert.Equal("health_critical", native.Type);
+        Assert.Equal("2", native.Data["health"]);
+        Assert.Equal(Start.AddSeconds(1), native.OccurredAt);
+
+        // Both layouts unreadable: detached patches in both regions must keep the previous level with no event.
+        var bothUnreadable = BlankFrame();
+        DrawDetachedPatch(bothUnreadable, Cue.HealthLevel, new Scalar(0, 200, 0));
+        DrawDetachedPatch(bothUnreadable, Cue.HealthLevelNative, PaleGreen(55, 60, 240));
+        Assert.Empty(Run(Health(100, 10), Enumerable.Repeat(bothUnreadable, 3).ToArray(), Health(100, 10)));
+    }
+
+    [Fact]
     public void A_direct_jump_from_full_to_critical_yields_a_single_health_critical()
     {
         var events = Run(Health(100, 10), Health(10, 10));
@@ -265,6 +295,12 @@ public class HealthDetectionTests
         var region = Cue.HealthLevel.Region(frame.Size());
         Cv2.Rectangle(frame, new Rect(region.X + region.Width * 2 / 3, region.Y, region.Width / 6, region.Height), new Scalar(0, 200, 0), -1);
         return Enumerable.Repeat(frame, checks).ToArray();
+    }
+
+    static void DrawDetachedPatch(Mat frame, Cue cue, Scalar colour)
+    {
+        var region = cue.Region(frame.Size());
+        Cv2.Rectangle(frame, new Rect(region.X + region.Width / 2, region.Y, region.Width / 3, region.Height), colour, -1);
     }
 
     // A 90 % fill with more green at the bar's right edge: green beyond the run, contradictory.
