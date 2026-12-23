@@ -180,8 +180,9 @@ public sealed class MatchDetector
     // bar): each share is taken from the layout that shows it.
     void PlatesAndHealth(Frame frame, List<GameEvent> events)
     {
-        // The spectate label pauses both counts from its first check, before the death is confirmed; the values are
-        // learned again after spectating (there is no label outside the German game language, like for the death).
+        // The spectate label pauses both counts from its first check, before the death is confirmed, and the values are
+        // learned again after spectating. Without a label for the game language (none for English so far, like for the
+        // death) neither happens: see docs/poc/01-report.md, "Armour Plates", gaps and limits.
         var spectating = _spectate is not null && GrayScore(frame.Image, Cue.Spectating, _spectate) >= Cue.Spectating.Threshold;
         if (spectating || _dead)
         {
