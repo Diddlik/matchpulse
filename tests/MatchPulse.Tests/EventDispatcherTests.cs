@@ -341,6 +341,7 @@ public sealed class WledIntegrationTests
 
         await sink.SendAsync(Kill(1), default);
         await WledTestHelpers.Until(() => fake.Commands.Count >= 1);
+        fake.State = FlashState();
         connections.Configure(new WledSettings(true, [])); // remove device while flash runs
 
         await WledTestHelpers.Until(() => fake.Commands.Count >= 2);
@@ -348,6 +349,60 @@ public sealed class WledIntegrationTests
         Assert.Equal(128, (int?)fake.Commands[1].Body["bri"]);
         await WledTestHelpers.Until(() => later.Count == 1);
         Assert.Null(later[0]);
+    }
+
+    /// <summary>A restore that already waits for the reconnect goes over direct HTTP when the device is removed or
+    /// WLED is disabled, but only while the controller still shows the flash: one that restarted with another
+    /// preset keeps its new light.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Closing_a_waiting_restores_connection_checks_the_light_before_restoring(bool stillFlashing, bool disable)
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        // A long backoff: the connection does not come back by itself, so the restore is still waiting.
+        await using var connections = new WledConnections(NullLogger.Instance, http,
+            Fast() with { InitialBackoff = TimeSpan.FromSeconds(30), MaxBackoff = TimeSpan.FromSeconds(30) });
+        var device = new WledDevice("d1", "d1", fake.Host, [new WledRule("r1", "kill", "flash", "#00FF00", "strobe", 0.3)]);
+        connections.Configure(Settings(device));
+        var connection = connections.For(fake.Host);
+        Assert.NotNull(connection);
+        await WledTestHelpers.Until(() => connection!.State == WledConnectionState.ConnectedWebSocket);
+
+        var later = new List<Exception?>();
+        var sink = new WledSink(connection, connection.BaseUrl, device, (_, e) => later.Add(e), http);
+
+        await sink.SendAsync(Kill(1), default);
+        await WledTestHelpers.Until(() => fake.Commands.Count >= 1);
+        fake.Outage = true;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => later.Any(e => e is WledUnavailableException)); // the restore waits now
+
+        fake.State = stillFlashing
+            ? FlashState()
+            : new JsonObject { ["on"] = true, ["bri"] = 42, ["seg"] = new JsonArray(new JsonObject { ["id"] = 0, ["col"] = new JsonArray(new JsonArray(0, 0, 255)), ["fx"] = 0 }) };
+        fake.Outage = false;
+        var readsBefore = fake.StateReads;
+        connections.Configure(disable ? new WledSettings(false, [device]) : new WledSettings(true, []));
+
+        await WledTestHelpers.Until(() => fake.StateReads > readsBefore);
+        await Task.Delay(300);
+
+        if (stillFlashing)
+        {
+            Assert.Equal(2, fake.Commands.Count);
+            Assert.Equal("http", fake.Commands[1].Via);
+            Assert.Equal(128, (int?)fake.Commands[1].Body["bri"]);
+            Assert.Null(later.Last());
+        }
+        else
+        {
+            Assert.Single(fake.Commands); // flash only; the preset after the restart stays
+            Assert.Single(later);
+        }
     }
 
     /// <summary>Disposing the manager ends a waiting restore cleanly without hanging or sending anything later.</summary>

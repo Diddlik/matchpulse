@@ -215,19 +215,9 @@ public sealed class WledSink : IEventSink
         }
         catch (WledUnavailableException e) when (transport is WledConnection connection)
         {
-            if (connection.ClosedByConfigure)
-            {
-                await FallbackHttpRestoreAsync(slot, flash, body, sentBefore).ConfigureAwait(false);
-                lock (slot) if (flash == slot.Latest && slot.Sent == sentBefore) slot.Restore = null;
-                return;
-            }
-            bool shouldRetry;
-            lock (slot)
-            {
-                shouldRetry = flash == slot.Latest && slot.Sent == sentBefore;
-            }
-            later?.Invoke(this, e);
-            if (shouldRetry) _ = RetryRestoreAsync(connection, slot, flash, rule, body, sentBefore);
+            // A connection that Configure closed is no failure to report: the checked restore goes over HTTP.
+            if (!connection.ClosedByConfigure) later?.Invoke(this, e);
+            _ = RetryRestoreAsync(connection, slot, flash, rule, body, sentBefore);
         }
         catch (Exception e)
         {
@@ -253,69 +243,21 @@ public sealed class WledSink : IEventSink
     }
 
     /// <summary>A restore that failed at the connection: after the connection is up again, the saved state goes
-    /// once more, but only while it is still the one to restore, no newer command went through and the device
-    /// still shows the flash. If the connection was removed by Configure, falls back once to direct HTTP.</summary>
+    /// once more, checked by <see cref="RestoreIfStillFlashingAsync"/>. A connection that Configure closed does
+    /// not come back, so the check runs right away.</summary>
     async Task RetryRestoreAsync(WledConnection connection, Flashing slot, int flash, WledRule rule, JsonObject body, int sentBefore)
     {
         try
         {
-            if (connection.ClosedByConfigure)
-            {
-                await FallbackHttpRestoreAsync(slot, flash, body, sentBefore).ConfigureAwait(false);
-                return;
-            }
             try
             {
                 await connection.WaitUntilUpAsync(CancellationToken.None).ConfigureAwait(false);
             }
             catch (WledUnavailableException)
             {
-                if (connection.ClosedByConfigure)
-                    await FallbackHttpRestoreAsync(slot, flash, body, sentBefore).ConfigureAwait(false);
-                return;
+                if (!connection.ClosedByConfigure) return; // the app is closing
             }
-            await WaitForInFlightFlashesAsync(slot).ConfigureAwait(false);
-            lock (slot)
-            {
-                if (flash != slot.Latest || slot.Sent != sentBefore) return;
-            }
-            WledState? current;
-            try
-            {
-                current = await connection.ReadStateAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (WledUnavailableException)
-            {
-                if (connection.ClosedByConfigure)
-                    await FallbackHttpRestoreAsync(slot, flash, body, sentBefore).ConfigureAwait(false);
-                return;
-            }
-            catch (Exception)
-            {
-                return;
-            }
-            await WaitForInFlightFlashesAsync(slot).ConfigureAwait(false);
-            lock (slot)
-            {
-                if (flash != slot.Latest || slot.Sent != sentBefore) return;
-            }
-            if (!MatchesFlash(current, rule)) return;
-            try
-            {
-                if (await connection.SendIfAsync(body, () => IsRestoreValid(slot, flash, sentBefore), CancellationToken.None).ConfigureAwait(false))
-                    later?.Invoke(this, null);
-            }
-            catch (WledUnavailableException e)
-            {
-                if (connection.ClosedByConfigure)
-                    await FallbackHttpRestoreAsync(slot, flash, body, sentBefore).ConfigureAwait(false);
-                else
-                    later?.Invoke(this, e);
-            }
-            catch (Exception e)
-            {
-                later?.Invoke(this, e);
-            }
+            await RestoreIfStillFlashingAsync(connection, slot, flash, rule, body, sentBefore).ConfigureAwait(false);
         }
         finally
         {
@@ -323,22 +265,40 @@ public sealed class WledSink : IEventSink
         }
     }
 
-    async Task FallbackHttpRestoreAsync(Flashing slot, int flash, JsonObject body, int sentBefore)
+    /// <summary>The only way a restore goes out after the connection was lost or closed, over the kept connection
+    /// and over direct HTTP alike: it reads the controller first and sends only while this flash is still the one to
+    /// restore, no newer command went through and the controller still shows it (a restarted one does not). When
+    /// Configure closed the connection, the same steps run again over direct HTTP.</summary>
+    async Task RestoreIfStillFlashingAsync(IWledTransport via, Flashing slot, int flash, WledRule rule, JsonObject body, int sentBefore)
     {
-        if (http is null) return;
-        lock (slot)
-        {
-            if (flash != slot.Latest || slot.Sent != sentBefore) return;
-        }
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        // The kept connection has its own time limits; a direct request gets one here.
+        using var timeout = new CancellationTokenSource(via is WledConnection ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(5));
+        var reading = true;
         try
         {
-            await new WledHttpClient(http, device.Host).SendAsync(body, timeout.Token).ConfigureAwait(false);
+            await WaitForInFlightFlashesAsync(slot).ConfigureAwait(false);
+            if (!IsRestoreValid(slot, flash, sentBefore)) return;
+            var current = await via.ReadStateAsync(timeout.Token).ConfigureAwait(false);
+            await WaitForInFlightFlashesAsync(slot).ConfigureAwait(false);
+            if (!IsRestoreValid(slot, flash, sentBefore) || !MatchesFlash(current, rule)) return;
+            reading = false;
+            if (via is WledConnection connection)
+            {
+                if (!await connection.SendIfAsync(body, () => IsRestoreValid(slot, flash, sentBefore), timeout.Token).ConfigureAwait(false))
+                    return;
+            }
+            else await via.SendAsync(body, timeout.Token).ConfigureAwait(false);
             later?.Invoke(this, null);
+        }
+        catch (Exception) when (via is WledConnection { ClosedByConfigure: true })
+        {
+            if (http is not null)
+                await RestoreIfStillFlashingAsync(new WledHttpClient(http, device.Host), slot, flash, rule, body, sentBefore).ConfigureAwait(false);
         }
         catch (Exception e)
         {
-            later?.Invoke(this, e);
+            // A read that failed on the kept connection stays quiet: the connection has logged it already.
+            if (!reading || via is not WledConnection) later?.Invoke(this, e);
         }
     }
 
