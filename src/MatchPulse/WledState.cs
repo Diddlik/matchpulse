@@ -4,16 +4,17 @@ namespace MatchPulse;
 
 /// <summary>
 /// One segment of a WLED state with the values a flash has to restore: id, colours and effect.
-/// Colours keep every channel, including white on RGBW strips. A colour whose channels are not all numbers counts
-/// as missing colour data and stays out of <see cref="Colors"/>, so a restore never sends made-up zeros.
+/// Colours keep every channel, including white on RGBW strips. A colour entry whose channels are not all numbers
+/// counts as missing colour data and stays in <see cref="Colors"/> as null, so the remaining colours keep their
+/// slots (slot 0 is the primary colour) and a restore never moves a colour into another slot or sends made-up zeros.
 /// The record is immutable: the colour lists are copied on assignment, so later changes to a caller's lists are not visible.
 /// </summary>
 public sealed record WledSegment
 {
-    IReadOnlyList<IReadOnlyList<int>> _colors = [];
+    IReadOnlyList<IReadOnlyList<int>?> _colors = [];
 
     public int? Id { get; init; }
-    public IReadOnlyList<IReadOnlyList<int>> Colors
+    public IReadOnlyList<IReadOnlyList<int>?> Colors
     {
         get => _colors;
         init => _colors = [.. (value ?? []).Select(CopyColor)];
@@ -23,7 +24,7 @@ public sealed record WledSegment
     public int? Pal { get; init; }
 
     // Copied into an array, so a caller who keeps a mutable list cannot change the record afterwards.
-    static IReadOnlyList<int> CopyColor(IReadOnlyList<int> color) => [.. color];
+    static IReadOnlyList<int>? CopyColor(IReadOnlyList<int>? color) => color is null ? null : [.. color];
 }
 
 /// <summary>
@@ -77,7 +78,7 @@ public sealed record WledState
             On = ReadBool(state, "on"),
             Brightness = ReadInt(state, "bri"),
             Preset = ReadInt(state, "ps"),
-            Color = main is { Colors.Count: > 0 } ? main.Colors[0] : null,
+            Color = main?.Colors.FirstOrDefault(), // the primary colour is slot 0; an invalid one stays null instead of taking a later slot
             Effect = main?.Fx,
             Segments = segments,
             UpdatedAt = updatedAt,
@@ -91,13 +92,13 @@ public sealed record WledState
         o[key] is JsonValue jv && jv.TryGetValue(out int i) ? i : null;
 
     // A colour entry that is not an array, or whose channels are not all numbers, counts as missing colour data
-    // and stays out of the list, so a restore never sends zeros made up from invalid values.
-    static IReadOnlyList<IReadOnlyList<int>> ReadColors(JsonNode? col)
+    // and stays in the list as null, so valid colours keep their slots and a restore never sends zeros made up
+    // from invalid values or a colour in the wrong slot.
+    static IReadOnlyList<IReadOnlyList<int>?> ReadColors(JsonNode? col)
     {
         if (col is not JsonArray array) return [];
-        var colors = new List<IReadOnlyList<int>>();
-        foreach (var v in array)
-            if (ReadColor(v) is { } color) colors.Add(color);
+        var colors = new List<IReadOnlyList<int>?>(array.Count);
+        foreach (var v in array) colors.Add(ReadColor(v));
         return colors;
     }
 

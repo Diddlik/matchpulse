@@ -166,11 +166,14 @@ public sealed class WledSink : IEventSink
         return o;
     }
 
-    static JsonArray Colors(IReadOnlyList<IReadOnlyList<int>> colors)
+    // Keeps the slot of every colour: a colour saved as missing stays a JSON null, so the valid colours
+    // do not move into another slot on the controller.
+    static JsonArray Colors(IReadOnlyList<IReadOnlyList<int>?> colors)
     {
         var array = new JsonArray();
         foreach (var color in colors)
         {
+            if (color is null) { array.Add(null); continue; }
             var c = new JsonArray();
             foreach (var channel in color) c.Add(JsonValue.Create(channel));
             array.Add(c);

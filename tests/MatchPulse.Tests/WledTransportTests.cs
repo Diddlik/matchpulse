@@ -147,16 +147,40 @@ public sealed class WledTransportTests
     }
 
     [Fact]
-    public void State_drops_colours_with_wrongly_typed_channels_instead_of_making_zeros()
+    public void State_keeps_the_slot_of_invalid_colours_instead_of_making_zeros_or_shifting()
     {
-        // The first colour has a string channel, the second a null one: both count as missing colour data,
-        // only the valid RGBW colour survives, with every channel.
+        // The first colour has a string channel, the second a null one: both count as missing colour data and
+        // stay as null, so the valid RGBW colour keeps slot 2 with every channel instead of moving to slot 0.
         var state = WledState.Parse(JsonNode.Parse(
             """{"seg":[{"id":0,"col":[["r",2,3],[null,5,6],[10,20,30,255]]}]}"""), When);
 
         Assert.NotNull(state);
-        Assert.Equal([new[] { 10, 20, 30, 255 }], state!.Segments[0].Colors);
-        Assert.Equal(new[] { 10, 20, 30, 255 }, state.Color);
+        Assert.Equal(3, state!.Segments[0].Colors.Count);
+        Assert.Null(state.Segments[0].Colors[0]);
+        Assert.Null(state.Segments[0].Colors[1]);
+        Assert.Equal(new[] { 10, 20, 30, 255 }, state.Segments[0].Colors[2]);
+        // An invalid first entry must not hand out a later colour as the (wrong) primary colour.
+        Assert.Null(state.Color);
+    }
+
+    [Fact]
+    public async Task A_flash_restores_invalid_colour_slots_as_null_and_moves_nothing()
+    {
+        var saved = WledState.Parse(JsonNode.Parse(
+            """{"seg":[{"id":0,"col":[[null,2,3],[10,20,30,255]],"fx":9,"sx":128,"pal":0}]}"""), When);
+        var transport = new FakeTransport { State = saved };
+        var later = new List<Exception?>();
+        var sink = new WledSink(transport, $"http://fake-{Guid.NewGuid():N}/json", new WledDevice("d1", "Desk", "192.168.1.50",
+            [new WledRule("r1", "kill", "flash", "#00FF00", "strobe", 0.2)]), (_, e) => later.Add(e));
+
+        await sink.SendAsync(new GameEvent("kill", "m1", 2, When, new Dictionary<string, string>()), default);
+
+        for (var i = 0; i < 100 && later.Count == 0; i++) await Task.Delay(20);
+        Assert.Null(Assert.Single(later));
+        // The invalid colour stays a null in slot 0; the valid colour stays in slot 1, not in slot 0.
+        Assert.Equal(
+            """[{"id":0,"col":[null,[10,20,30,255]],"fx":9,"sx":128,"pal":0}]""",
+            transport.Sent.Last()["seg"]!.ToJsonString());
     }
 
     [Fact]
