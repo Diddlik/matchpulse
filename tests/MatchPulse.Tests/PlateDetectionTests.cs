@@ -126,6 +126,101 @@ public class PlateDetectionTests
         Assert.Empty(events); // the value is learned again, two to zero across the Match end is no change
     }
 
+    // The Player State: the plates and the health level of the same frame in one record, reported once per change
+    // and no Game Event. The snippets carry health bars of their own (plates-two and plates-one full, plates-zero at
+    // about 48 %), so these frames also change the health level; the health is covered in HealthDetectionTests.
+    [Fact]
+    public void The_first_plate_value_is_reported_once_as_a_state()
+    {
+        var (events, states) = EventsAndStates(Plates("plates-two.png", 10));
+
+        Assert.Empty(events);
+        var state = Assert.Single(states);
+        Assert.Equal(2, state.Plates);
+        Assert.False(state.Dead);
+    }
+
+    [Fact]
+    public void A_state_is_reported_once_per_change_of_the_plates()
+    {
+        var states = States(Plates("plates-two.png", 10), Plates("plates-one.png", 10), Plates("plates-zero.png", 10), Plates("plates-zero.png", 10));
+
+        Assert.Equal([2, 1, 0], states.Select(s => s.Plates));
+    }
+
+    [Fact]
+    public void A_gone_plate_bar_keeps_the_last_state()
+    {
+        var states = States(Plates("plates-two.png", 10), Blank(10), Plates("plates-two.png", 10));
+
+        Assert.Single(states);
+        Assert.Equal(2, states[0].Plates);
+    }
+
+    [Fact]
+    public void Plates_and_health_changing_together_are_one_state()
+    {
+        // plates-zero carries health at about 48 %: both readings of the same frame confirm together, one report.
+        var states = States(Plates("plates-two.png", 10), Plates("plates-zero.png", 10));
+
+        Assert.Equal([(2, "full"), (0, "middle")], states.Select(s => (s.Plates, s.Health)).ToList());
+    }
+
+    [Fact]
+    public void Death_keeps_the_state_dead_until_a_plate_is_read_again()
+    {
+        var states = States(Plates("plates-two.png", 10), Spectating("plates-two.png", 6), Blank(60), Plates("plates-zero.png", 10));
+
+        var dead = states[^2];
+        Assert.True(dead.Dead);
+        Assert.Null(dead.Plates);
+        var back = states[^1];
+        Assert.False(back.Dead);
+        Assert.Equal(0, back.Plates);
+        Assert.Equal(3, states.Count);
+    }
+
+    [Fact]
+    public void Multiplayer_reports_no_plate_state()
+    {
+        // No REDSEC warm-up here: the round itself starts the Match, and the plate bar shows while it runs.
+        var detector = new MatchDetector();
+        var states = new List<PlayerState>();
+        detector.StateChanged += states.Add;
+        var i = 0;
+        foreach (var image in Multiplayer(20).Concat(Plates("plates-two.png", 10)).Concat(Plates("plates-zero.png", 10)))
+            detector.Process(new Frame(Start.AddMilliseconds(i++ * 100), image));
+
+        Assert.Empty(states);
+    }
+
+    [Fact]
+    public void The_plate_state_is_not_taken_into_the_next_Match()
+    {
+        var detector = new MatchDetector();
+        var states = new List<PlayerState>();
+        detector.StateChanged += states.Add;
+        RunWith(detector, Plates("plates-two.png", 10));
+        detector.GameExited(Start.AddSeconds(1.1));
+        // The warm-up of RunWith starts the next Match, then plates-zero follows.
+        RunWith(detector, Blank(10), Plates("plates-zero.png", 10));
+
+        Assert.Equal([2, 0], states.Select(s => s.Plates));
+        Assert.NotEqual(states[0].MatchId, states[1].MatchId);
+    }
+
+    // The states of a sequence, next to its events, on a fresh detector whose Match the warm-up of RunWith starts.
+    static (List<GameEvent> Events, List<PlayerState> States) EventsAndStates(params Mat[][] segments) => EventsAndStates(new MatchDetector(), segments);
+
+    static (List<GameEvent> Events, List<PlayerState> States) EventsAndStates(MatchDetector detector, params Mat[][] segments)
+    {
+        var states = new List<PlayerState>();
+        detector.StateChanged += states.Add;
+        return (RunWith(detector, segments), states);
+    }
+
+    static List<PlayerState> States(params Mat[][] segments) => EventsAndStates(segments).States;
+
     [Fact]
     public void Plates_at_1920x1080_yield_the_same_events_as_at_2560x1440()
     {

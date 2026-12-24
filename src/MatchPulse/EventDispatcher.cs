@@ -11,14 +11,24 @@ public interface IEventSink
 /// <summary>
 /// Fans each Game Event out to all Event Sinks. Every sink has its own queue and worker, so a slow or
 /// failing sink never blocks detection or the other sinks; failures are logged. Events reach each sink in order.
+/// The Player's state (<see cref="IPlayerStateSink"/>) travels in the same queue and reaches those sinks in the order
+/// it was confirmed; the last state is kept for a sink that takes over during a Match.
 /// </summary>
 public sealed class EventDispatcher
 {
     readonly ILogger _log;
     readonly Lock _lock = new();
-    List<(Channel<GameEvent> Queue, Task Worker)> _sinks;
+    List<(Channel<Item> Queue, Task Worker, IEventSink Sink)> _sinks;
     readonly List<Task> _replaced = []; // workers of replaced sinks, still delivering their queues
     Task _obsDelivery = Task.CompletedTask;
+    PlayerState? _state; // the last state, for a sink that takes over during the Match; dropped with match_ended
+
+    /// <summary>One queue entry: a Game Event or the Player's state.</summary>
+    readonly record struct Item(GameEvent? GameEvent, PlayerState? State)
+    {
+        public static Item Of(GameEvent gameEvent) => new(gameEvent, null);
+        public static Item StateOf(PlayerState state) => new(null, state);
+    }
 
     /// <summary>After each delivery attempt: the sink and the failure, or null on success. Raised on the sink's worker.</summary>
     public event Action<IEventSink, Exception?>? Delivered;
@@ -33,9 +43,27 @@ public sealed class EventDispatcher
     {
         _log.LogInformation("Game Event {Json}", gameEvent.ToJson());
         lock (_lock)
-            foreach (var (queue, _) in _sinks)
-                if (!queue.Writer.TryWrite(gameEvent))
+        {
+            // The Match the state belongs to is over: a sink that takes over later gets no old state.
+            if (gameEvent.Type == "match_ended") _state = null;
+            foreach (var (queue, _, _) in _sinks)
+                if (!queue.Writer.TryWrite(Item.Of(gameEvent)))
                     _log.LogWarning("Game Event {Type} #{Sequence} dropped: the Event Dispatcher is complete", gameEvent.Type, gameEvent.Sequence);
+        }
+    }
+
+    /// <summary>Sends the Player's state to every sink implementing <see cref="IPlayerStateSink"/> and keeps it for the
+    /// sinks from now on. Sinks without that interface never see it.</summary>
+    internal void DispatchState(PlayerState state)
+    {
+        lock (_lock)
+        {
+            _state = state;
+            _log.LogInformation("Player State: {Plates} plates, {Health} health, dead {Dead}", state.Plates?.ToString() ?? "unknown", state.Health ?? "unknown", state.Dead);
+            foreach (var (queue, _, sink) in _sinks)
+                if (sink is IPlayerStateSink && !queue.Writer.TryWrite(Item.StateOf(state)))
+                    _log.LogWarning("Player State dropped: the Event Dispatcher is complete");
+        }
     }
 
     /// <summary>Sends later Game Events to <paramref name="sinks"/>; events already queued still reach the old sinks.</summary>
@@ -44,12 +72,16 @@ public sealed class EventDispatcher
         lock (_lock)
         {
             var started = Start(sinks);
-            foreach (var (queue, worker) in _sinks)
+            foreach (var (queue, worker, _) in _sinks)
             {
                 queue.Writer.TryComplete();
                 _replaced.Add(worker);
             }
             _sinks = started;
+            // A sink that takes over during a Match is told the current state first, before any later event.
+            if (_state is { } state)
+                foreach (var (queue, _, sink) in _sinks)
+                    if (sink is IPlayerStateSink) queue.Writer.TryWrite(Item.StateOf(state));
         }
     }
 
@@ -58,18 +90,18 @@ public sealed class EventDispatcher
     {
         lock (_lock)
         {
-            foreach (var (queue, _) in _sinks) queue.Writer.TryComplete();
+            foreach (var (queue, _, _) in _sinks) queue.Writer.TryComplete();
             return Task.WhenAll([.. _replaced, .. _sinks.Select(s => s.Worker)]);
         }
     }
 
-    List<(Channel<GameEvent> Queue, Task Worker)> Start(IEnumerable<IEventSink> sinks)
+    List<(Channel<Item>, Task, IEventSink)> Start(IEnumerable<IEventSink> sinks)
     {
         List<Task> obsDeliveries = [];
-        List<(Channel<GameEvent>, Task)> workers = [];
+        List<(Channel<Item>, Task, IEventSink)> workers = [];
         foreach (var sink in sinks)
         {
-            var queue = Channel.CreateUnbounded<GameEvent>(new UnboundedChannelOptions { SingleReader = true });
+            var queue = Channel.CreateUnbounded<Item>(new UnboundedChannelOptions { SingleReader = true });
             // An old OBS queue may still contain the end of the Match the new queue is about to replace.
             var previous = sink is ObsSink ? _obsDelivery : Task.CompletedTask;
             var delivery = Task.Run(async () =>
@@ -78,16 +110,29 @@ public sealed class EventDispatcher
                 await DeliverAsync(sink, queue.Reader);
             });
             if (sink is ObsSink) obsDeliveries.Add(delivery);
-            workers.Add((queue, DisposeAfterDeliveryAsync(sink, delivery)));
+            workers.Add((queue, DisposeAfterDeliveryAsync(sink, delivery), sink));
         }
         if (obsDeliveries.Count > 0) _obsDelivery = Task.WhenAll(obsDeliveries);
         return workers;
     }
 
-    async Task DeliverAsync(IEventSink sink, ChannelReader<GameEvent> events)
+    async Task DeliverAsync(IEventSink sink, ChannelReader<Item> items)
     {
-        await foreach (var gameEvent in events.ReadAllAsync())
+        var stateSink = sink as IPlayerStateSink;
+        await foreach (var item in items.ReadAllAsync())
         {
+            if (item.State is { } state)
+            {
+                // Only a failure reaches Delivered: a successful state must not hide an earlier failed event.
+                try { await stateSink!.SendStateAsync(state, CancellationToken.None); }
+                catch (Exception e)
+                {
+                    _log.LogWarning(e, "Event Sink {Sink} failed for the Player State", sink);
+                    Delivered?.Invoke(sink, e);
+                }
+                continue;
+            }
+            var gameEvent = item.GameEvent!;
             try
             {
                 await sink.SendAsync(gameEvent, CancellationToken.None);

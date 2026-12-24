@@ -66,7 +66,7 @@ static class Program
         var dispatcher = new EventDispatcher(Sinks(config, http), log);
         using var stop = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
-        GameWatcher.Run(() => config, dispatcher.Dispatch, log, stop.Token);
+        GameWatcher.Run(() => config, dispatcher.Dispatch, log, stop.Token, playerState: dispatcher.DispatchState);
         dispatcher.CompleteAsync().GetAwaiter().GetResult();
         return 0;
     }
@@ -77,6 +77,7 @@ static class Program
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
         var dispatcher = new EventDispatcher(Sinks(config, http), log);
         var detector = new MatchDetector(log, hudLostAfter: TimeSpan.FromSeconds(config.HudLostAfterSeconds), gameLanguage: config.GameLanguage, killMarkerColor: config.KillMarkerColor);
+        detector.StateChanged += dispatcher.DispatchState;
 
         using var snapshots = config.Diagnostics ? new DiagnosticSnapshots(DiagnosticSnapshots.DefaultFolder, log) : null;
         if (snapshots is not null) detector.Unconfirmed += snapshots.Write;

@@ -262,6 +262,116 @@ public class HealthDetectionTests
         Assert.Equal("48", events[1].Data["health"]);
     }
 
+    // The Player State: what the light sinks and the OBS plugin show next to the Game Events. It is reported once per
+    // change and is no Game Event, so these tests run the same frames as the ones above and watch the states.
+    [Fact]
+    public void The_first_health_value_is_reported_once_as_a_state()
+    {
+        var (events, states) = EventsAndStates(Health(100, 10));
+
+        Assert.Empty(events); // no Game Event: the JSON contract stays
+        var state = Assert.Single(states);
+        Assert.Equal(0, state.Plates);
+        Assert.Equal("full", state.Health);
+        Assert.False(state.Dead);
+    }
+
+    [Fact]
+    public void A_state_is_reported_once_per_change_of_the_health_level()
+    {
+        // The same level again reports nothing, and a level that only flickers below K checks is not learned.
+        var states = States(Health(100, 10), Health(100, 10), Health(50, 10), Health(50, 10), Health(10, 10));
+
+        Assert.Equal(["full", "middle", "critical"], states.Select(s => s.Health));
+    }
+
+    [Fact]
+    public void A_gone_health_bar_keeps_the_last_state()
+    {
+        var states = States(Health(100, 10), Blank(10), Health(50, 10));
+
+        Assert.Equal(["full", "middle"], states.Select(s => s.Health));
+    }
+
+    [Fact]
+    public void The_spectate_label_keeps_the_last_state_until_the_death_is_confirmed()
+    {
+        // The label pauses the counts from its first check on, while the death needs Spectating.K checks: the last
+        // state stands and nothing new is reported for the Squad members' health.
+        var states = States(Health(100, 10), Spectating(50, 2));
+
+        Assert.Equal(["full"], states.Select(s => s.Health));
+    }
+
+    [Fact]
+    public void Death_reports_a_dead_state_until_a_value_is_read_again()
+    {
+        // The death is confirmed while the label still shows (Spectating.K checks in, three more to follow): the dead
+        // state arrives there, before a single frame without the label.
+        var confirmed = States(Health(100, 10), Spectating(100, 6));
+        Assert.Equal(2, confirmed.Count);
+        var dead = confirmed[^1];
+        Assert.True(dead.Dead);
+        Assert.Null(dead.Plates);
+        Assert.Null(dead.Health);
+
+        // The bar back at 2 %: too little green for the plate bar's visibility check, so only the health is read.
+        var states = States(Health(100, 10), Spectating(100, 6), Blank(60), Health(2, 10));
+
+        // The death: both values unknown, reported once.
+        var deadAll = states[^2];
+        Assert.True(deadAll.Dead);
+        Assert.Null(deadAll.Plates);
+        Assert.Null(deadAll.Health);
+        // Dead stays through the blank frames, well past DeathRearm (5 s), and ends with the first level learned
+        // again; the plates stay unknown until one is read, they are not taken from before the death.
+        var back = states[^1];
+        Assert.False(back.Dead);
+        Assert.Equal("critical", back.Health);
+        Assert.Null(back.Plates);
+        Assert.Equal(3, states.Count);
+    }
+
+    [Fact]
+    public void Multiplayer_reports_no_state()
+    {
+        var detector = new MatchDetector();
+        var states = new List<PlayerState>();
+        detector.StateChanged += states.Add;
+        var i = 0;
+        foreach (var image in Multiplayer(20).Concat(Health(100, 10)).Concat(Health(10, 10)))
+            detector.Process(new Frame(Start.AddMilliseconds(i++ * 100), image));
+
+        Assert.Empty(states); // the round started, its health never does
+    }
+
+    [Fact]
+    public void The_state_is_not_taken_into_the_next_Match()
+    {
+        var detector = new MatchDetector();
+        var states = new List<PlayerState>();
+        detector.StateChanged += states.Add;
+        RunWith(detector, Health(100, 10));
+        detector.GameExited(Start.AddSeconds(1.1));
+        // The warm-up of RunWith starts the next Match, then a low bar follows.
+        RunWith(detector, Blank(10), Health(10, 10));
+
+        Assert.Equal(["full", "critical"], states.Select(s => s.Health));
+        Assert.NotEqual(states[0].MatchId, states[1].MatchId); // the new Match reports its own value, not the old one
+    }
+
+    // The states of a sequence, next to its events, on a fresh detector whose Match the warm-up of RunWith starts.
+    static (List<GameEvent> Events, List<PlayerState> States) EventsAndStates(params Mat[][] segments) => EventsAndStates(new MatchDetector(), segments);
+
+    static (List<GameEvent> Events, List<PlayerState> States) EventsAndStates(MatchDetector detector, params Mat[][] segments)
+    {
+        var states = new List<PlayerState>();
+        detector.StateChanged += states.Add;
+        return (RunWith(detector, segments), states);
+    }
+
+    static List<PlayerState> States(params Mat[][] segments) => EventsAndStates(segments).States;
+
     static List<GameEvent> Run(params Mat[][] segments) => RunWith(new MatchDetector(), segments);
 
     static List<GameEvent> RunWith(MatchDetector detector, params Mat[][] segments)

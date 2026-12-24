@@ -34,8 +34,10 @@ public static class GameWatcher
     /// With <see cref="Config.AutoSwitchToObsCamera"/>, <paramref name="autoSwitchToObs"/> is called when the Windows capture brought
     /// no picture twice in a row, with no picture that was there in between, and the OBS Virtual Camera is installed: the source then
     /// changes to <c>obsVirtualCamera</c> without a restart.
-    public static void Run(Func<Config> config, Action<GameEvent> dispatch, ILogger log, CancellationToken stop, Action<bool>? gameRunning = null, Action<GameEvent, string>? killPicture = null,
-        Action<IReadOnlyList<string>>? newMatchNames = null, LivePreview? preview = null, Action<string, string>? capture = null, Action? autoSwitchToObs = null, Action<bool>? obsNoPictureNotice = null)
+    /// <paramref name="playerState"/> gets the Player's REDSEC state (plates, health, dead) each time it changes; it is not a Game Event.
+    internal static void Run(Func<Config> config, Action<GameEvent> dispatch, ILogger log, CancellationToken stop, Action<bool>? gameRunning = null, Action<GameEvent, string>? killPicture = null,
+        Action<IReadOnlyList<string>>? newMatchNames = null, LivePreview? preview = null, Action<string, string>? capture = null, Action? autoSwitchToObs = null, Action<bool>? obsNoPictureNotice = null,
+        Action<PlayerState>? playerState = null)
     {
         log.LogInformation("Waiting for bf6.exe");
         while (!stop.IsCancellationRequested)
@@ -54,6 +56,7 @@ public static class GameWatcher
             log.LogInformation("bf6.exe started on monitor {Monitor}: watching at {Checks} checks/s", monitor, checksPerSecond);
             gameRunning?.Invoke(true);
             var detector = new MatchDetector(log, hudLostAfter: TimeSpan.FromSeconds(settings.HudLostAfterSeconds), gameLanguage: settings.GameLanguage, killMarkerColor: settings.KillMarkerColor);
+            if (playerState is not null) detector.StateChanged += playerState;
             using var snapshots = diagnosticsFolder is null ? null : new DiagnosticSnapshots(diagnosticsFolder, log);
             if (snapshots is not null)
             {
