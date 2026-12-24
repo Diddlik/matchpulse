@@ -73,7 +73,7 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `sinks` | Liste der Ziele | nach jedem Senden (Erfolg/Fehler) |
 | `pluginStatus` | `{ id, status }` | Verbindungsänderung eines Plugins |
 | `plugin` | ein Plugin wie gespeichert; bei WLED und Hue zusätzlich `error` (Text) | OBS: nach jedem `savePlugin`; WLED und Hue: nur wenn das Speichern abgelehnt wurde |
-| `wledConnection` | `{ devices: { <id>: { connection, protocol, lastContactAt, presets?, testProtocol? } } }` | Live-Verbindungsdaten von WLED ohne Toast und ohne Neuaufbau (`connection`: `connecting`, `websocket`, `http`, `reconnecting`, `disconnected` oder `null`; `protocol`: `websocket`, `http` oder `null`; `presets` nur bei Änderung; `testProtocol` nach Test und als `null` beim Zurücksetzen nach Adresswechsel) |
+| `wledConnection` | `{ devices: { <id>: { connection, protocol, lastContactAt, presets?, testProtocol? } } }` | Live-Verbindungsdaten von WLED ohne Toast und ohne Neuaufbau (`connection`: `connecting`, `websocket`, `http`, `reconnecting`, `disconnected` oder `null`; `protocol`: `websocket`, `http` oder `null`; `presets` nur bei Änderung; `testProtocol` nach Test und als `null` beim Zurücksetzen nach Adresswechsel: Der Host setzt es nur bei einer tatsächlich anderen Adresse zurück, nicht bei einer anderen Schreibweise wie `http://wled.local/` statt `wled.local`; die UI löscht den Wert nicht selbst) |
 | `settings` | Einstellungen | wenn sie sich außerhalb der UI ändern |
 | `diagnostics` | Liste der Fälle | neuer Fall, Ordner geleert |
 | `hostProblems` | `["capture_failed", "no_picture", "mpo_on", "mpo_restart", "config_invalid"]` | wenn sich Probleme ändern |

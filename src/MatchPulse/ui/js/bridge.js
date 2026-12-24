@@ -30,6 +30,9 @@
   const later = (fn, ms) => setTimeout(fn, ms || 250);
   const log = (level, message) => emitCopy({ type: 'log', payload: [{ at: nowIso(), level, message }] });
 
+  // The same address rule as WledHttpClient.BaseUrl in the host: scheme, path and upper/lower case do not count.
+  const wledAddress = (host) => (host || '').trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+
   const handlers = {
     ready: () => later(() => emitCopy({ type: 'snapshot', payload: JSON.parse(JSON.stringify(db)) }), 0),
     saveSettings: (s) => { db.settings = Object.assign({}, db.settings, s); log('INFO', 'Settings saved'); },
@@ -77,6 +80,18 @@
       db.plugins = db.plugins.map((x) => (x.id === p.id ? (was ? handlers.mergePlugin(was, patch) : patch) : x));
       const now = db.plugins.find((x) => x.id === p.id);
       if (p.id === 'obs' && now && now.config.highlightReel && !(was && was.config.highlightReel)) handlers.checkFfmpeg();
+      if (p.id === 'wled' && was && now) handlers.resetWledTests(was, now);
+    },
+    // Like the host: only a really different address drops the test result; another spelling of the same one sends nothing.
+    resetWledTests: (was, now) => {
+      const devices = {};
+      (now.devices || []).forEach((d) => {
+        const old = (was.devices || []).find((x) => x.id === d.id);
+        if (!old || wledAddress(old.host) === wledAddress(d.host)) return;
+        d.testProtocol = null;
+        devices[d.id] = { connection: d.connection || null, protocol: d.protocol || null, lastContactAt: d.lastContactAt || null, testProtocol: null };
+      });
+      if (Object.keys(devices).length) emitCopy({ type: 'wledConnection', payload: { devices } });
     },
     // Demo: ffmpeg is missing until "Install ffmpeg" was clicked.
     checkFfmpeg: () => later(() => emitCopy({ type: 'ffmpeg', payload: { found: !!db.ffmpegFound, winget: true, installing: !!db.ffInstalling, error: null } })),
@@ -89,7 +104,7 @@
     testPlugin: ({ id, device }) => {
       const startPlug = db.plugins.find((x) => x.id === id);
       const pendingWled = id === 'wled' && startPlug
-        ? (startPlug.devices || []).filter((d) => !device || d.id === device).map((d) => ({ id: d.id, host: (d.host || '').trim() }))
+        ? (startPlug.devices || []).filter((d) => !device || d.id === device).map((d) => ({ id: d.id, host: wledAddress(d.host) }))
         : null;
       later(() => {
       const p = db.plugins.find((x) => x.id === id); if (!p) return;
@@ -100,7 +115,7 @@
         let anySent = false;
         (pendingWled || []).forEach(({ id: devId, host: testedHost }) => {
           const d = (p.devices || []).find((x) => x.id === devId);
-          if (!d || (d.host || '').trim() !== testedHost) return;
+          if (!d || wledAddress(d.host) !== testedHost) return;
           anySent = true;
           const ok = !!testedHost;
           const proto = !ok ? null : (d.protocol || 'websocket');
