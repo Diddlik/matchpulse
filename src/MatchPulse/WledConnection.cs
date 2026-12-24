@@ -124,6 +124,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     long _stateVersion;                // counts state messages seen over the WebSocket
     DateTimeOffset? _lastContactAt;    // last time any data or HTTP response arrived from the controller
     bool _errorLogged;                 // while the controller is not reachable, one warning is enough
+    bool _probeTimeoutLogged;          // the same for a timed out HTTP probe, which mostly follows a logged WebSocket failure
     int _connectionLossGeneration;     // incremented each time the state transitions to Disconnected or Reconnecting
     bool _disposed;
     volatile bool _closedByConfigure;
@@ -459,7 +460,14 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     /// a new problem must not stay silent behind an old one).</summary>
     void ClearFailure()
     {
-        lock (_gateLock) _errorLogged = false;
+        lock (_gateLock) ResetLoggedFailures();
+    }
+
+    /// <summary>Must be called under <see cref="_gateLock"/>.</summary>
+    void ResetLoggedFailures()
+    {
+        _errorLogged = false;
+        _probeTimeoutLogged = false;
     }
 
     /// <summary>Sends one command over the current socket; returns (false, null) when there is none or the send fails.</summary>
@@ -568,7 +576,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                     var previous = _state;
                     _state = nextState;
                     if (nextState == WledConnectionState.Disconnected) _connectionLossGeneration++;
-                    if (nextState == WledConnectionState.ConnectedHttp) _errorLogged = false;
+                    if (nextState == WledConnectionState.ConnectedHttp) ResetLoggedFailures();
                     stateChanged = true;
                     _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, previous, nextState);
                 }
@@ -798,6 +806,9 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         }
     }
 
+    /// <summary>Asks <c>GET /json/info</c> whether the HTTP API answers, for at most
+    /// <see cref="WledConnectionOptions.ResponseTimeout"/>. A timeout is logged once per outage; other errors only
+    /// decide the state, because the WebSocket failure before the probe already reported the connection error.</summary>
     async Task<bool> ProbeAsync()
     {
         try
@@ -808,7 +819,25 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             RecordContact();
             return true;
         }
-        catch (Exception) { return false; } // the probe only decides the state; its error is not the connection error
+        catch (OperationCanceledException e) when (!_stopping.IsCancellationRequested)
+        {
+            LogProbeTimeout(e);
+            return false;
+        }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>Logs a timed out HTTP probe once per outage. It has its own flag, because the WebSocket failure
+    /// before the probe has mostly set <see cref="_errorLogged"/> already.</summary>
+    void LogProbeTimeout(OperationCanceledException error)
+    {
+        var timeout = new TimeoutException($"Probing WLED {_host} over HTTP (GET /json/info) timed out after {_options.ResponseTimeout.TotalMilliseconds:0} ms.", error);
+        lock (_gateLock)
+        {
+            if (_disposed || _probeTimeoutLogged) return;
+            _probeTimeoutLogged = true;
+            _log.LogWarning(timeout, "WLED {Host}: {Message}", _host, timeout.Message);
+        }
     }
 
     /// <summary>True when an exception came from an actual HTTP response sent by the controller (error status,
@@ -838,7 +867,7 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
             _state = next;
             if (next is WledConnectionState.Disconnected or WledConnectionState.Reconnecting) _connectionLossGeneration++;
             if (next is WledConnectionState.ConnectedWebSocket or WledConnectionState.ConnectedHttp)
-                _errorLogged = false;
+                ResetLoggedFailures();
             changed = true;
             _log.LogInformation("WLED {Host}: {Previous} -> {Current}", _host, previous, next);
         }
@@ -847,7 +876,8 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     }
 
     /// <summary>Logs a failure; while the controller is not reachable one warning is enough, whatever text the
-    /// failures carry (they alternate between timeouts and socket errors). After a connection comes back or a
+    /// failures carry (they alternate between timeouts and socket errors). Only a timed out HTTP probe adds one warning of its own
+    /// (<see cref="LogProbeTimeout"/>). After a connection comes back or a
     /// command or read succeeds (<see cref="ClearFailure"/>) the next failure is logged again.</summary>
     void LogFailure(Exception error)
     {

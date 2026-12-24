@@ -581,6 +581,99 @@ public sealed class WledConnectionTests
         Assert.Equal(2, warningsSecondOutage);
     }
 
+    /// <summary>Holds every <c>GET /json/info</c> of the fake open from now on; returns how many arrived since.</summary>
+    static Func<int> HoldProbes(FakeWled fake)
+    {
+        var probes = 0;
+        fake.OnInfoRequest = () =>
+        {
+            Interlocked.Increment(ref probes);
+            return Task.Delay(Timeout.Infinite);
+        };
+        return () => Volatile.Read(ref probes);
+    }
+
+    static List<string> Warnings(LogCollector log)
+    {
+        lock (log.Lines) return [.. log.Lines.Where(l => l.Level == LogLevel.Warning).Select(l => l.Message)];
+    }
+
+    static bool IsProbeTimeout(string message) => message.Contains("/json/info") && message.Contains("timed out");
+
+    [Fact]
+    public async Task A_timed_out_HTTP_probe_is_logged_once_next_to_the_WebSocket_failure()
+    {
+        using var fake = new FakeWled { WebSocketEnabled = false };
+        var probes = HoldProbes(fake);
+        using var http = new HttpClient();
+        var log = new LogCollector();
+        await using var connection = new WledConnection(http, fake.Host, log, Fast());
+
+        await Until(() => probes() >= 3); // the third probe started, so two have timed out
+        Assert.Equal(WledConnectionState.Disconnected, connection.State);
+
+        var warnings = Warnings(log);
+        Assert.Equal(2, warnings.Count);
+        Assert.False(IsProbeTimeout(warnings[0])); // the refused WebSocket came first and did not hide the timeout
+        Assert.True(IsProbeTimeout(warnings[1]));
+        Assert.Contains(fake.Host, warnings[1]);
+        Assert.Contains("300 ms", warnings[1]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_probe_timeout_is_logged_again_after_the_connection_recovered(bool overWebSocket)
+    {
+        using var fake = new FakeWled { WebSocketEnabled = false };
+        var probes = HoldProbes(fake);
+        using var http = new HttpClient();
+        var log = new LogCollector();
+        await using var connection = new WledConnection(http, fake.Host, log, Fast());
+        await Until(() => probes() >= 3);
+        Assert.Single(Warnings(log), IsProbeTimeout);
+
+        if (overWebSocket) fake.WebSocketEnabled = true;
+        else fake.OnInfoRequest = null;
+        var recovered = overWebSocket ? WledConnectionState.ConnectedWebSocket : WledConnectionState.ConnectedHttp;
+        await Until(() => connection.State == recovered);
+
+        // The second outage logs its first timeout and suppresses the repeated one again.
+        probes = HoldProbes(fake);
+        fake.WebSocketEnabled = false;
+        fake.DropConnections();
+        await Until(() => probes() >= 3);
+        Assert.Equal(2, Warnings(log).Count(IsProbeTimeout));
+    }
+
+    [Fact]
+    public async Task Dispose_during_a_probe_logs_no_timeout()
+    {
+        using var fake = new FakeWled { WebSocketEnabled = false };
+        var probes = HoldProbes(fake);
+        using var http = new HttpClient();
+        var log = new LogCollector();
+        await using var connection = new WledConnection(http, fake.Host, log,
+            Fast() with { ResponseTimeout = TimeSpan.FromMinutes(5) });
+        await Until(() => probes() == 1); // the probe is open and far from its limit
+
+        await DisposeWithLimit(connection);
+        Assert.DoesNotContain(Warnings(log), IsProbeTimeout);
+    }
+
+    [Fact]
+    public async Task An_error_status_of_the_probe_adds_no_warning()
+    {
+        using var fake = new FakeWled { WebSocketEnabled = false, InfoStatus = System.Net.HttpStatusCode.InternalServerError };
+        using var http = new HttpClient();
+        var log = new LogCollector();
+        await using var connection = new WledConnection(http, fake.Host, log, Fast());
+
+        await Until(() => fake.WsAttempts >= 3);
+        Assert.Equal(WledConnectionState.Disconnected, connection.State);
+        Assert.DoesNotContain("/json/info", Assert.Single(Warnings(log))); // only the refused WebSocket
+    }
+
     // ---------- the manager of the kept connections ----------
 
     static WledSettings Settings(params (string Host, bool Enabled)[] devices) =>
