@@ -163,17 +163,28 @@ Match-Notiz (`id: "matchnote"`, nach dem Stream-Overlay): `config: { monitor: "a
 
 WLED-Geräte (`id: "wled"`, Liste `devices`) und Hue-Bridges (`id: "hue"`, Liste `devices`) tragen neben den Regeln ein
 `steady`:
-`{ "mode": "off | spectrum | health", "spectrum": [9 Farben], "health": [3 Farben], "deadColor": "#FFFFFF", "deadBrightness": 40 }`.
+`{ "mode": "off | spectrum | health | sectors", "spectrum": [9 Farben], "health": [3 Farben], "plateColor": "#A020F0", "deadColor": "#FFFFFF", "deadBrightness": 40, "sectors": [] }`.
 `off` (Standard, auch was eine Config ohne `steady` hat) zeigt nichts. `spectrum` wählt die Farbe nach Gesundheit und
 Panzerplatten (`spectrum` in der Reihenfolge full/0 Platten, full/1, full/2, middle/0, …, critical/2), `health` nur nach
-der Gesundheit (`health` in der Reihenfolge full, middle, critical). Alle Farben sind `#RRGGBB`, `deadBrightness` liegt
-zwischen 1 und 255. Das Dauerlicht gilt ab `match_started` eines REDSEC-Matches bis zu seinem Ende; die Regeln blenden
-darüber weiter und holen die Farbe danach zurück. Fehlende Felder behalten diese Standardwerte.
+der Gesundheit (`health` in der Reihenfolge full, middle, critical) und `sectors` zeigt Gesundheit und Platten auf
+eigenen Bereichen (siehe unten). Alle Farben sind `#RRGGBB`, `deadBrightness` liegt zwischen 1 und 255. Das Dauerlicht
+gilt ab `match_started` eines REDSEC-Matches bis zu seinem Ende; die Regeln blenden darüber weiter und holen die Farbe
+danach zurück. Fehlende Felder behalten diese Standardwerte.
+
+Im Modus `sectors` liegt die Anzeige auf `sectors`: `[ { "id": "health", "role": "health | plate1 | plate2", "from": 1, "to": 30, "lights": ["1"] } ]`.
+Die Rolle sagt, was der Bereich zeigt (`health` die Farbe der Gesundheit, `plate1` ab einer Platte und `plate2` ab zwei
+Platten die `plateColor`, bei Tod überall die `deadColor`); unbekannt oder nicht erreicht ist der Bereich dunkel. Auf WLED
+ist `from`/`to` der LED-Bereich (1-basiert, beide eingeschlossen, ohne Überlappung), auf Hue sind `lights` die
+Lampen-Ids (je Lampe höchstens ein Bereich, mindestens eine Lampe pro Bereich). Der Modus braucht mindestens einen
+Bereich. Regeln tragen ein `target`: die Id eines Bereichs, auf dem der Flash im Modus `sectors` läuft; leer lässt ihn
+auf dem ganzen Gerät bzw. im Raum der Regel laufen. Nach dem Match hat WLED seine ursprünglichen Segmente wieder
+(Grenzen, Farben, Effekte), Hue seine ursprünglichen Lampenzustände.
 
 Eine Hue-Bridge trägt zusätzlich `steadyGroup`: die Nummer des Raums oder der Zone, in der das Dauerlicht gezeigt wird,
-`"0"` (Standard) für alle Lampen. Die Nummer steht in der `rooms`-Liste der Bridge. Der App-Key einer Bridge wird dem
-Fenster nie gesendet (`paired` zeigt nur, ob eine Bridge gekoppelt ist) und bleibt beim Speichern erhalten, solange die
-Adresse gleich bleibt.
+`"0"` (Standard) für alle Lampen; im Modus `sectors` wird sie nicht verwendet. Die Nummer steht in der `rooms`-Liste der
+Bridge. Der App-Key einer Bridge wird dem Fenster nie gesendet (`paired` zeigt nur, ob eine Bridge gekoppelt ist) und
+bleibt beim Speichern erhalten, solange die Adresse gleich bleibt. Der Zustand einer Bridge enthält neben `rooms` und
+`scenes` auch `lights` (Id und Name jeder Lampe); alle drei Listen kommen mit dem Test-Knopf.
 
 Plugin-Aktionen: OBS `start_recording`, `stop_recording`, `save_replay`, `switch_scene` (`param` = Name der Szene). Audio `duck` (senkt die Programme auf ihre `volume` in Prozent), `restore`.
 

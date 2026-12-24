@@ -33,9 +33,10 @@ public sealed record WledDevice(string Id, string Name, string Host, IReadOnlyLi
 
 /// <summary>When <see cref="Event"/> happens: <c>flash</c> shows <see cref="Color"/> with <see cref="Effect"/> for
 /// <see cref="DurationSeconds"/> and then restores the lights; <c>preset</c> loads <see cref="Preset"/>; <c>color</c> sets
-/// <see cref="Color"/> for good; <c>on</c> / <c>off</c> switch the lights.</summary>
+/// <see cref="Color"/> for good; <c>on</c> / <c>off</c> switch the lights. <see cref="Target"/> (a steady light sector's
+/// id) narrows a flash to that sector while the steady light runs in its <c>sectors</c> mode; empty flashes the whole device.</summary>
 public sealed record WledRule(string Id, string Event, string Action, string Color = "#FF0000", string Effect = "blink",
-    double DurationSeconds = 1.5, int Preset = 1);
+    double DurationSeconds = 1.5, int Preset = 1, string Target = "");
 
 /// <summary>
 /// Sends the matching WLED rules for each Game Event. A flash saves the current state first and restores it afterwards,
@@ -63,6 +64,20 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         public bool FlashRunning;                      // a flash is on screen; a Player state is only remembered then
         public (string Color, int Brightness)? Steady; // the colour the steady light showed last
         public int Flash;                              // which flash may still restore
+        // The sectors mode: the sector layout written on the controller and the Player state it shows.
+        public AreaClaims Claims = new();                          // which segments a running sector flash holds
+        public string Layout = "";                                 // the signature of the layout written
+        public List<(int Id, SteadySector? Sector)> LayoutSegs = []; // the segments of that layout
+        public readonly HashSet<int> MatchSegs = [];               // every segment id a layout of this Match may have left on the
+                                                                   // controller, also one whose POST failed; the Match's end removes them all
+        public PlayerState? Player;                                // the state the layout shows
+        public SteadyLightSettings? Settings;                      // the steady settings that are current now, so a flash
+                                                                   // still running ends with the colours set by then, not those of the sink it started in
+        // The temporary segments of the sector flashes outside a Match, with the owning flash key and the LEDs each
+        // covers (0-based, stop exclusive). Single source of truth for preview ownership: the owner is a counter, not
+        // the segment's id, so a later flash may reuse an id an earlier one gave up without being deleted by it.
+        public readonly Dictionary<int, (string Owner, int From, int Stop)> TempSegs = [];
+        public int TempSeq;
     }
 
     public WledDevice Device => device;
@@ -95,6 +110,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
 
     async Task ShowAsync(PlayerState player, CancellationToken cancellationToken)
     {
+        if (device.Steady.Mode == "sectors") { await ShowSectorsAsync(player, cancellationToken); return; }
         var steady = device.Steady.Show(player);
         if (steady is not { } colour) return;
         var (color, brightness) = colour;
@@ -123,8 +139,118 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         {
             slot.MatchActive = true;
             slot.Steady = null; // nothing is known yet: the lights stay as they are until the first colour
-            await SaveAsync(slot, cancellationToken); // throws when the lights cannot be read; the Match runs on
+            if (device.Steady.Mode == "sectors")
+            {
+                // The whole state is saved, the sector layout is written over it; without this save the lights of
+                // before the Match cannot come back. A temporary segment of a flash still running is not part of it.
+                slot.Settings = device.Steady;
+                await SaveFullAsync(slot, cancellationToken);
+                await EnsureLayoutAsync(slot, cancellationToken); // throws when the range or the segment count does not fit
+            }
+            else await SaveAsync(slot, cancellationToken); // throws when the lights cannot be read; the Match runs on
         });
+    }
+
+    /// <summary>The sector steady light: every segment shows the colour of its sector for the Player's state, the LEDs
+    /// outside a sector stay dark, and the segments a sector flash still holds are left to it — they get this state when
+    /// the flash ends. A state that changes the sectors rebuilds the layout without saving again.</summary>
+    async Task ShowSectorsAsync(PlayerState player, CancellationToken cancellationToken)
+    {
+        var slot = Controllers.GetOrAdd(Url, _ => new());
+        await WithGateAsync(slot, cancellationToken, async () =>
+        {
+            await SaveFullAsync(slot, cancellationToken);
+            slot.MatchActive = true;
+            slot.Player = player;
+            slot.Settings = device.Steady;
+            await EnsureLayoutAsync(slot, cancellationToken);
+            await SendSteadyAsync(slot, cancellationToken);
+        });
+    }
+
+    /// <summary>Saves the whole state before the Match for the sector layout, once; a save that failed is read again
+    /// with the next state or the start of the Match, before anything is written. The temporary segments of a flash
+    /// that runs outside the Match are not part of the save.</summary>
+    async Task SaveFullAsync(ControllerState slot, CancellationToken cancellationToken)
+    {
+        if (slot.Saved is not null) return;
+        var state = await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken);
+        if (state?["seg"] is JsonArray segs)
+            state["seg"] = new JsonArray([.. segs.Where(s => (int?)s?["id"] is not { } id || !slot.TempSegs.ContainsKey(id)).Select(s => s!.DeepClone())]);
+        slot.Saved = state;
+    }
+
+    /// <summary>Whether a running flash holds this segment.</summary>
+    static bool Holds(ControllerState slot, string area) => slot.Claims.Holds(area);
+
+    /// <summary>Writes the sector layout: the sectors as segments with neutral values and the LEDs between and around
+    /// them as dark segments, every old segment removed — all in one POST that also powers the strip on, so a strip
+    /// that was off shows the steady light from the Match on and the Match's save puts it back off at its end. The
+    /// layout is written once per signature; a sector that changed during the Match rebuilds it without saving again.
+    /// Throws when a sector reaches beyond the LEDs or the segments would exceed the controller's segment limit — then
+    /// nothing is changed.</summary>
+    async Task EnsureLayoutAsync(ControllerState slot, CancellationToken cancellationToken)
+    {
+        var signature = string.Join("|", device.Steady.Sectors.OrderBy(s => s.Id, StringComparer.Ordinal)
+            .Select(s => $"{s.Id}:{s.Role}:{s.From}:{s.To}"));
+        if (slot.Layout == signature) return;
+        var info = await http.GetFromJsonAsync<JsonObject>($"{Url}/info", cancellationToken)
+            ?? throw new InvalidDataException("The WLED controller sent no LED information.");
+        var count = (int?)info["leds"]?["count"] ?? throw new InvalidDataException("The WLED controller sent no LED count.");
+        var maxseg = (int?)info["leds"]?["maxseg"] ?? 8;
+        var sectors = device.Steady.Sectors.OrderBy(s => s.From).ToList();
+        foreach (var sector in sectors)
+            if (sector.To > count)
+                throw new InvalidDataException($"The WLED sector '{sector.Id}' reaches LED {sector.To}, but the controller has {count}.");
+        var layout = new List<(int Start, int Stop, SteadySector? Sector)>();
+        var cursor = 0; // the LED index the next segment starts at
+        foreach (var sector in sectors)
+        {
+            if (sector.From - 1 > cursor) layout.Add((cursor, sector.From - 1, null)); // the gap before it
+            layout.Add((sector.From - 1, sector.To, sector));
+            cursor = sector.To;
+        }
+        if (cursor < count) layout.Add((cursor, count, null)); // the gap after the last sector
+        if (layout.Count > maxseg)
+            throw new InvalidDataException($"The steady light needs {layout.Count} segments, but the WLED controller allows {maxseg}.");
+        var state = await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken);
+        var existing = (state?["seg"]?.AsArray() ?? []).Select(s => (int?)s?["id"] ?? 0).Distinct().OrderBy(id => id).ToList();
+        var next = existing.Count > 0 ? existing.Max() + 1 : 1; // the layout's ids stay clear of the ones from before
+        // Until the POST is answered with success either layout may be on the controller: LayoutSegs keeps the one
+        // before, the ids of both are remembered for the Match's end, and the next state writes the layout again.
+        slot.MatchSegs.UnionWith(layout.Select((_, i) => next + i));
+        slot.Layout = "";
+        // One POST: the segments of before go out (stop 0) and the layout comes in with it, the strip powered on.
+        await PostAsync(new JsonObject
+        {
+            ["on"] = true,
+            ["seg"] = new JsonArray([
+                .. existing.Select(id => (JsonNode)new JsonObject { ["id"] = id, ["stop"] = 0 }),
+                .. layout.Select((s, i) => (JsonNode)Segment(next + i, s.Start, s.Stop)),
+            ]),
+        }, cancellationToken);
+        slot.TempSegs.Clear(); // the layout replaced every segment of before, the temporary ones of a preview with them
+        slot.LayoutSegs = [.. layout.Select((s, i) => (next + i, s.Sector))];
+        slot.MatchSegs.Clear();
+        slot.MatchSegs.UnionWith(slot.LayoutSegs.Select(s => s.Id));
+        slot.Layout = signature;
+        await SendSteadyAsync(slot, cancellationToken); // the rebuilt layout shows the state that is valid by now
+    }
+
+    /// <summary>Sends every segment it may touch — the ones no running sector flash holds — the colour its sector shows
+    /// for the state, or dark when the sector shows nothing.</summary>
+    async Task SendSteadyAsync(ControllerState slot, CancellationToken cancellationToken)
+    {
+        if (slot.Player is not { } player) return;
+        var steady = slot.Settings ?? device.Steady;
+        foreach (var (id, sector) in slot.LayoutSegs)
+        {
+            if (Holds(slot, id.ToString())) continue; // the flash on it brings this segment back when it ends
+            var shown = sector is null ? null : steady.ShowSector(sector, player);
+            await PostAsync(WithSeg(shown is { } colour
+                ? SegmentColour(id, colour.Color, colour.Brightness)
+                : SegmentColour(id, "#000000", 255)), cancellationToken);
+        }
     }
 
     /// <summary>Saves the lights before the Match, once. A save that failed is read again with the next state, before
@@ -150,9 +276,19 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             slot.MatchActive = false;
             slot.Steady = null;
             slot.FlashRunning = false;
+            slot.Player = null;
+            slot.Claims.Clear(); // the flashes of this Match restore nothing more; the layout goes back with them
             var saved = slot.Saved ?? slot.FlashRestore;
-            if (saved is null) return;
+            if (saved is null) { slot.Layout = ""; slot.LayoutSegs = []; slot.MatchSegs.Clear(); slot.Settings = null; return; }
             await PostAsync(saved, cancellationToken);
+            // The sector segments are not part of the saved state; they are removed, and the layout of before is whole.
+            // That includes the ones of a layout a failed rebuild was meant to replace.
+            foreach (var id in slot.MatchSegs.Order())
+                await PostAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), cancellationToken);
+            slot.Layout = "";
+            slot.LayoutSegs = [];
+            slot.MatchSegs.Clear();
+            slot.Settings = null;
             slot.Saved = null;
             slot.FlashRestore = null;
         });
@@ -162,10 +298,23 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     /// deliver: a controller no new sink serves with a steady light gets its lights back, so turning the plugin, the
     /// device or the steady light off during a Match does not leave the last colour on, whether the address is written
     /// the same way or not. Every other settings change keeps the light as it is.</summary>
-    internal Task ReplacedAsync(IReadOnlyList<IEventSink> successors) =>
-        successors.OfType<WledSink>().Any(s => s.Url.Equals(Url, StringComparison.OrdinalIgnoreCase) && s.Device.Steady.Mode != "off")
-            ? Task.CompletedTask
-            : RestoreAsync(CancellationToken.None);
+    internal Task ReplacedAsync(IReadOnlyList<IEventSink> successors)
+    {
+        var keeps = successors.OfType<WledSink>()
+            .Where(s => s.Url.Equals(Url, StringComparison.OrdinalIgnoreCase) && s.Device.Steady.Mode != "off").ToList();
+        if (keeps.Count == 0) return RestoreAsync(CancellationToken.None);
+        // A mode change away from or to the sectors rebuilds the way the light shows: the sector layout goes back to
+        // what it was before the Match first, so the new mode starts from the lights of before.
+        if (keeps.Any(s => (s.Device.Steady.Mode == "sectors") != (device.Steady.Mode == "sectors")))
+            return RestoreAsync(CancellationToken.None);
+        if (keeps[0].Device.Steady.Mode != "sectors") return Task.CompletedTask;
+        var slot = Controllers.GetOrAdd(Url, _ => new());
+        return WithGateAsync(slot, CancellationToken.None, () =>
+        {
+            slot.Settings = keeps[0].Device.Steady; // a flash still running ends with the settings that are current now
+            return Task.CompletedTask;
+        });
+    }
 
     /// <summary>Asks the controller for its name and version; throws when it cannot be reached.</summary>
     public static async Task<string> TestAsync(HttpClient http, string host, CancellationToken cancellationToken)
@@ -203,6 +352,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
 
     async Task FlashAsync(WledRule rule, CancellationToken cancellationToken)
     {
+        if (device.Steady.Mode == "sectors") { await FlashSectorsAsync(rule, cancellationToken); return; }
         var slot = Controllers.GetOrAdd(Url, _ => new());
         var flash = 0;
         var ended = DateTime.UtcNow; // used when the gate could not even be reached: the flash is over from now
@@ -222,6 +372,161 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         }
         // Scheduled even when reading or sending failed, so the flash is always taken over by its end.
         finally { _ = AfterFlashAsync(slot, ended, rule.DurationSeconds, flash); }
+    }
+
+    /// <summary>A flash in the sectors mode: with a target on that sector's segment alone, without one on every segment
+    /// of the layout including the gaps, and it takes its segments over from the flashes before it only. Outside a Match
+    /// there is no layout: the flash shows as temporary segments over the ranges and is removed when it ends; it takes
+    /// its LEDs over from the previews still running, so the older one does not appear again under it.</summary>
+    async Task FlashSectorsAsync(WledRule rule, CancellationToken cancellationToken)
+    {
+        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var flash = -1; // stays -1 when nothing was sent, so no end is scheduled
+        var temp = false;
+        var owner = ""; // the temporary flash's own key, never reused while it may still end
+        var ended = DateTime.UtcNow; // used when the gate could not even be reached: the flash is over from now
+        try
+        {
+            await WithGateAsync(slot, cancellationToken, async () =>
+            {
+                var targets = rule.Target == ""
+                    ? device.Steady.Sectors.ToList()
+                    : device.Steady.Sectors.Where(s => s.Id == rule.Target).ToList();
+                if (targets.Count == 0)
+                    throw new InvalidDataException($"The WLED rule '{rule.Id}' targets the steady light sector '{rule.Target}', which the device does not have.");
+                if (slot.MatchActive && slot.LayoutSegs.Count > 0)
+                {
+                    var areas = (rule.Target == ""
+                            ? slot.LayoutSegs.Select(s => s.Id)
+                            : slot.LayoutSegs.Where(s => s.Sector is { } sector && targets.Contains(sector)).Select(s => s.Id))
+                        .ToList();
+                    if (areas.Count == 0)
+                        throw new InvalidDataException($"The steady light sector '{rule.Target}' is not on the controller; the layout will be rebuilt with the next state.");
+                    flash = ++slot.Flash;
+                    slot.Claims.Claim($"s{flash}", areas.Select(id => id.ToString()));
+                    try
+                    {
+                        foreach (var id in areas) await PostAsync(WithSeg(SegmentFlash(id, rule.Color, rule.Effect)), cancellationToken);
+                    }
+                    // The flash counts from the end of the send attempt, so a slow controller does not shorten it.
+                    finally { ended = DateTime.UtcNow; }
+                }
+                else
+                {
+                    // Outside a Match: temporary, unselected segments over the ranges, removed when the flash ends.
+                    var info = await http.GetFromJsonAsync<JsonObject>($"{Url}/info", cancellationToken)
+                        ?? throw new InvalidDataException("The WLED controller sent no LED information.");
+                    var count = (int?)info["leds"]?["count"] ?? throw new InvalidDataException("The WLED controller sent no LED count.");
+                    var maxseg = (int?)info["leds"]?["maxseg"] ?? 8;
+                    var state = await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken);
+                    var existing = (state?["seg"]?.AsArray() ?? []).Select(s => (int?)s?["id"] ?? 0).ToList();
+                    var ranges = (rule.Target == ""
+                            ? new[] { (From: 0, To: count) }
+                            : targets.Select(t => (From: t.From - 1, To: t.To)).Where(r => r.To <= count)).ToList();
+                    if (ranges.Count == 0) return; // every targeted sector reaches beyond the LEDs
+                    // This flash takes its LEDs over from the previews still running: their segments give up the
+                    // covered LEDs, whole or in parts, so the older flash does not appear again under this one when
+                    // it ends. The plan is checked against the segment limit before anything is sent.
+                    var giveUp = slot.TempSegs
+                        .Where(p => ranges.Any(r => p.Value.From < r.To && r.From < p.Value.Stop))
+                        .Select(p => (Id: p.Key, p.Value.Owner, Free: FreeOf((p.Value.From, p.Value.Stop), ranges)))
+                        .OrderBy(g => g.Free.Count) // removals before splits so the controller never briefly exceeds maxseg
+                        .ThenBy(g => g.Id)
+                        .ToList();
+                    var needs = existing.Count + ranges.Count
+                        + giveUp.Sum(g => Math.Max(0, g.Free.Count - 1)) - giveUp.Count(g => g.Free.Count == 0);
+                    if (needs > maxseg)
+                        throw new InvalidDataException($"The flash needs {needs} segments, but the WLED controller allows {maxseg} in total.");
+                    var next = existing.Count > 0 ? existing.Max() + 1 : 1;
+                    owner = $"t{++slot.TempSeq}"; // this preview's own key; a segment id may be reused, the key is not
+                    temp = true;
+                    try
+                    {
+                        foreach (var (id, older, free) in giveUp)
+                        {
+                            if (free.Count == 0)
+                            {
+                                await PostAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), cancellationToken);
+                                slot.TempSegs.Remove(id);
+                            }
+                            else
+                            {
+                                // Every part keeps what the older segment showed, colour and effect among them, also
+                                // the ones split off into new segments.
+                                var shown = SegmentOf(state, id);
+                                await PostAsync(WithSeg(SplitOff(shown, id, free[0])), cancellationToken); // the older id keeps the first free range
+                                slot.TempSegs[id] = (older, free[0].From, free[0].Stop);
+                                for (var j = 1; j < free.Count; j++)
+                                {
+                                    var extra = next++;
+                                    await PostAsync(WithSeg(SplitOff(shown, extra, free[j])), cancellationToken);
+                                    slot.TempSegs[extra] = (older, free[j].From, free[j].Stop);
+                                }
+                            }
+                        }
+                        for (var i = 0; i < ranges.Count; i++)
+                        {
+                            var id = next + i;
+                            var seg = SegmentFlash(id, rule.Color, rule.Effect);
+                            seg["start"] = ranges[i].From;
+                            seg["stop"] = ranges[i].To;
+                            seg["sel"] = false;
+                            await PostAsync(WithSeg(seg), cancellationToken);
+                            slot.TempSegs[id] = (owner, ranges[i].From, ranges[i].To);
+                        }
+                    }
+                    finally { ended = DateTime.UtcNow; }
+                }
+            });
+        }
+        // Scheduled even when reading or sending failed, so the flash is always taken over by its end.
+        finally { if (flash >= 0 || temp) _ = AfterSectorFlashAsync(slot, ended, rule.DurationSeconds, temp ? owner : $"s{flash}", temp); }
+    }
+
+    /// <summary>When a sector flash is over: the temporary segments it still holds are removed, and in a Match the
+    /// segments the flash still holds (a newer event took none of them over and the Match did not end) go back to the
+    /// colour that is valid by now — dark when their sector shows nothing or no Player state is known yet.</summary>
+    async Task AfterSectorFlashAsync(ControllerState slot, DateTime ended, double seconds, string owner, bool temp)
+    {
+        var remaining = ended.AddSeconds(seconds) - DateTime.UtcNow;
+        if (remaining > TimeSpan.Zero) await Task.Delay(remaining);
+        await WithGateAsync(slot, CancellationToken.None, async () =>
+        {
+            try
+            {
+                if (temp)
+                {
+                    // Every segment the flash still owns in TempSegs goes, including any untouched split parts; a
+                    // segment a newer flash already reused has another owner and stays.
+                    var ids = slot.TempSegs.Where(p => p.Value.Owner == owner).Select(p => p.Key).OrderBy(id => id).ToList();
+                    foreach (var id in ids)
+                    {
+                        await PostAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), CancellationToken.None);
+                        slot.TempSegs.Remove(id);
+                    }
+                    later?.Invoke(this, null);
+                    return;
+                }
+                var areas = slot.Claims.Expired(owner);
+                if (areas.Count == 0 || !slot.MatchActive) return; // a newer event or the Match took these segments over
+                var steady = slot.Settings ?? device.Steady; // the settings that are current now, not those of the sink the flash started in
+                foreach (var area in areas.OrderBy(a => int.Parse(a, System.Globalization.CultureInfo.InvariantCulture)))
+                {
+                    if (!slot.LayoutSegs.Any(s => s.Id.ToString() == area)) continue; // the layout was rebuilt while the flash ran
+                    var (id, sector) = slot.LayoutSegs.First(s => s.Id.ToString() == area);
+                    var current = sector is null ? null : steady.Sectors.FirstOrDefault(s => s.Id == sector.Id && s.From == sector.From && s.To == sector.To);
+                    var shown = current is not null && slot.Player is { } player ? steady.ShowSector(current, player) : null;
+                    await PostAsync(WithSeg(shown is { } colour
+                        ? SegmentColour(id, colour.Color, colour.Brightness)
+                        : SegmentColour(id, "#000000", 255)), CancellationToken.None);
+                }
+                later?.Invoke(this, null);
+            }
+            catch (Exception e)
+            {
+                later?.Invoke(this, e);
+            }
+        });
     }
 
     /// <summary>When the flash is over: the steady colour that is valid by now (a Player state that arrived during the
@@ -276,6 +581,79 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             ["pal"] = s?["pal"]?.DeepClone(),
         })]),
     };
+
+    /// <summary>A POST that carries a single segment.</summary>
+    static JsonObject WithSeg(JsonObject segment) => new() { ["seg"] = segment };
+
+    /// <summary>The ranges left of one when the taken ones are cut out of it, in order; empty when it is fully covered.
+    /// A range is 0-based with an exclusive stop, as a WLED segment.</summary>
+    static List<(int From, int Stop)> FreeOf((int From, int Stop) range, List<(int From, int To)> taken)
+    {
+        var free = new List<(int From, int Stop)> { range };
+        foreach (var (from, to) in taken)
+        {
+            var next = new List<(int From, int Stop)>();
+            foreach (var f in free)
+            {
+                if (f.Stop <= from || f.From >= to) next.Add(f);   // beside the taken range
+                else
+                {
+                    if (f.From < from) next.Add((f.From, from));   // the part before it
+                    if (f.Stop > to) next.Add((to, f.Stop));       // the part after it
+                }
+            }
+            free = next;
+        }
+        return free;
+    }
+
+    /// <summary>The segment with this id in a state, or null when the state does not carry it.</summary>
+    static JsonObject? SegmentOf(JsonObject? state, int id) =>
+        (state?["seg"]?.AsArray() ?? []).FirstOrDefault(s => (int?)s?["id"] == id)?.AsObject();
+
+    /// <summary>A segment with new borders that carries what the one with the old borders showed — its colour and
+    /// effect among them — so a part split off a preview keeps looking like the whole one did, also in a segment
+    /// that is new to the controller.</summary>
+    static JsonObject SplitOff(JsonObject? older, int id, (int From, int Stop) range)
+    {
+        var seg = older is null ? new JsonObject() : (JsonObject)older.DeepClone();
+        seg["id"] = id;
+        seg["start"] = range.From;
+        seg["stop"] = range.Stop;
+        return seg;
+    }
+
+    /// <summary>A new segment with neutral values: no grouping, spacing, offset or mirroring, full segment brightness
+    /// and dark, so the steady state decides what it shows.</summary>
+    static JsonObject Segment(int id, int start, int stop) => new()
+    {
+        ["id"] = id, ["start"] = start, ["stop"] = stop, ["grp"] = 0, ["sp"] = 0, ["of"] = 0,
+        ["rev"] = false, ["mi"] = false, ["sel"] = false, ["bri"] = 255,
+        ["col"] = new JsonArray(new JsonArray(0, 0, 0)), ["fx"] = 0, ["sx"] = 250,
+    };
+
+    /// <summary>The flash colour on one segment, at full segment brightness.</summary>
+    static JsonObject SegmentFlash(int id, string color, string effect)
+    {
+        var c = Convert.FromHexString(color.TrimStart('#'));
+        return new JsonObject
+        {
+            ["id"] = id, ["col"] = new JsonArray(new JsonArray(c[0], c[1], c[2])),
+            ["fx"] = EffectIds.GetValueOrDefault(effect), ["sx"] = 200, ["bri"] = 255,
+        };
+    }
+
+    /// <summary>The steady colour on one segment; its brightness dims the segment alone, so a flash in another sector
+    /// stays bright.</summary>
+    static JsonObject SegmentColour(int id, string color, int brightness)
+    {
+        var c = Convert.FromHexString(color.TrimStart('#'));
+        return new JsonObject
+        {
+            ["id"] = id, ["col"] = new JsonArray(new JsonArray(c[0], c[1], c[2])),
+            ["fx"] = 0, ["sx"] = 250, ["bri"] = brightness,
+        };
+    }
 
     static JsonObject Solid(string color, string effect, int brightness = 255)
     {

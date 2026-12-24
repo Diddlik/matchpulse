@@ -270,6 +270,108 @@ public class ConfigTests
         Assert.Throws<InvalidDataException>(() => Config.Load(_path));
     }
 
+    // ---------- The steady light's sectors mode ----------
+
+    [Fact]
+    public void Sectors_a_plate_colour_and_rule_targets_survive_saving_and_loading()
+    {
+        WriteConfig("""
+            { "webhooks": [], "wled": { "enabled": true, "devices": [{ "id": "w1", "name": "Desk", "host": "wled.lan",
+              "rules": [{ "id": "r1", "event": "kill", "action": "flash", "target": "plates" }],
+              "steady": { "mode": "sectors", "plateColor": "#A020F0",
+                "sectors": [{ "id": "health", "role": "health", "from": 1, "to": 10 }, { "id": "plates", "role": "plate1", "from": 11, "to": 30 }] } }] } }
+            """);
+        var device = Assert.Single(Config.Load(_path).Wled.Devices);
+        Assert.Equal("sectors", device.Steady.Mode);
+        Assert.Equal("#A020F0", device.Steady.PlateColor);
+        Assert.Equal([new SteadySector("health", "health", 1, 10), new SteadySector("plates", "plate1", 11, 30)], device.Steady.Sectors);
+        Assert.Equal("plates", Assert.Single(device.Rules).Target);
+
+        Config.Load(_path).Save(_path); // unchanged, still the sectors
+        var again = Assert.Single(Config.Load(_path).Wled.Devices);
+        Assert.Equal("sectors", again.Steady.Mode);
+        Assert.Equal(2, again.Steady.Sectors.Count);
+        Assert.Equal("plates", Assert.Single(again.Rules).Target);
+    }
+
+    [Fact]
+    public void A_config_of_before_loads_with_empty_sectors_and_targets()
+    {
+        WriteConfig("""{ "webhooks": [], "hue": { "enabled": true, "bridges": [{ "id": "h1", "name": "Bridge", "host": "hue.lan", "appKey": "key", "rules": [{ "id": "r1", "event": "kill", "action": "flash" }], "steady": { "mode": "health" } }] } }""");
+        var bridge = Assert.Single(Config.Load(_path).Hue.Bridges);
+
+        Assert.Empty(bridge.Steady.Sectors);
+        Assert.Equal(SteadyLightSettings.Default.PlateColor, bridge.Steady.PlateColor);
+        Assert.Equal("", Assert.Single(bridge.Rules).Target);
+    }
+
+    [Theory]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors" } }""", "at least one sector")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "from": 1, "to": 10 }, { "id": "a", "role": "plate1", "from": 11, "to": 20 }] } }""", "share an id")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "rain", "from": 1, "to": 10 }] } }""", "unknown role")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "from": 0, "to": 10 }] } }""", "starts at LED 1 or later")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "from": 10, "to": 5 }] } }""", "ends behind where it starts")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "from": 1, "to": 10 }, { "id": "b", "role": "plate1", "from": 5, "to": 20 }] } }""", "overlap")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors", "sectors": [{ "id": "", "role": "health", "from": 1, "to": 10 }] } }""", "have no id")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "from": 1, "to": 10 }, { "id": "  ", "role": "plate1", "from": 11, "to": 20 }] } }""", "#2")]
+    public void A_WLED_sectors_mode_with_unusable_sectors_is_rejected(string device, string message)
+    {
+        WriteConfig($$"""{ "webhooks": [], "wled": { "enabled": true, "devices": [ {{device}} ] } }""");
+
+        var error = Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+        Assert.Contains(message, error.Message);
+        Assert.Contains("Desk", error.Message); // the device is named
+    }
+
+    [Fact]
+    public void Directly_adjacent_ranges_are_allowed()
+    {
+        WriteConfig("""{ "webhooks": [], "wled": { "enabled": true, "devices": [{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "from": 1, "to": 10 }, { "id": "b", "role": "plate1", "from": 11, "to": 20 }] } }] } }""");
+
+        Assert.Equal(2, Assert.Single(Config.Load(_path).Wled.Devices).Steady.Sectors.Count);
+    }
+
+    [Theory]
+    [InlineData("""{ "id": "h1", "name": "Bridge", "host": "hue.lan", "appKey": "key", "steady": { "mode": "sectors" } }""", "at least one sector")]
+    [InlineData("""{ "id": "h1", "name": "Bridge", "host": "hue.lan", "appKey": "key", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health" }] } }""", "at least one lamp")]
+    [InlineData("""{ "id": "h1", "name": "Bridge", "host": "hue.lan", "appKey": "key", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "lights": ["1"] }, { "id": "b", "role": "plate1", "lights": ["1", "2"] }] } }""", "more than one sector")]
+    [InlineData("""{ "id": "h1", "name": "Bridge", "host": "hue.lan", "appKey": "key", "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "lights": ["1", ""] }] } }""", "without an id")]
+    [InlineData("""{ "id": "h1", "name": "Bridge", "host": "hue.lan", "appKey": "key", "steady": { "mode": "sectors", "sectors": [{ "id": "", "role": "health", "lights": ["1"] }] } }""", "have no id")]
+    public void A_Hue_sectors_mode_with_unusable_sectors_is_rejected(string bridge, string message)
+    {
+        WriteConfig($$"""{ "webhooks": [], "hue": { "enabled": true, "bridges": [ {{bridge}} ] } }""");
+
+        var error = Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+        Assert.Contains(message, error.Message);
+        Assert.Contains("Bridge", error.Message); // the bridge is named
+    }
+
+    [Theory]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "rules": [{ "id": "r1", "event": "kill", "action": "flash", "target": "nope" }], "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "from": 1, "to": 10 }] } }""")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "rules": [{ "id": "r1", "event": "kill", "action": "flash", "target": "a" }], "steady": { "mode": "health" } }""")]
+    public void A_WLED_rule_with_an_unknown_target_is_rejected(string device)
+    {
+        WriteConfig($$"""{ "webhooks": [], "wled": { "enabled": true, "devices": [ {{device}} ] } }""");
+
+        Assert.Contains("'r1'", Assert.Throws<InvalidDataException>(() => Config.Load(_path)).Message);
+    }
+
+    [Fact]
+    public void A_Hue_rule_with_an_unknown_target_is_rejected()
+    {
+        WriteConfig("""{ "webhooks": [], "hue": { "enabled": true, "bridges": [{ "id": "h1", "name": "Bridge", "host": "hue.lan", "appKey": "key", "rules": [{ "id": "r1", "event": "kill", "action": "flash", "target": "nope" }], "steady": { "mode": "sectors", "sectors": [{ "id": "a", "role": "health", "lights": ["1"] }] } }] } }""");
+
+        Assert.Contains("'r1'", Assert.Throws<InvalidDataException>(() => Config.Load(_path)).Message);
+    }
+
+    [Fact]
+    public void A_sectors_mode_without_the_plate_colour_is_checked_like_every_colour()
+    {
+        WriteConfig("""{ "webhooks": [], "wled": { "enabled": true, "devices": [{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "sectors", "plateColor": "purple", "sectors": [{ "id": "a", "role": "health", "from": 1, "to": 10 }] } }] } }""");
+
+        Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+    }
+
     void WriteConfig(string json) =>
         File.WriteAllText(Directory.CreateDirectory(Path.GetDirectoryName(_path)!).FullName + "/config.json", json);
 

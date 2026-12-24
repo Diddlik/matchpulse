@@ -35,7 +35,7 @@ public sealed class UiHub : IEventSink
         ["wled"] = ("disconnected", null), ["hue"] = ("disconnected", null), ["sound"] = ("ready", null), ["overlay"] = ("disconnected", null) };
     // Per device of the WLED and Hue plugins, by device id; the plugin's entry above is the worst of them.
     readonly Dictionary<string, Dictionary<string, (string Status, string? Error)>> _devices = new() { ["wled"] = [], ["hue"] = [] };
-    readonly Dictionary<string, (JsonArray Rooms, JsonArray Scenes)> _hueLists = []; // per Hue Bridge id, from its last test
+    readonly Dictionary<string, (JsonArray Rooms, JsonArray Scenes, JsonArray Lights)> _hueLists = []; // per Hue Bridge id, from its last test
     static readonly HttpClient PluginHttp = new() { Timeout = TimeSpan.FromSeconds(5) };
 
     sealed record SinkHealth(DateTimeOffset? LastSuccessAt, DateTimeOffset? LastFailureAt, string? Code, string? Message);
@@ -658,7 +658,7 @@ public sealed class UiHub : IEventSink
                     ["rules"] = new JsonArray([.. d.Rules.Select(r => (JsonNode)new JsonObject
                     {
                         ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["color"] = r.Color,
-                        ["effect"] = r.Effect, ["durationSeconds"] = r.DurationSeconds, ["preset"] = r.Preset,
+                        ["effect"] = r.Effect, ["durationSeconds"] = r.DurationSeconds, ["preset"] = r.Preset, ["target"] = r.Target,
                     })]),
                 })]),
                 ["rules"] = new JsonArray(),
@@ -686,8 +686,8 @@ public sealed class UiHub : IEventSink
 
     async Task<string> LoadHueAsync(HueBridge bridge)
     {
-        var (name, rooms, scenes) = await HueSink.TestAsync(PluginHttp, bridge, CancellationToken.None);
-        lock (_lock) _hueLists[bridge.Id] = (rooms, scenes);
+        var (name, rooms, scenes, lights) = await HueSink.TestAsync(PluginHttp, bridge, CancellationToken.None);
+        lock (_lock) _hueLists[bridge.Id] = (rooms, scenes, lights);
         return name;
     }
 
@@ -748,6 +748,7 @@ public sealed class UiHub : IEventSink
                 ["lastError"] = _devices["hue"].GetValueOrDefault(b.Id).Error,
                 ["rooms"] = lists.Rooms?.DeepClone(),
                 ["scenes"] = lists.Scenes?.DeepClone(),
+                ["lights"] = lists.Lights?.DeepClone(),
             };
         }
     }
@@ -773,7 +774,7 @@ public sealed class UiHub : IEventSink
                     d["rules"] = new JsonArray([.. b.Rules.Select(r => (JsonNode)new JsonObject
                     {
                         ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["group"] = r.Group, ["color"] = r.Color,
-                        ["effect"] = r.Effect, ["durationSeconds"] = r.DurationSeconds, ["scene"] = r.Scene,
+                        ["effect"] = r.Effect, ["durationSeconds"] = r.DurationSeconds, ["scene"] = r.Scene, ["target"] = r.Target,
                     })]);
                     return (JsonNode)d;
                 })]),
@@ -793,7 +794,7 @@ public sealed class UiHub : IEventSink
                 [.. (d["rules"]?.AsArray() ?? []).Select(r => new HueRule(
                     (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
                     (string?)r["group"] ?? "0", ((string?)r["color"] ?? "#FF0000").ToUpperInvariant(), (string?)r["effect"] ?? "blink",
-                    (double?)r["durationSeconds"] ?? 1.5, (string?)r["scene"] ?? ""))],
+                    (double?)r["durationSeconds"] ?? 1.5, (string?)r["scene"] ?? "", (string?)r["target"] ?? ""))],
                 SteadyFrom(d["steady"]), (string?)d["steadyGroup"] ?? "0");
         })]);
 
@@ -818,8 +819,14 @@ public sealed class UiHub : IEventSink
         ["mode"] = s.Mode,
         ["spectrum"] = new JsonArray([.. s.Spectrum.Select(c => (JsonNode)c)]),
         ["health"] = new JsonArray([.. s.Health.Select(c => (JsonNode)c)]),
+        ["plateColor"] = s.PlateColor,
         ["deadColor"] = s.DeadColor,
         ["deadBrightness"] = s.DeadBrightness,
+        ["sectors"] = new JsonArray([.. s.Sectors.Select(x => (JsonNode)new JsonObject
+        {
+            ["id"] = x.Id, ["role"] = x.Role, ["from"] = x.From, ["to"] = x.To,
+            ["lights"] = new JsonArray([.. x.Lights.Select(l => (JsonNode)l)]),
+        })]),
     };
 
     /// <summary>The steady light back from the window; a device that sends no object, or only part of one, keeps the
@@ -831,13 +838,20 @@ public sealed class UiHub : IEventSink
         static List<string> Colours(JsonNode? node, IReadOnlyList<string> fallback) =>
             node is JsonArray list && list.Count > 0 ? [.. list.Select(c => ((string?)c ?? "").ToUpperInvariant())] : [.. fallback];
         var dead = ((string?)p["deadColor"] ?? "").Trim();
+        var plate = ((string?)p["plateColor"] ?? "").Trim();
         return new SteadyLightSettings
         {
             Mode = (string?)p["mode"] ?? "off",
             Spectrum = Colours(p["spectrum"], defaults.Spectrum),
             Health = Colours(p["health"], defaults.Health),
+            PlateColor = plate == "" ? defaults.PlateColor : plate.ToUpperInvariant(),
             DeadColor = dead == "" ? defaults.DeadColor : dead.ToUpperInvariant(),
             DeadBrightness = (int?)p["deadBrightness"] ?? defaults.DeadBrightness,
+            Sectors = p["sectors"] is JsonArray secs
+                ? [.. secs.Where(x => x is not null).Select(x => new SteadySector(
+                    (string?)x!["id"] ?? "", (string?)x["role"] ?? "", (int?)x["from"] ?? 0, (int?)x["to"] ?? 0,
+                    [.. (x["lights"]?.AsArray() ?? []).Select(l => (string?)l ?? "")]))]
+                : [],
         };
     }
 
@@ -848,7 +862,7 @@ public sealed class UiHub : IEventSink
             var rules = (d["rules"]?.AsArray() ?? []).Select(r => new WledRule(
                 (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
                 ((string?)r["color"] ?? "#FF0000").ToUpperInvariant(), (string?)r["effect"] ?? "blink",
-                (double?)r["durationSeconds"] ?? 1.5, (int?)r["preset"] ?? 1)).ToList();
+                (double?)r["durationSeconds"] ?? 1.5, (int?)r["preset"] ?? 1, (string?)r["target"] ?? "")).ToList();
             return new WledDevice((string?)d!["id"] ?? Guid.NewGuid().ToString("N"), ((string?)d["name"] ?? "").Trim(),
                 ((string?)d["host"] ?? "").Trim(), rules, SteadyFrom(d["steady"]));
         })]);
