@@ -887,7 +887,23 @@
     root.lang = lang();
     if (S.settings) { root.style.setProperty('--marker', S.settings.killMarkerColor); root.style.setProperty('--marker-fg', fgFor(S.settings.killMarkerColor)); }
   }
-  function render() {
+  // A click counts only if the button pressed is still there on release. While the pointer is held, drawing waits, no
+  // matter who asks for it: a field that just lost the focus, or the host answering the save that field started.
+  let pointerHeld = false, waiting = [];
+  function whenReleased(fn) { if (!pointerHeld) fn(); else if (waiting.indexOf(fn) < 0) waiting.push(fn); }
+  function pointerReleased() {
+    pointerHeld = false;
+    const fns = waiting; waiting = [];
+    if (fns.length) setTimeout(() => fns.forEach(whenReleased), 0); // after the click that follows the release
+  }
+  document.addEventListener('pointerdown', () => { pointerHeld = true; }, true);
+  ['pointerup', 'pointercancel'].forEach((type) => document.addEventListener(type, pointerReleased, true));
+  // The release can go missing (an open select list, another window in front): then these end the wait.
+  document.addEventListener('pointermove', (e) => { if (pointerHeld && !e.buttons) pointerReleased(); }, true);
+  window.addEventListener('blur', pointerReleased);
+
+  function render() { whenReleased(draw); }
+  function draw() {
     applyTheme();
     if (!S.loaded) return;
     const focusId = document.activeElement && document.activeElement.id;
@@ -1176,17 +1192,12 @@
     const el = e.target.closest('[data-change]'); if (!el) return;
     const fn = CHG[el.dataset.change]; if (!fn) return;
     fn(el.value, el);
+    if (el.matches('select')) pointerReleased(); // a choice from the list ends the press that opened it
     if (el.dataset.change === 'stLed') renderAfterFocus(); else render();
   });
-  // An LED field reports its change while Tab or a click is still moving the focus. Redrawing right then would lose the
-  // next field or the clicked button, so the page waits for it.
-  let pointerDown = false;
-  document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
-  ['pointerup', 'pointercancel'].forEach((type) => document.addEventListener(type, () => { pointerDown = false; }, true));
-  function renderAfterFocus() {
-    const draw = () => setTimeout(() => { render(); const a = document.activeElement; if (a && a.dataset.change === 'stLed') a.select(); }, 0);
-    if (pointerDown) document.addEventListener('pointerup', draw, { once: true }); else draw();
-  }
+  // An LED field reports its change while Tab is still moving the focus. Redrawing right then would lose the next field.
+  const drawAfterFocus = () => { draw(); const a = document.activeElement; if (a && a.dataset.change === 'stLed') a.select(); };
+  const renderAfterFocus = () => setTimeout(() => whenReleased(drawAfterFocus), 0);
   document.addEventListener('input', (e) => {
     const el = e.target.closest('[data-input]'); if (!el) return;
     const fn = INP[el.dataset.input]; if (fn) fn(el.value, el);
@@ -1275,9 +1286,11 @@
     const a = document.activeElement;
     if (!(a && a.matches('input[type=text], input[type=password], input[type=number], textarea'))) render();
     else if (m.type === 'plugin' && m.payload.error && S.page === 'plugins') { // a refused save shows at once; what is being typed stays
-      const { id, value, defaultValue } = a;
-      render();
-      if (id && $(id) && value !== defaultValue) $(id).value = value;
+      whenReleased(() => {
+        const { id, value, defaultValue } = document.activeElement;
+        draw();
+        if (id && $(id) && value !== defaultValue) $(id).value = value;
+      });
     }
     else if (m.type === 'settings' && S.page === 'setup' && $('cs')) {
       $('cs').value = S.draft.captureSource;
