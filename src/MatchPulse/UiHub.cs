@@ -652,7 +652,7 @@ public sealed class UiHub : IEventSink
                 ["config"] = new JsonObject(),
                 ["devices"] = new JsonArray([.. w.Devices.Select(d => (JsonNode)new JsonObject
                 {
-                    ["id"] = d.Id, ["name"] = d.Name, ["host"] = d.Host,
+                    ["id"] = d.Id, ["name"] = d.Name, ["host"] = d.Host, ["steady"] = Steady(d.Steady),
                     ["status"] = _devices["wled"].GetValueOrDefault(d.Id).Status ?? "disconnected",
                     ["lastError"] = _devices["wled"].GetValueOrDefault(d.Id).Error,
                     ["rules"] = new JsonArray([.. d.Rules.Select(r => (JsonNode)new JsonObject
@@ -808,14 +808,46 @@ public sealed class UiHub : IEventSink
             };
     }
 
+    /// <summary>The steady light of a device as the window shows it; every field is sent back with <see cref="WledFrom"/>.</summary>
+    static JsonObject Steady(SteadyLightSettings s) => new()
+    {
+        ["mode"] = s.Mode,
+        ["spectrum"] = new JsonArray([.. s.Spectrum.Select(c => (JsonNode)c)]),
+        ["health"] = new JsonArray([.. s.Health.Select(c => (JsonNode)c)]),
+        ["deadColor"] = s.DeadColor,
+        ["deadBrightness"] = s.DeadBrightness,
+    };
+
+    /// <summary>The steady light back from the window; a device that sends no object, or only part of one, keeps the
+    /// default for what it leaves out (the mode off).</summary>
+    public static SteadyLightSettings SteadyFrom(JsonNode? node)
+    {
+        if (node is not JsonObject p) return SteadyLightSettings.Default;
+        var defaults = SteadyLightSettings.Default;
+        static List<string> Colours(JsonNode? node, IReadOnlyList<string> fallback) =>
+            node is JsonArray list && list.Count > 0 ? [.. list.Select(c => ((string?)c ?? "").ToUpperInvariant())] : [.. fallback];
+        var dead = ((string?)p["deadColor"] ?? "").Trim();
+        return new SteadyLightSettings
+        {
+            Mode = (string?)p["mode"] ?? "off",
+            Spectrum = Colours(p["spectrum"], defaults.Spectrum),
+            Health = Colours(p["health"], defaults.Health),
+            DeadColor = dead == "" ? defaults.DeadColor : dead.ToUpperInvariant(),
+            DeadBrightness = (int?)p["deadBrightness"] ?? defaults.DeadBrightness,
+        };
+    }
+
     public static WledSettings WledFrom(JsonObject p) => new(
         (bool?)p["enabled"] ?? false,
-        [.. (p["devices"]?.AsArray() ?? []).Select(d => new WledDevice(
-            (string?)d!["id"] ?? Guid.NewGuid().ToString("N"), ((string?)d["name"] ?? "").Trim(), ((string?)d["host"] ?? "").Trim(),
-            [.. (d["rules"]?.AsArray() ?? []).Select(r => new WledRule(
+        [.. (p["devices"]?.AsArray() ?? []).Select(d =>
+        {
+            var rules = (d["rules"]?.AsArray() ?? []).Select(r => new WledRule(
                 (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
                 ((string?)r["color"] ?? "#FF0000").ToUpperInvariant(), (string?)r["effect"] ?? "blink",
-                (double?)r["durationSeconds"] ?? 1.5, (int?)r["preset"] ?? 1))]))]);
+                (double?)r["durationSeconds"] ?? 1.5, (int?)r["preset"] ?? 1)).ToList();
+            return new WledDevice((string?)d!["id"] ?? Guid.NewGuid().ToString("N"), ((string?)d["name"] ?? "").Trim(),
+                ((string?)d["host"] ?? "").Trim(), rules, SteadyFrom(d["steady"]));
+        })]);
 
     public static SoundSettings SoundFrom(JsonObject p) => new(
         (bool?)p["enabled"] ?? false,

@@ -203,6 +203,44 @@ public class ConfigTests
         Assert.Throws<InvalidDataException>(() => Config.Load(_path));
     }
 
+    [Fact]
+    public void A_steady_light_is_off_unless_it_is_set_and_is_saved_as_it_is()
+    {
+        WriteConfig("""{ "webhooks": [], "wled": { "enabled": true, "devices": [{ "id": "w1", "name": "Desk", "host": "wled.lan", "rules": [{ "id": "r1", "event": "kill", "action": "on" }] }] } }""");
+        Assert.Equal("off", Assert.Single(Config.Load(_path).Wled.Devices).Steady.Mode);
+
+        var loaded = Config.Load(_path);
+        Assert.Equal("off", Assert.Single(loaded.Wled.Devices).Steady.Mode);
+
+        var steady = new SteadyLightSettings { Mode = "spectrum", DeadBrightness = 100 };
+        var device = Assert.Single(loaded.Wled.Devices);
+        loaded.Save(_path); // unchanged, still off
+        Assert.Equal("off", Assert.Single(Config.Load(_path).Wled.Devices).Steady.Mode);
+
+        loaded = loaded with { Wled = loaded.Wled with { Devices = [device with { Steady = steady }] } };
+        loaded.Save(_path);
+        var saved = Assert.Single(Config.Load(_path).Wled.Devices).Steady;
+        Assert.Equal("spectrum", saved.Mode);
+        Assert.Equal(steady.Spectrum, saved.Spectrum);
+        Assert.Equal(steady.Health, saved.Health);
+        Assert.Equal(("#FFFFFF", 100), (saved.DeadColor, saved.DeadBrightness));
+    }
+
+    [Theory]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "rainbow" } }""")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "spectrum", "spectrum": ["#FF0000"] } }""")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "spectrum", "spectrum": ["#FF0000","#00FF00","#0000FF","#FF0000","#00FF00","#0000FF","#FF0000","#00FF00","#ZZ0000"] } }""")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "health", "health": ["#FF0000","#00FF00"] } }""")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "health", "deadColor": "white" } }""")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "health", "deadBrightness": 0 } }""")]
+    [InlineData("""{ "id": "w1", "name": "Desk", "host": "wled.lan", "steady": { "mode": "health", "deadBrightness": 256 } }""")]
+    public void A_steady_light_with_an_unknown_mode_list_colour_or_brightness_is_rejected(string device)
+    {
+        WriteConfig($$"""{ "webhooks": [], "wled": { "enabled": true, "devices": [ {{device}} ] } }""");
+
+        Assert.Throws<InvalidDataException>(() => Config.Load(_path));
+    }
+
     void WriteConfig(string json) =>
         File.WriteAllText(Directory.CreateDirectory(Path.GetDirectoryName(_path)!).FullName + "/config.json", json);
 
