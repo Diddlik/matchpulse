@@ -824,6 +824,55 @@ public sealed class WledHubTests : IDisposable
         Assert.Equal(newBeforeRelease, newConn.LastContactAt!.Value);
     }
 
+    [Theory]
+    [InlineData("""{"name":123}""")]
+    [InlineData("""{"name":"Desk","ver":{}}""")]
+    [InlineData("[]")]
+    [InlineData("not json")]
+    public async Task Manual_test_counts_an_unusable_info_answer_as_contact_but_still_fails(string infoJson)
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        _hub.WledContactInterval = TimeSpan.FromMinutes(1); // no contact-only message may come through during the test
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", fake.Host)) };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() =>
+            connections.StateOf(fake.Host) == WledConnectionState.ConnectedWebSocket
+            && connections.MetadataFor(fake.Host)?.Presets is not null);
+        await Task.Delay(50);
+
+        var conn = connections.For(fake.Host)!;
+        fake.InfoJson = infoJson;
+        for (var run = 0; run < 2; run++) // every repeated test counts again
+        {
+            var before = conn.LastContactAt!.Value;
+            int postedBefore;
+            lock (_posted) postedBefore = _posted.Count;
+            await Task.Delay(30);
+            _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
+            await WledTestHelpers.Until(() =>
+            {
+                lock (_posted) return _posted.Skip(postedBefore).Any(p => p.Type == "wledConnection");
+            });
+
+            var after = conn.LastContactAt!.Value;
+            Assert.True(after > before);
+            Assert.Equal(after, (DateTimeOffset?)WledDeviceJson(_hub, "d1")["lastContactAt"]);
+            lock (_posted)
+            {
+                var result = Assert.Single(_posted.Skip(postedBefore), p => p.Type == "wledConnection").Payload!["devices"]!["d1"]!.AsObject();
+                Assert.True(result.ContainsKey("testProtocol")); // the test result, not a contact-only message
+                Assert.Null(result["testProtocol"]);
+                Assert.Equal(after, (DateTimeOffset?)result["lastContactAt"]);
+                var status = Assert.Single(_posted.Skip(postedBefore), p => p.Type == "pluginStatus").Payload!;
+                Assert.NotNull((string?)status["lastError"]);
+            }
+            Assert.Equal(WledConnectionState.ConnectedWebSocket, conn.State);
+        }
+    }
+
     [Fact]
     public async Task Metadata_http_responses_update_lastContactAt_without_bypassing_throttling_or_outage_rules()
     {

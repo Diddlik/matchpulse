@@ -68,6 +68,9 @@ sealed class FakeWled : IDisposable
     /// <summary>When set, <c>GET /json/info</c> answers with this HTTP status instead of 200 OK.</summary>
     public HttpStatusCode? InfoStatus { get; set; }
 
+    /// <summary>The body <c>GET /json/info</c> answers with 200 OK.</summary>
+    public string InfoJson { get; set; } = """{"name":"Fake","ver":"test"}""";
+
     /// <summary>Optional hook awaited on every metadata request (<c>/json/effects</c>, <c>/json/palettes</c>, <c>/presets.json</c>) before answering.</summary>
     public Func<string, Task>? OnMetadataRequest { get; set; }
 
@@ -234,7 +237,7 @@ sealed class FakeWled : IDisposable
                 await WriteAsync(stream, $"HTTP/1.1 {(int)infoStatus} {infoStatus}\r\nContent-Type: application/json\r\nConnection: close\r\n", """{"error":"info"}""");
                 return;
             }
-            answer = "{\"name\":\"Fake\",\"ver\":\"test\"}";
+            answer = InfoJson;
         }
         else if (method == "GET" && path is "/json/effects" or "/json/palettes" or "/presets.json")
         {

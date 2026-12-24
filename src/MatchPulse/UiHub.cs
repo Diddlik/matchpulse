@@ -623,9 +623,10 @@ public sealed class UiHub : IEventSink
             }
             try
             {
-                var name = await WledSink.TestAsync(PluginHttp, device.Host, CancellationToken.None);
+                // Any answer is a contact, also one whose name or version cannot be used and fails the test.
+                var name = await WledSink.TestAsync(PluginHttp, device.Host, CancellationToken.None,
+                    () => RecordWledContactIfCurrent(device.Id, testedAddress, seq, device.Host));
                 if (!IsWledTestCurrent(device.Id, testedAddress, seq)) continue;
-                RecordWledContactIfCurrent(device.Id, testedAddress, seq, device.Host);
                 var protocol = await ProbeWledProtocolAsync(device.Id, testedAddress, seq, device.Host);
                 var protocolLabel = protocol == "websocket" ? "WebSocket" : "HTTP";
                 CommitWledTestResult(device.Id, testedAddress, seq, protocol, null, LogLevel.Information, $"WLED {name} reached at {device.Host} ({protocolLabel})");
