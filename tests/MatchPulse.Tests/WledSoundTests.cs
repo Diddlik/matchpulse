@@ -1133,6 +1133,40 @@ public sealed class WledSoundTests
         Assert.Equal((0, "[255,160,40]", 9), ((int)back["id"]!, Col(controller, 0), (int)back["fx"]!));
     }
 
+    [Theory]
+    [InlineData(false)] // the Match ends before the next state
+    [InlineData(true)]  // the next state writes the layout after all
+    public async Task A_layout_change_that_failed_leaves_no_segment_behind_after_the_Match(bool stateAfterFailure)
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var first = new WledSink(new HttpClient(controller), SectorDevice(host));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+
+        // The border of the health sector moves during the Match, and the controller refuses the new layout once.
+        var second = new WledSink(new HttpClient(controller), new WledDevice("d1", "Desk", host, null, new SteadyLightSettings
+        {
+            Mode = "sectors",
+            Sectors = [new("health", "health", 1, 8), new("p1", "plate1", 15, 20), new("p2", "plate2", 21, 30)],
+        }));
+        await first.ReplacedAsync([second]);
+        controller.WriteFails = true;
+        await Assert.ThrowsAsync<HttpRequestException>(() => Show(second, 2, "full"));
+        controller.WriteFails = false;
+        Assert.Equal(4, controller.Segments.Count); // the layout of before is still on the controller
+        if (stateAfterFailure)
+        {
+            await Show(second, 2, "full");
+            Assert.Equal([8, 14, 20, 30], controller.Segments.Select(s => (int)s["stop"]!).Order());
+        }
+
+        await second.SendAsync(Match("match_ended", "redsec"), default);
+
+        var back = Assert.Single(controller.Segments);
+        Assert.Equal((0, "[255,160,40]", 9), ((int)back["id"]!, Col(controller, 0), (int)back["fx"]!));
+    }
+
     [Fact]
     public async Task A_sector_that_reaches_beyond_the_LEDs_is_a_clear_error_and_changes_nothing()
     {

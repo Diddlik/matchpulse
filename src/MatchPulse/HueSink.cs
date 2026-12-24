@@ -327,7 +327,8 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     /// <summary>Called by the Event Dispatcher once this sink's queue is empty and before the sinks that take over
     /// deliver: a bridge no new sink serves with a steady light gets its lights back, so turning the plugin, the bridge
     /// or the steady light off during a Match does not leave the last colour on, whether the address is written the same
-    /// way or not. Every other settings change keeps the light as it is; one within the sectors mode hands the
+    /// way or not. A change between the sectors and another mode brings them back too, before the new mode paints.
+    /// Every other settings change keeps the light as it is; one within the sectors mode hands the
     /// sector mapping over to the bridge's state, so the end of a sector flash still running uses the sectors as they
     /// are now and a lamp that left its sector comes back to the state before the Match.</summary>
     internal Task ReplacedAsync(IReadOnlyList<IEventSink> successors)
@@ -335,6 +336,11 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         var keeps = successors.OfType<HueSink>()
             .Where(s => s.Key.Equals(Key, StringComparison.OrdinalIgnoreCase) && s.Bridge.Steady.Mode != "off").ToList();
         if (keeps.Count == 0) return RestoreAsync(CancellationToken.None);
+        // A mode change away from or to the sectors changes which lamps show the light: they go back to what they were
+        // before the Match first and a flash still running ends here, so the new mode starts from the lights of before
+        // and nothing of the old one paints over it.
+        if (keeps.Any(s => (s.Bridge.Steady.Mode == "sectors") != (bridge.Steady.Mode == "sectors")))
+            return RestoreAsync(CancellationToken.None);
         if (keeps[0].Bridge.Steady.Mode != "sectors") return Task.CompletedTask;
         var slot = State;
         return WithGateAsync(slot, CancellationToken.None, () =>
@@ -415,6 +421,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 if (ids is null) return; // the room or zone was deleted: there is nothing to flash
                 flash = ++slot.Flash; // this flash replaces the restore of the one before
                 slot.FlashRunning = true;
+                slot.Claims.Clear(); // a sector flash from before a mode change: its lamps are in FlashRestore and come back with this one's end
                 var lights = (await GetAsync("lights", cancellationToken)).AsObject();
                 // Keep the state from before the first of back-to-back flashes.
                 foreach (var id in ids) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
@@ -452,10 +459,10 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                     areas = [.. ids];
                 }
                 if (areas.Count == 0) return;
+                var lights = (await GetAsync("lights", cancellationToken)).AsObject(); // when this fails nothing was sent, and no flash runs
                 flash = ++slot.Flash;
                 slot.FlashRunning = true;
                 slot.Sent.Clear(); // the lamps of this flash take the steady state again when it ends
-                var lights = (await GetAsync("lights", cancellationToken)).AsObject();
                 // Keep the state from before the first of back-to-back flashes.
                 foreach (var id in areas) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
                 try
@@ -487,6 +494,11 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         {
             var areas = slot.Claims.Expired($"s{flash}");
             if (areas.Count == 0) return; // a newer event or the Match took these lamps over
+            var last = !slot.Claims.Any;
+            if (last) slot.FlashRunning = false; // no flash is on screen any more: a Player state is painted at once again
+            // A flash from before a mode change can end in a Match whose steady light shows one colour on a room; a
+            // Player state that arrived meanwhile was only remembered.
+            var room = slot.MatchActive && slot.SectorSig == "" && slot.SteadyGroup != "" ? slot.Steady : null;
             try
             {
                 List<string> back;
@@ -498,7 +510,8 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                     var steady = slot.Settings ?? bridge.Steady; // the settings that are current now, not those of the sink the flash started in
                     foreach (var id in areas.OrderBy(id => id, StringComparer.Ordinal))
                     {
-                        if (!slot.SectorMap.TryGetValue(id, out var sector)) { back.Add(id); continue; } // it left its sector meanwhile
+                        if (room is not null && slot.SteadyLights.Contains(id)) continue; // the room's colour covers it
+                        if (slot.SectorSig == "" || !slot.SectorMap.TryGetValue(id, out var sector)) { back.Add(id); continue; } // it left its sector meanwhile
                         var shown = slot.Player is { } player ? steady.ShowSector(sector, player) : null;
                         var body = shown is { } colour ? Colour(colour.Color, "solid", colour.Brightness) : Off();
                         try
@@ -514,6 +527,8 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 // that left its sector goes back to the state before the Match and shows no steady colour.
                 var failed = await SendBackAsync(slot.MatchActive ? slot.Saved : slot.FlashRestore, back, CancellationToken.None);
                 foreach (var id in areas) slot.FlashRestore.Remove(id);
+                if (last && room is { } now)
+                    await PutAsync($"groups/{slot.SteadyGroup}/action", Colour(now.Color, "solid", now.Brightness), CancellationToken.None);
                 later?.Invoke(this, failed.Count > 0 ? failed[0].Error : null);
             }
             catch (Exception e)

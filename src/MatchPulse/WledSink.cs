@@ -68,6 +68,8 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         public AreaClaims Claims = new();                          // which segments a running sector flash holds
         public string Layout = "";                                 // the signature of the layout written
         public List<(int Id, SteadySector? Sector)> LayoutSegs = []; // the segments of that layout
+        public readonly HashSet<int> MatchSegs = [];               // every segment id a layout of this Match may have left on the
+                                                                   // controller, also one whose POST failed; the Match's end removes them all
         public PlayerState? Player;                                // the state the layout shows
         public SteadyLightSettings? Settings;                      // the steady settings that are current now, so a flash
                                                                    // still running ends with the colours set by then, not those of the sink it started in
@@ -214,7 +216,10 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         var state = await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken);
         var existing = (state?["seg"]?.AsArray() ?? []).Select(s => (int?)s?["id"] ?? 0).Distinct().OrderBy(id => id).ToList();
         var next = existing.Count > 0 ? existing.Max() + 1 : 1; // the layout's ids stay clear of the ones from before
-        slot.LayoutSegs = [.. layout.Select((s, i) => (next + i, s.Sector))];
+        // Until the POST is answered with success either layout may be on the controller: LayoutSegs keeps the one
+        // before, the ids of both are remembered for the Match's end, and the next state writes the layout again.
+        slot.MatchSegs.UnionWith(layout.Select((_, i) => next + i));
+        slot.Layout = "";
         // One POST: the segments of before go out (stop 0) and the layout comes in with it, the strip powered on.
         await PostAsync(new JsonObject
         {
@@ -225,6 +230,9 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             ]),
         }, cancellationToken);
         slot.TempSegs.Clear(); // the layout replaced every segment of before, the temporary ones of a preview with them
+        slot.LayoutSegs = [.. layout.Select((s, i) => (next + i, s.Sector))];
+        slot.MatchSegs.Clear();
+        slot.MatchSegs.UnionWith(slot.LayoutSegs.Select(s => s.Id));
         slot.Layout = signature;
         await SendSteadyAsync(slot, cancellationToken); // the rebuilt layout shows the state that is valid by now
     }
@@ -271,13 +279,15 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             slot.Player = null;
             slot.Claims.Clear(); // the flashes of this Match restore nothing more; the layout goes back with them
             var saved = slot.Saved ?? slot.FlashRestore;
-            if (saved is null) { slot.Layout = ""; slot.LayoutSegs = []; slot.Settings = null; return; }
+            if (saved is null) { slot.Layout = ""; slot.LayoutSegs = []; slot.MatchSegs.Clear(); slot.Settings = null; return; }
             await PostAsync(saved, cancellationToken);
             // The sector segments are not part of the saved state; they are removed, and the layout of before is whole.
-            foreach (var (id, _) in slot.LayoutSegs)
+            // That includes the ones of a layout a failed rebuild was meant to replace.
+            foreach (var id in slot.MatchSegs.Order())
                 await PostAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), cancellationToken);
             slot.Layout = "";
             slot.LayoutSegs = [];
+            slot.MatchSegs.Clear();
             slot.Settings = null;
             slot.Saved = null;
             slot.FlashRestore = null;

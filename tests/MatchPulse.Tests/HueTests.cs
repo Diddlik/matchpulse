@@ -1035,6 +1035,57 @@ public sealed class HueTests
     }
 
     [Fact]
+    public async Task A_change_from_the_sectors_to_health_during_a_sector_flash_shows_the_health_on_the_room()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var first = new HueSink(new HttpClient(bridge),
+            SectorBridge(host, "sectors", new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.3, Target: "p1")));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "middle");
+        await first.SendAsync(Event("kill"), default); // lamp 2 flashes
+
+        var second = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1")); // health on room 1: lamps 1 and 2
+        await first.ReplacedAsync([second]);
+        Assert.Equal(Back("3"), Sent(bridge.Put.Last())); // lamp 3 is not in the room: it no longer shows its plate
+        await Show(second, 2, "full");
+        await Task.Delay(500); // the flash's time is over: its end must not paint the plate colour
+
+        Assert.Equal(G("1", "#22C55E"), Sent(bridge.Put.Last()));
+        await Show(second, 2, "critical"); // later states still reach the room
+        Assert.Equal(G("1", "#FF3030"), Sent(bridge.Put.Last()));
+
+        await second.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Equal([Back("1"), Back("2")], bridge.Put.TakeLast(2).Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_sector_flash_from_before_the_Match_gives_way_to_the_health_after_a_mode_change()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var first = new HueSink(new HttpClient(bridge),
+            SectorBridge(host, "sectors", new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.4, Target: "p1")), (_, e) => later.Add(e));
+        await first.SendAsync(Event("kill"), default); // no Match yet: lamp 2 flashes
+
+        var second = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1"));
+        await first.ReplacedAsync([second]);
+        await second.SendAsync(Match("match_started", "redsec"), default);
+        await Show(second, 2, "full"); // the flash is still on screen: the colour is only remembered
+        Assert.Single(bridge.Put);
+
+        await Until(() => later.Count > 0);
+        Assert.Null(Assert.Single(later));
+        Assert.Equal(G("1", "#22C55E"), Sent(bridge.Put.Last())); // the flash's end shows it
+        await Show(second, 2, "critical");
+        Assert.Equal(G("1", "#FF3030"), Sent(bridge.Put.Last()));
+
+        await second.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Equal([Back("1"), Back("2")], bridge.Put.TakeLast(2).Select(Sent));
+    }
+
+    [Fact]
     public async Task The_end_of_the_Match_puts_every_touched_lamp_back()
     {
         var host = NewHost();
@@ -1177,6 +1228,7 @@ public sealed class HueTests
             foreach (var key in new[] { "on", "bri", "xy", "ct", "hue", "sat" })
                 if (body[key] is { } value) light[key] = value.DeepClone();
             if (body["xy"] is not null) light["colormode"] = "xy";
+            else if (body["ct"] is not null) light["colormode"] = "ct";
         }
 
         /// <summary>The refusal a bridge answers with for something it does not know any more.</summary>

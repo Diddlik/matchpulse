@@ -116,6 +116,9 @@ internal sealed class AreaClaims
     /// <summary>Whether any running event holds this area.</summary>
     public bool Holds(string area) => _held.Values.Any(areas => areas.Contains(area));
 
+    /// <summary>Whether a running event holds any area at all.</summary>
+    public bool Any => _held.Values.Any(areas => areas.Count > 0);
+
     /// <summary>Every event lets go: what is running restores nothing more.</summary>
     public void Clear() => _held.Clear();
 }
