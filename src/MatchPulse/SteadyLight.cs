@@ -113,6 +113,9 @@ internal sealed class AreaClaims
         if (_held.TryGetValue(owner, out var areas)) areas.Remove(area);
     }
 
+    /// <summary>Whether this event is held here and did not end yet, even when newer ones took all its areas.</summary>
+    public bool Has(string owner) => _held.ContainsKey(owner);
+
     /// <summary>Whether any running event holds this area.</summary>
     public bool Holds(string area) => _held.Values.Any(areas => areas.Contains(area));
 

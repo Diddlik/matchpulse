@@ -214,6 +214,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         var signature = string.Join("|", bridge.Steady.Sectors.OrderBy(s => s.Id, StringComparer.Ordinal)
             .Select(s => $"{s.Id}:{string.Join(",", s.Lights)}"));
         if (slot.SavedReady && slot.SectorSig == signature) return;
+        HoldRoomFlash(slot); // a room flash from before a mode change stays on screen for its own time
         foreach (var (id, state) in slot.FlashRestore) slot.Saved.TryAdd(id, Copy(state));
         var lights = (await GetAsync("lights", cancellationToken)).AsObject();
         if (slot.SectorSig != "") // the sectors changed: the lamps that left still show the steady colour
@@ -421,7 +422,9 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 if (ids is null) return; // the room or zone was deleted: there is nothing to flash
                 flash = ++slot.Flash; // this flash replaces the restore of the one before
                 slot.FlashRunning = true;
-                slot.Claims.Clear(); // a sector flash from before a mode change: its lamps are in FlashRestore and come back with this one's end
+                // A sector flash from before a mode change is still running: this flash takes over only the lamps it hits,
+                // and each of the two ends on its own time.
+                if (slot.Claims.Any) slot.Claims.Claim(Owner(flash), ids);
                 var lights = (await GetAsync("lights", cancellationToken)).AsObject();
                 // Keep the state from before the first of back-to-back flashes.
                 foreach (var id in ids) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
@@ -460,6 +463,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 }
                 if (areas.Count == 0) return;
                 var lights = (await GetAsync("lights", cancellationToken)).AsObject(); // when this fails nothing was sent, and no flash runs
+                HoldRoomFlash(slot); // a room flash from before a mode change keeps the lamps this one does not hit
                 flash = ++slot.Flash;
                 slot.FlashRunning = true;
                 slot.Sent.Clear(); // the lamps of this flash take the steady state again when it ends
@@ -467,7 +471,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 foreach (var id in areas) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
                 try
                 {
-                    slot.Claims.Claim($"s{flash}", areas);
+                    slot.Claims.Claim(Owner(flash), areas);
                     if (rule.Target != "")
                         foreach (var id in areas) await PutAsync($"lights/{id}/state", Colour(rule.Color, rule.Effect), cancellationToken);
                     else
@@ -481,6 +485,17 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         finally { if (flash >= 0) _ = AfterSectorFlashAsync(slot, ended, rule.DurationSeconds, flash); }
     }
 
+    /// <summary>The name a flash holds its lamps under.</summary>
+    static string Owner(int flash) => $"s{flash}";
+
+    /// <summary>A flash of another mode replaces the one before as a whole and holds no lamps by itself. When the
+    /// sectors take over while it runs, it holds the lamps it saved, so it ends on its own time and a sector flash or a
+    /// steady colour leaves them alone until then.</summary>
+    static void HoldRoomFlash(BridgeState slot)
+    {
+        if (slot.FlashRunning && slot.FlashRestore.Count > 0 && !slot.Claims.Any) slot.Claims.Claim(Owner(slot.Flash), slot.FlashRestore.Keys);
+    }
+
     /// <summary>When a sector flash is over: the lamps it still holds (a newer event took none of them over and the
     /// Match did not end) come back — the sector lamps to the colour that is valid by now, or dark while none is known,
     /// and the lamps without a sector by now to the state from before the Match, which wins over the flash's so a lamp
@@ -490,52 +505,63 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     {
         var remaining = ended.AddSeconds(seconds) - DateTime.UtcNow;
         if (remaining > TimeSpan.Zero) await Task.Delay(remaining);
-        await WithGateAsync(slot, CancellationToken.None, async () =>
+        await WithGateAsync(slot, CancellationToken.None, () => ReleaseAsync(slot, flash));
+    }
+
+    /// <summary>Brings back the lamps a flash still holds, whatever other flashes are running on other lamps; called
+    /// under the bridge's gate.</summary>
+    async Task ReleaseAsync(BridgeState slot, int flash)
+    {
+        var areas = slot.Claims.Expired(Owner(flash));
+        if (areas.Count == 0) return; // a newer event or the Match took these lamps over
+        var last = !slot.Claims.Any;
+        if (last) slot.FlashRunning = false; // no flash is on screen any more: a Player state is painted at once again
+        // A flash from before a mode change can end in a Match whose steady light shows one colour on a room; a
+        // Player state that arrived meanwhile was only remembered.
+        var room = slot.MatchActive && slot.SectorSig == "" && slot.SteadyGroup != "" ? slot.Steady : null;
+        try
         {
-            var areas = slot.Claims.Expired($"s{flash}");
-            if (areas.Count == 0) return; // a newer event or the Match took these lamps over
-            var last = !slot.Claims.Any;
-            if (last) slot.FlashRunning = false; // no flash is on screen any more: a Player state is painted at once again
-            // A flash from before a mode change can end in a Match whose steady light shows one colour on a room; a
-            // Player state that arrived meanwhile was only remembered.
-            var room = slot.MatchActive && slot.SectorSig == "" && slot.SteadyGroup != "" ? slot.Steady : null;
-            try
+            List<string> back;
+            Exception? steadyFailed = null; // one lamp that refuses its colour does not hold up the others
+            if (slot.MatchActive)
             {
-                List<string> back;
-                if (slot.MatchActive)
+                // A lamp the Match's save does not hold comes into it from the flash's save.
+                foreach (var id in areas) if (slot.FlashRestore.TryGetValue(id, out var state)) slot.Saved.TryAdd(id, Copy(state));
+                back = [];
+                var steady = slot.Settings ?? bridge.Steady; // the settings that are current now, not those of the sink the flash started in
+                foreach (var id in areas.OrderBy(id => id, StringComparer.Ordinal))
                 {
-                    // A lamp the Match's save does not hold comes into it from the flash's save.
-                    foreach (var id in areas) if (slot.FlashRestore.TryGetValue(id, out var state)) slot.Saved.TryAdd(id, Copy(state));
-                    back = [];
-                    var steady = slot.Settings ?? bridge.Steady; // the settings that are current now, not those of the sink the flash started in
-                    foreach (var id in areas.OrderBy(id => id, StringComparer.Ordinal))
+                    (string Color, int Brightness)? shown;
+                    if (room is not null && slot.SteadyLights.Contains(id))
                     {
-                        if (room is not null && slot.SteadyLights.Contains(id)) continue; // the room's colour covers it
-                        if (slot.SectorSig == "" || !slot.SectorMap.TryGetValue(id, out var sector)) { back.Add(id); continue; } // it left its sector meanwhile
-                        var shown = slot.Player is { } player ? steady.ShowSector(sector, player) : null;
-                        var body = shown is { } colour ? Colour(colour.Color, "solid", colour.Brightness) : Off();
-                        try
-                        {
-                            await PutAsync($"lights/{id}/state", body, CancellationToken.None);
-                            slot.Sent[id] = body.ToJsonString();
-                        }
-                        catch (Exception e) when (Gone(e)) { slot.Saved.Remove(id); }
+                        if (last) continue; // the room's colour, sent below, covers it
+                        shown = room;       // the room still has a flash on other lamps: this lamp alone takes the colour
                     }
+                    else if (slot.SectorSig == "" || !slot.SectorMap.TryGetValue(id, out var sector)) { back.Add(id); continue; } // it left its sector meanwhile
+                    else shown = slot.Player is { } player ? steady.ShowSector(sector, player) : null;
+                    var body = shown is { } colour ? Colour(colour.Color, "solid", colour.Brightness) : Off();
+                    try
+                    {
+                        await PutAsync($"lights/{id}/state", body, CancellationToken.None);
+                        slot.Sent[id] = body.ToJsonString();
+                    }
+                    catch (Exception e) when (Gone(e)) { slot.Saved.Remove(id); }
+                    catch (Exception e) { steadyFailed ??= e; }
                 }
-                else back = [.. areas];
-                // The lamps back come from the Match's save, which won over the flash's where both hold one, so a lamp
-                // that left its sector goes back to the state before the Match and shows no steady colour.
-                var failed = await SendBackAsync(slot.MatchActive ? slot.Saved : slot.FlashRestore, back, CancellationToken.None);
-                foreach (var id in areas) slot.FlashRestore.Remove(id);
-                if (last && room is { } now)
-                    await PutAsync($"groups/{slot.SteadyGroup}/action", Colour(now.Color, "solid", now.Brightness), CancellationToken.None);
-                later?.Invoke(this, failed.Count > 0 ? failed[0].Error : null);
             }
-            catch (Exception e)
-            {
-                later?.Invoke(this, e);
-            }
-        });
+            else back = [.. areas];
+            // The lamps back come from the Match's save, which won over the flash's where both hold one, so a lamp
+            // that left its sector goes back to the state before the Match and shows no steady colour.
+            var failed = await SendBackAsync(slot.MatchActive ? slot.Saved : slot.FlashRestore, back, CancellationToken.None);
+            foreach (var id in areas) slot.FlashRestore.Remove(id);
+            if (last && room is { } now)
+                await PutAsync($"groups/{slot.SteadyGroup}/action", Colour(now.Color, "solid", now.Brightness), CancellationToken.None);
+            later?.Invoke(this, steadyFailed ?? (failed.Count > 0 ? failed[0].Error : null));
+        }
+        catch (Exception e)
+        {
+            later?.Invoke(this, e);
+        }
     }
 
     /// <summary>A scene rule without a selected scene. While the steady light owns the lights of a running Match it is
@@ -563,6 +589,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         if (remaining > TimeSpan.Zero) await Task.Delay(remaining);
         await WithGateAsync(slot, CancellationToken.None, async () =>
         {
+            if (slot.Claims.Has(Owner(flash))) { await ReleaseAsync(slot, flash); return; } // it ran beside a sector flash
             if (flash != slot.Flash) return; // a newer flash, or the end of the Match, takes over
             var steady = slot.Steady;
             if (slot.MatchActive) foreach (var (id, state) in slot.FlashRestore) slot.Saved.TryAdd(id, Copy(state));

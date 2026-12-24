@@ -1085,6 +1085,116 @@ public sealed class HueTests
         Assert.Equal([Back("1"), Back("2")], bridge.Put.TakeLast(2).Select(Sent));
     }
 
+    static HueRule SectorFlash(string on, string sector, double seconds) =>
+        new($"r-{on}", on, "flash", "1", "#FF0000", "blink", seconds, Target: sector);
+
+    /// <summary>Whether a lamp shows this colour now.</summary>
+    static bool Shows(FakeBridge bridge, string id, string hex) =>
+        (bool)bridge.Light(id)["on"]! && bridge.Light(id)["xy"]!.ToJsonString() == HueSink.Colour(hex, "solid", 255)["xy"]!.ToJsonString();
+
+    [Fact]
+    public async Task A_short_sector_flash_ends_on_time_while_a_longer_one_runs_on_other_lamps()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SectorBridge(host, "sectors", SectorFlash("kill", "p1", 0.3), SectorFlash("death", "health", 1.5)), (_, e) => later.Add(e));
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 1, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await sink.SendAsync(Event("death"), default);
+        await Show(sink, 1, "middle"); // only remembered on the flashing lamps
+
+        await Until(() => later.Count == 1);
+        Assert.True(Shows(bridge, "2", "#A020F0")); // back on its plate colour
+        Assert.True(Shows(bridge, "1", "#FF0000")); // the longer flash goes on
+        await Until(() => later.Count == 2);
+        Assert.True(Shows(bridge, "1", "#EAB308"));
+        Assert.All(later, Assert.Null);
+    }
+
+    [Fact]
+    public async Task A_short_sector_flash_from_before_a_mode_change_gives_its_lamp_the_room_colour_while_a_longer_one_runs()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var first = new HueSink(new HttpClient(bridge),
+            SectorBridge(host, "sectors", SectorFlash("kill", "p1", 0.4), SectorFlash("death", "health", 1.5)), (_, e) => later.Add(e));
+        await first.SendAsync(Event("kill"), default); // no Match yet
+        await first.SendAsync(Event("death"), default);
+        var second = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1"));
+        await first.ReplacedAsync([second]);
+        await second.SendAsync(Match("match_started", "redsec"), default);
+        await Show(second, 2, "full");
+
+        await Until(() => later.Count == 1);
+        Assert.Equal($"lights/2/state {HueSink.Colour("#22C55E", "solid", 255).ToJsonString()}", Sent(bridge.Put.Last()));
+        Assert.True(Shows(bridge, "1", "#FF0000")); // the longer flash goes on
+        await Until(() => later.Count == 2);
+        Assert.Equal(G("1", "#22C55E"), Sent(bridge.Put.Last()));
+        Assert.All(later, Assert.Null);
+
+        await second.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Equal([Back("1"), Back("2")], bridge.Put.TakeLast(2).Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_sector_flash_ends_on_time_while_a_longer_room_flash_of_another_mode_runs_on_other_lamps()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var first = new HueSink(new HttpClient(bridge), SectorBridge(host, "sectors", SectorFlash("kill", "p1", 0.4)), (_, e) => later.Add(e));
+        await first.SendAsync(Event("kill"), default); // lamp 2, no Match yet
+        var second = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r2", "death", "flash", "2", "#0000FF", "blink", 1.5)), (_, e) => later.Add(e));
+        await first.ReplacedAsync([second]);
+        await second.SendAsync(Match("match_started", "redsec"), default);
+        await Show(second, 2, "full");
+        await second.SendAsync(Event("death"), default); // lamp 3
+
+        await Until(() => later.Count == 1);
+        Assert.True(Shows(bridge, "2", "#22C55E"));
+        Assert.True(Shows(bridge, "3", "#0000FF")); // the room flash goes on
+        await Until(() => later.Count == 2);
+        Assert.Contains(Back("3"), bridge.Put.TakeLast(2).Select(Sent));
+        Assert.Equal(G("1", "#22C55E"), Sent(bridge.Put.Last()));
+        Assert.All(later, Assert.Null);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_room_flash_from_before_a_change_to_the_sectors_ends_on_its_own_time(bool match)
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var first = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "death", "flash", "1", "#0000FF", "blink", 0.5)), (_, e) => later.Add(e));
+        await first.SendAsync(Event("death"), default); // lamps 1 and 2, no Match yet
+        var second = new HueSink(new HttpClient(bridge), SectorBridge(host, "sectors", SectorFlash("kill", "p2", 1.5)), (_, e) => later.Add(e));
+        await first.ReplacedAsync([second]);
+        if (match)
+        {
+            await second.SendAsync(Match("match_started", "redsec"), default);
+            await Show(second, 2, "full");
+        }
+        await second.SendAsync(Event("kill"), default); // lamp 3, longer
+        Assert.True(Shows(bridge, "1", "#0000FF"));     // neither the Match nor the sector flash cut it short
+
+        await Until(() => later.Count == 1);
+        Assert.True(Shows(bridge, "3", "#FF0000"));
+        if (match) Assert.True(Shows(bridge, "1", "#22C55E") && Shows(bridge, "2", "#A020F0"));
+        else Assert.Equal([Back("1"), Back("2")], bridge.Put.TakeLast(2).Select(Sent).Order());
+        await Until(() => later.Count == 2);
+        if (match) Assert.True(Shows(bridge, "3", "#A020F0"));
+        else Assert.Equal(Back("3"), Sent(bridge.Put.Last()));
+        Assert.All(later, Assert.Null);
+    }
+
     [Fact]
     public async Task The_end_of_the_Match_puts_every_touched_lamp_back()
     {
