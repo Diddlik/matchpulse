@@ -36,7 +36,12 @@ public sealed class MatchDetector
     // The armour plate blocks are purple and the health bar green; the bands are wide enough for the translucent
     // HUD over bright backgrounds (purple there loses saturation down to about 120) and far from grey and grass.
     static readonly (Scalar, Scalar)[] PlatesPurple = [(new(133, 80, 120), new(152, 255, 255))];
-    static readonly (Scalar, Scalar)[] HealthGreen = [(new(55, 140, 140), new(72, 255, 255))];
+    // The translucent health bar takes on the scene behind it: hue 46-74 and saturation down to about 100 over sand, walls
+    // and fire. It is white while the Player heals, and pulses between salmon and white at critical health. The darker red
+    // of the health just lost, drawn right of the fill, stays below the salmon's brightness.
+    static readonly (Scalar, Scalar)[] HealthGreen = [(new(40, 85, 140), new(78, 255, 255))];
+    static readonly (Scalar, Scalar)[] HealthWhite = [(new(0, 0, 235), new(180, 60, 255))];
+    static readonly (Scalar, Scalar)[] HealthSalmon = [(new(0, 60, 225), new(10, 175, 255)), (new(172, 60, 225), new(180, 175, 255))];
     // The health bar of the native 1920x1080 HUD layout (the en_* uploads) is a pale green, its saturation far below
     // the vivid green of the own recordings; the purple blocks match the same band in both layouts.
     static readonly (Scalar, Scalar)[] HealthGreenPale = [(new(40, 25, 150), new(100, 90, 255))];
@@ -90,12 +95,15 @@ public sealed class MatchDetector
     // REDSEC: the Player's armour plates (0-2 blocks above the health bar) and the level of their health bar, read
     // column-wise over its width. Both stop at the spectate label's first check (while the Player spectates or is
     // dead) and are learned again afterwards; the first value is only learned and a change needs K consecutive checks
-    // (Cue.PlatesLeft.K, Cue.HealthLevel.K). The plates need the health bar above Cue.HealthBar's visibility threshold;
-    // the health is read on its own, so a bar that reads cleanly is read even below it. Only confirmed changes are
-    // sent: plates_zero, plates_one or plates_two, and health_full, health_middle or health_critical
+    // (Cue.PlatesLeft.K, Cue.HealthLevel.K). The plates are read only while the health bar is on screen. Only confirmed
+    // changes are sent: plates_zero, plates_one or plates_two, and health_full, health_middle or health_critical
     // (>= 80 %, 25-79 %, < 25 %) with the measured health as a whole percent.
     readonly LevelTally<int> _plates = new(Cue.PlatesLeft.K);
     readonly LevelTally<string> _health = new(Cue.HealthLevel.K);
+    // The native 1920x1080 layout has its bars where the usual one has the minimap, whose colours can pass for a bar.
+    // So once the usual layout's bar was read for K consecutive checks, the native one is ignored for the rest of the Match.
+    readonly Hysteresis _usualBar = new(Cue.HealthLevel.K);
+    bool _usualLayout, _nativeRead;
 
     // A Kill Badge is a Kill only shortly after a Kill Marker, and each Kill Marker confirms at most one kill:
     // the Squad finishing the Player's knockdown, or a squad wipe killing it, adds a Kill Badge without one.
@@ -209,17 +217,27 @@ public sealed class MatchDetector
             _health.Reset();
             return;
         }
-        // No health bar above Cue.HealthBar's visibility threshold in either layout means no plate bar on screen
-        // (knocked down, menus, redeploy): the running plate confirmation is dropped and the last confirmed value
-        // stays, so checks across the gap never add up to a change. The fill reading below does not share the gate:
-        // a bar that reads cleanly is read even below the threshold (a bar on its last sliver of health).
-        var healthVisible = ColourShare(frame.Image, Cue.HealthBar, HealthGreen) >= Cue.HealthBar.Threshold
-            || ColourShare(frame.Image, Cue.HealthBarNative, HealthGreenPale) >= Cue.HealthBar.Threshold;
-        if (healthVisible)
+        // No health bar in either layout means no plate bar on screen (knocked down, menus, redeploy): the running
+        // confirmations are dropped and the last confirmed values stay, so checks across the gap never add up to a change.
+        var usual = HealthFill(frame.Image);
+        if (_usualBar.Update(usual is not null, frame.Timestamp) is not null && !_usualLayout)
         {
-            var left = Math.Max(ColourShare(frame.Image, Cue.PlatesLeft, PlatesPurple), ColourShare(frame.Image, Cue.PlatesLeftNative, PlatesPurple));
-            var right = Math.Max(ColourShare(frame.Image, Cue.PlatesRight, PlatesPurple), ColourShare(frame.Image, Cue.PlatesRightNative, PlatesPurple));
-            var plates = (left >= Cue.PlatesLeft.Threshold ? 1 : 0) + (right >= Cue.PlatesLeft.Threshold ? 1 : 0);
+            _usualLayout = true;
+            if (_nativeRead) // what was learned came from the minimap
+            {
+                _plates.Reset();
+                _health.Reset();
+            }
+        }
+        var native = usual is null && !_usualLayout;
+        var nativeVisible = native && ColourShare(frame.Image, Cue.HealthBarNative, HealthGreenPale) >= Cue.HealthBarNative.Threshold;
+        var percent = native ? FillLevel(frame.Image, Cue.HealthLevelNative, HealthGreenPale) : usual;
+        _nativeRead |= nativeVisible || (native && percent is not null);
+        if (usual is not null || nativeVisible)
+        {
+            var left = ColourShare(frame.Image, native ? Cue.PlatesLeftNative : Cue.PlatesLeft, PlatesPurple);
+            var right = ColourShare(frame.Image, native ? Cue.PlatesRightNative : Cue.PlatesRight, PlatesPurple);
+            var plates = (left >= Cue.PlatesLeft.Threshold ? 1 : 0) + (right >= Cue.PlatesRight.Threshold ? 1 : 0);
             if (_plates.Update(plates, frame.Timestamp) is { } change)
             {
                 _log.LogInformation("Cue {Cue} seen: {Plates} plates at {At:O}", Cue.PlatesLeft.Name, change.Value, change.At);
@@ -227,14 +245,13 @@ public sealed class MatchDetector
             }
         }
         else _plates.Drop();
-        // The health is read on its own: a missing bar reads nothing (no green at the region's left edge) and a
-        // covered or contradictory one reads nothing either, so those keep the last confirmed level.
-        if (HealthPercent(frame.Image) is { } percent)
+        // A covered or contradictory health bar reads nothing and keeps the last confirmed level.
+        if (percent is { } health)
         {
-            if (_health.Update(HealthStep(percent), frame.Timestamp) is { } level)
+            if (_health.Update(HealthStep(health), frame.Timestamp) is { } level)
             {
-                _log.LogInformation("Cue {Cue} seen: {Level} health ({Percent} %) at {At:O}", Cue.HealthLevel.Name, level.Value, percent, level.At);
-                events.Add(Emit("health_" + level.Value, level.At, new() { ["health"] = Count(percent) }));
+                _log.LogInformation("Cue {Cue} seen: {Level} health ({Percent} %) at {At:O}", Cue.HealthLevel.Name, level.Value, health, level.At);
+                events.Add(Emit("health_" + level.Value, level.At, new() { ["health"] = Count(health) }));
             }
         }
         else _health.Drop();
@@ -260,24 +277,21 @@ public sealed class MatchDetector
     /// <summary>The health level of a whole percent of health: full at 80 % and above, middle from 25 %, critical below.</summary>
     public static string HealthStep(int percent) => percent >= 80 ? "full" : percent >= 25 ? "middle" : "critical";
 
-    // The Player's health as a whole percent, from the layout whose health bar shows more (the vivid green of the own
-    // recordings or the pale green of the native 1920x1080 uploads), falling back to the other layout when the higher
-    // share does not read cleanly (e.g. a near-empty bar alongside background green in the other layout's spot).
-    // Null while neither bar reads cleanly.
-    int? HealthPercent(Mat image)
+    // The Player's health as a whole percent in the usual layout, whatever colour the bar has at the moment. Null while it
+    // does not read cleanly, or while the strip above it has the same colour: then it is the scene, not a bar.
+    static int? HealthFill(Mat image)
     {
-        var vivid = ColourShare(image, Cue.HealthBar, HealthGreen);
-        var pale = ColourShare(image, Cue.HealthBarNative, HealthGreenPale);
-        return vivid >= pale
-            ? FillLevel(image, Cue.HealthLevel, HealthGreen) ?? FillLevel(image, Cue.HealthLevelNative, HealthGreenPale)
-            : FillLevel(image, Cue.HealthLevelNative, HealthGreenPale) ?? FillLevel(image, Cue.HealthLevel, HealthGreen);
+        foreach (var bands in new[] { HealthGreen, HealthWhite, HealthSalmon })
+            if (FillLevel(image, Cue.HealthLevel, bands) is { } percent)
+                return ColourShare(image, Cue.HealthGap, bands, percent / 100.0) > Cue.HealthGap.Threshold ? null : percent;
+        return null;
     }
 
     /// <summary>
-    /// The fill of a health bar as a whole percent: the run of green columns from the bar's left edge rightwards, a
-    /// small gap tolerated within it. Null while the bar does not read cleanly:
-    /// nothing green at its left edge, or green beyond the run (the bar covered, or the scene matching the band).
-    /// A column counts as green once enough of its rows fall in the bands.
+    /// The fill of a health bar as a whole percent: the run of filled columns from the bar's left edge rightwards, a
+    /// small gap tolerated. A column is filled when most of its core rows fall in the bands; the bar's blurred edge rows
+    /// and the frame drawn around a critical bar stay out. Null while the bar does not read cleanly: nothing filled at its
+    /// left edge, or more than a few filled columns beyond the run (the bar covered, or the scene matching the bands).
     /// </summary>
     internal static int? FillLevel(Mat image, Cue cue, (Scalar Low, Scalar High)[] bands)
     {
@@ -290,25 +304,26 @@ public sealed class MatchDetector
             using var band = hsv.InRange(low, high);
             Cv2.BitwiseOr(mask, band, mask);
         }
-        const int FillMinRows = 3, FillMaxGap = 3;
+        const int FillMaxGap = 3;
         var (width, height) = (mask.Cols, mask.Rows);
-        var green = new bool[width];
+        var (top, bottom) = ((int)Math.Round(height * 0.2), (int)Math.Round(height * 0.8));
+        var few = Math.Max(2, width / 60);
+        var filled = new bool[width];
         for (var x = 0; x < width; x++)
         {
             var rows = 0;
-            for (var y = 0; y < height; y++) if (mask.At<byte>(y, x) != 0) rows++;
-            green[x] = rows >= FillMinRows;
+            for (var y = top; y < bottom; y++) if (mask.At<byte>(y, x) != 0) rows++;
+            filled[x] = rows * 2 > bottom - top;
         }
-        if (!green[0]) return null;
-        var end = 0;
-        var gap = 0;
-        for (var x = 0; x < green.Length; x++)
+        var end = Array.IndexOf(filled, true);
+        if (end < 0 || end >= few) return null;
+        for (var (x, gap) = (end, 0); x < width && gap <= FillMaxGap; x++)
         {
-            if (green[x]) { end = x; gap = 0; }
-            else if (++gap > FillMaxGap) break;
+            if (filled[x]) (end, gap) = (x, 0);
+            else gap++;
         }
-        for (var x = end + 1; x < green.Length; x++) if (green[x]) return null;
-        return (int)Math.Round(100.0 * (end + 1) / green.Length);
+        if (end < 1 || filled.Skip(end + 1).Count(f => f) >= few) return null;
+        return (int)Math.Round(100.0 * (end + 1) / width);
     }
 
     void Knockdowns(Frame frame, List<GameEvent> events)
@@ -324,8 +339,9 @@ public sealed class MatchDetector
             // nor when it was already showing as the Match started (watching began mid-Match).
             if (marker >= 0 || (_knockdownBadgesSeenEmpty && !(knock.At - _killBadgeAt <= KillMarkerWindow)))
             {
+                var markerAt = marker >= 0 ? _killMarkers[marker] : knock.At; // EmitKnockdown removes markers from the list
                 if (_pendingKnockdown is { } older) EmitKnockdown(older, events);
-                _pendingKnockdown = (knock.At, marker >= 0 ? _killMarkers[marker] : knock.At);
+                _pendingKnockdown = (knock.At, markerAt);
             }
         }
         if (_pendingKnockdown is { } pending && frame.Timestamp > pending.KillMarker + KillMarkerWindow)
@@ -487,6 +503,8 @@ public sealed class MatchDetector
         _pendingFinish = null;
         _plates.Reset();
         _health.Reset();
+        _usualBar.Reset();
+        _usualLayout = _nativeRead = false;
         _state = null; // the state ends with the Match; no empty report is sent
     }
 
@@ -632,9 +650,11 @@ public sealed class MatchDetector
     }
 
     // The share of a Cue region's pixels that fall in one of the HSV bands.
-    static double ColourShare(Mat image, Cue cue, (Scalar Low, Scalar High)[] bands)
+    // With width, only that part of the region from its left edge counts.
+    static double ColourShare(Mat image, Cue cue, (Scalar Low, Scalar High)[] bands, double width = 1)
     {
-        using var region = cue.Crop(image);
+        using var whole = cue.Crop(image);
+        using var region = new Mat(whole, new Rect(0, 0, Math.Clamp((int)(whole.Cols * width), 1, whole.Cols), whole.Rows));
         using var hsv = region.CvtColor(ColorConversionCodes.BGR2HSV);
         var inside = 0;
         foreach (var (low, high) in bands)
@@ -655,7 +675,8 @@ public sealed class MatchDetector
         if (max < Cue.KillCounterFlash.Threshold) return false;
 
         // Most bright pixels of the located skull must be green.
-        using var hsv = new Mat(region, new Rect(at, _killCounter.Size())).CvtColor(ColorConversionCodes.BGR2HSV);
+        using var skull = new Mat(region, new Rect(at, _killCounter.Size())); // undisposed it would keep the whole frame
+        using var hsv = skull.CvtColor(ColorConversionCodes.BGR2HSV);
         using var bright = hsv.InRange(new Scalar(0, 0, 151), new Scalar(180, 255, 255));
         using var green = hsv.InRange(new Scalar(35, 51, 151), new Scalar(85, 255, 255));
         return green.CountNonZero() > 0.5 * bright.CountNonZero();

@@ -73,10 +73,9 @@ public class HealthDetectionTests
     }
 
     [Fact]
-    public void A_near_empty_bar_below_the_visibility_threshold_still_confirms_its_change()
+    public void A_near_empty_bar_still_confirms_its_change()
     {
-        // 2 % fills about 5 of the 240 columns, too little green to pass Cue.HealthBar's 0.03 visibility check;
-        // the clean fill reading recognises the bar anyway, so the confirmed change is a single health_critical.
+        // 2 % fills about 5 of the 240 columns; the change is a single health_critical.
         var events = Run(Health(100, 10), Health(2, 10));
 
         var health = Assert.Single(events);
@@ -250,6 +249,59 @@ public class HealthDetectionTests
         Assert.Equal(["health_middle"], events.Select(e => e.Type));
     }
 
+    // Snippets of the recordings from 2026-12-22 and 2026-12-23, where the bar is not the plain green.
+    [Theory]
+    [InlineData("full-over-bright.png")] // was read as 13 %, a false health_critical
+    [InlineData("full-over-orange.png")]
+    public void A_full_bar_over_a_bright_scene_stays_full(string file)
+    {
+        var (events, states) = EventsAndStates(Plate(file, 10), Plate("plates-two.png", 10), Plate(file, 10));
+
+        Assert.Empty(events);
+        Assert.Equal([(2, "full")], states.Select(s => (s.Plates, s.Health)).ToList());
+    }
+
+    [Fact]
+    public void Critical_health_pulsing_between_salmon_and_white_yields_one_health_critical()
+    {
+        var pulse = Enumerable.Range(0, 5).SelectMany(_ => Plate("critical-salmon.png", 2).Concat(Plate("critical-white.png", 1))).ToArray();
+        var events = Run(Plate("plates-one.png", 10), pulse);
+
+        var health = Assert.Single(events);
+        Assert.Equal("health_critical", health.Type);
+        Assert.InRange(int.Parse(health.Data["health"]), 13, 16);
+        Assert.Equal(Start.AddSeconds(1), health.OccurredAt);
+    }
+
+    [Fact]
+    public void The_white_bar_while_healing_is_read_with_its_plates()
+    {
+        var states = States(Plate("plates-zero.png", 10), Plate("healing-white.png", 10), Plate("plates-two.png", 10));
+
+        // plates-zero 48 %, healing at 76 % with two plates, then full.
+        Assert.Equal([(0, "middle"), (2, "middle"), (2, "full")], states.Select(s => (s.Plates, s.Health)).ToList());
+    }
+
+    [Fact]
+    public void A_scene_in_the_bars_colour_is_no_bar()
+    {
+        var scene = BlankFrame();
+        Cv2.Rectangle(scene, new Rect(600, 1250, 400, 150), new Scalar(255, 255, 255), -1);
+
+        Assert.Empty(States(Health(50, 10), Enumerable.Repeat(scene, 10).ToArray()).Skip(1));
+    }
+
+    [Fact]
+    public void The_minimap_is_not_read_as_the_native_bar_once_the_usual_bar_was_seen()
+    {
+        // The usual bar is gone and a pale green patch of the minimap lies where the native layout has its bar.
+        var minimap = BlankFrame();
+        var region = Cue.HealthLevelNative.Region(minimap.Size());
+        Cv2.Rectangle(minimap, new Rect(region.X, region.Y, 6, region.Height), PaleGreen(55, 60, 240), -1);
+
+        Assert.Empty(Run(Health(100, 10), Enumerable.Repeat(minimap, 10).ToArray(), Health(100, 10)));
+    }
+
     [Fact]
     public void Plates_and_health_changing_together_yield_one_event_each()
     {
@@ -315,7 +367,7 @@ public class HealthDetectionTests
         Assert.Null(dead.Plates);
         Assert.Null(dead.Health);
 
-        // The bar back at 2 %: too little green for the plate bar's visibility check, so only the health is read.
+        // The bar back at 2 %, with no plates above it.
         var states = States(Health(100, 10), Spectating(100, 6), Blank(60), Health(2, 10));
 
         // The death: both values unknown, reported once.
@@ -324,11 +376,11 @@ public class HealthDetectionTests
         Assert.Null(deadAll.Plates);
         Assert.Null(deadAll.Health);
         // Dead stays through the blank frames, well past DeathRearm (5 s), and ends with the first level learned
-        // again; the plates stay unknown until one is read, they are not taken from before the death.
+        // again; the plates are read anew with it, they are not taken from before the death.
         var back = states[^1];
         Assert.False(back.Dead);
         Assert.Equal("critical", back.Health);
-        Assert.Null(back.Plates);
+        Assert.Equal(0, back.Plates);
         Assert.Equal(3, states.Count);
     }
 

@@ -88,7 +88,7 @@ Every event is a JSON object, the same for every target:
 | `kill` | you kill an opponent; in REDSEC already when you knock him down (finishing him later adds no second kill) | `kills`: your kills in this match so far |
 | `knockdown` | you knock an opponent down (REDSEC), together with its `kill` | – |
 | `death` | you are eliminated and spectate (REDSEC, German game language so far) | – |
-| `plates_zero`, `plates_one`, `plates_two` | your armour plates in REDSEC changed to 0, 1 or 2 (the first value of a match is only learned, not sent; not paused while spectating with the English game language, see Limits) | `plates`: `0`, `1`, `2` |
+| `plates_zero`, `plates_one`, `plates_two` | your armour plates in REDSEC changed to 0, 1 or 2; a damaged plate counts until it is empty (the first value of a match is only learned, not sent; not paused while spectating with the English game language, see Limits) | `plates`: `0`, `1`, `2` |
 | `health_full`, `health_middle`, `health_critical` | your health in REDSEC crossed a level: full at 80 % and above, middle from 25 %, critical below (the first level of a match is only learned, not sent; not paused while spectating with the English game language, see Limits) | `health`: your health as a whole percent |
 | `match_ended` | victory or defeat screen, game closed, or the HUD gone for 2 minutes | `result`: `victory`, `defeat`, `unknown`; `reason`: `end_screen`, `hud_lost`, `game_exited`, `stopped`; `kills`; `game`: `redsec`, `multiplayer` |
 

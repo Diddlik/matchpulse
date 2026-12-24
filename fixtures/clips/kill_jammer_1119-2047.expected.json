@@ -10,9 +10,16 @@
   "events": [
     {
       "type": "plates_zero",
-      "offset": 1.1,
+      "offset": 0.8,
       "data": {
         "plates": "0"
+      }
+    },
+    {
+      "type": "health_middle",
+      "offset": 1.0,
+      "data": {
+        "health": "48"
       }
     },
     {
@@ -23,5 +30,5 @@
       }
     }
   ],
-  "notes": "Jammer active: counter bar and Kill Feed hidden, so no in-match HUD Cue and no match_started from this clip alone. Score Popup still visible: Knockdown Badge at ~1.5 s, Kill Badge at ~2.1 s. One kill, the knockdown must not produce one. A detector that requires an open Match will emit nothing here unless the Match was started earlier; test with an already-started Match. Plates (ticket C290CA170DB7): both armour plates are gone between 0.5 s and 0.7 s (the squad panel stays visible under the Jammer, the health bar dips to 0.004-0.015 from 0.7 s to 1.0 s while it re-renders), so plates_zero at 1.1 s."
+  "notes": "Jammer active: counter bar and Kill Feed hidden, so no in-match HUD Cue and no match_started from this clip alone. Score Popup still visible: Knockdown Badge at ~1.5 s, Kill Badge at ~2.1 s. One kill, the knockdown must not produce one. A detector that requires an open Match will emit nothing here unless the Match was started earlier; test with an already-started Match. Plates (ticket C290CA170DB7): both armour plates are gone at 0.8 s (the squad panel stays visible under the Jammer), so plates_zero at 0.8 s; the health falls from 100 % over 83 % to 48 % at 1.0 s over an orange scene, so health_middle."
 }

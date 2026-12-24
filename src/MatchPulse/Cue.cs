@@ -55,41 +55,39 @@ public sealed record Cue(string Name, string Template, Rect2d SearchRegion, doub
 
     /// <summary>REDSEC: the left armour plate block of the Player's plate bar, bottom left above the health bar.
     /// A colour Cue with no template: scored as the share of plate-purple pixels (MatchDetector). Measured on the clips:
-    /// a filled block 1.0, an empty grey block at most 0.003, a partly drained one about 0.46 over a bright background.</summary>
-    public static readonly Cue PlatesLeft = new("plates_left", "", new Rect2d(0.2640, 0.9140, 0.0400, 0.0055), 0.4, 3);
+    /// a filled block 1.0, an empty grey block at most 0.005. A damaged plate drains to the left and still protects, so a block
+    /// counts until it is empty: the last slivers measure 0.02-0.05 (samples of 2026-12-22 and 2026-12-23).</summary>
+    public static readonly Cue PlatesLeft = new("plates_left", "", new Rect2d(0.2640, 0.9140, 0.0400, 0.0055), 0.015, 3);
 
     /// <inheritdoc cref="PlatesLeft"/>
-    public static readonly Cue PlatesRight = new("plates_right", "", new Rect2d(0.3130, 0.9140, 0.0400, 0.0055), 0.4, 3);
-
-    /// <summary>REDSEC: the Player's health bar under the plate bar, matched as the share of bar-green pixels.
-    /// Only as the check that the plate bar is on screen: a knocked or dead Player and menus hide it (at most 0.015 then);
-    /// while shown it measures 0.05-1.0 depending on the Player's health. The threshold sits in the measured gap
-    /// (0.015 hidden, 0.05 shown), so a bar on its last sliver of health still counts as visible.</summary>
-    public static readonly Cue HealthBar = new("health_bar", "", new Rect2d(0.2640, 0.9255, 0.0890, 0.0055), 0.03, 1);
+    public static readonly Cue PlatesRight = new("plates_right", "", new Rect2d(0.3130, 0.9140, 0.0400, 0.0055), 0.015, 3);
 
     // The native 1920x1080 HUD layout (measured on the third-party uploads fixtures/clips/en_*, docs/poc/01-report.md):
-    // the squad panel sits further left and its health bar is a paler green. The plate check reads the blocks and the
-    // health bar in both layouts and takes the higher share; the regions read 0.000 in the own recordings' frames.
+    // the squad panel sits further left and its health bar is a paler green. MatchDetector
+    // reads this layout only until the usual one is confirmed: in the usual one the minimap lies in these regions.
 
     /// <summary>REDSEC: the left armour plate block in the native 1920x1080 HUD layout, see <see cref="PlatesLeft"/>.
     /// A filled block scores 0.56-0.83 here (a partly drained one over a bright scene 0.56), an empty grey block 0.000.</summary>
-    public static readonly Cue PlatesLeftNative = new("plates_left_native", "", new Rect2d(304 / 1920.0, 984 / 1080.0, 88 / 1920.0, 12 / 1080.0), 0.4, 3);
+    public static readonly Cue PlatesLeftNative = new("plates_left_native", "", new Rect2d(304 / 1920.0, 984 / 1080.0, 88 / 1920.0, 12 / 1080.0), 0.015, 3);
 
     /// <inheritdoc cref="PlatesLeftNative"/>
-    public static readonly Cue PlatesRightNative = new("plates_right_native", "", new Rect2d(398 / 1920.0, 984 / 1080.0, 88 / 1920.0, 12 / 1080.0), 0.4, 3);
+    public static readonly Cue PlatesRightNative = new("plates_right_native", "", new Rect2d(398 / 1920.0, 984 / 1080.0, 88 / 1920.0, 12 / 1080.0), 0.015, 3);
 
-    /// <inheritdoc cref="HealthBar"/> In the native 1920x1080 layout the bar is pale green (matched by its own band in
-    /// MatchDetector): at most 0.005 while hidden there, 0.33-0.80 while shown, so the same threshold 0.03 applies.</summary>
+    /// <summary>REDSEC: the check that the plate bar is on screen in the native 1920x1080 layout. The bar is pale green
+    /// there (its own band in MatchDetector): at most 0.005 while hidden, 0.33-0.80 while shown.</summary>
     public static readonly Cue HealthBarNative = new("health_bar_native", "", new Rect2d(304 / 1920.0, 998 / 1080.0, 182 / 1920.0, 10 / 1080.0), 0.03, 1);
 
-    // The fill of the health bar is read column-wise over the bar's whole width (MatchDetector.HealthLevel):
-    // the green columns from the bar's left edge rightwards, a small gap tolerated, green beyond the fill unreadable.
-    // These regions are wider than HealthBar / HealthBarNative, which only check that the bar is on screen.
+    // The fill of the health bar is read column-wise over the bar's whole width (MatchDetector.FillLevel):
+    // the filled columns from the bar's left edge rightwards, a small gap tolerated, more fill beyond it unreadable.
 
     /// <summary>REDSEC: the Player's whole health bar for reading its fill, x 672-911, y 1332-1341 at 2560x1440
-    /// (the plate blocks' width; <see cref="HealthBar"/> is narrower). Scored by MatchDetector.FillLevel, not by its
+    /// (the plate blocks' width). It is green, white while healing, and salmon or white at critical health. Scored by MatchDetector.FillLevel, not by its
     /// share; <see cref="Threshold"/> unused. A confirmed change needs K = 3 consecutive checks like the plate value.</summary>
     public static readonly Cue HealthLevel = new("health_level", "", new Rect2d(672 / 2560.0, 1332 / 1440.0, 240 / 2560.0, 10 / 1440.0), 0, 3);
+
+    /// <summary>REDSEC: the strip between the plate blocks and the health bar, where the scene shows through. When it has the
+    /// bar's colour along the fill, there is no bar but a scene of that colour.</summary>
+    public static readonly Cue HealthGap = new("health_gap", "", new Rect2d(672 / 2560.0, 1326.5 / 1440.0, 240 / 2560.0, 4.5 / 1440.0), 0.5, 1);
 
     /// <inheritdoc cref="HealthLevel"/> In the native 1920x1080 layout, x 304-486, y 998-1008, the paler green band.</summary>
     public static readonly Cue HealthLevelNative = new("health_level_native", "", new Rect2d(304 / 1920.0, 998 / 1080.0, 182 / 1920.0, 10 / 1080.0), 0, 3);

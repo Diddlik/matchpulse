@@ -187,3 +187,14 @@ Measured on the fixture clips at 10 checks per second:
 - **Fixtures:** `plates-two.png` reads 100 %, `plates-one.png` about 90 %, `plates-zero.png` 48 %.
 
 The pale native bar reads 97-100 % whenever it reads cleanly on the `en_*` clips; over busy scenes the pale band also matches background pixels, which the beyond-the-run rule rejects as unreadable. The `en_*` clips therefore send no health event, like their plate events. Limits: a bar in another colour than green (low health may recolour it) reads as unreadable, and `health_critical` would stay out; there is no hysteresis at the 80 % and 25 % borders, so health oscillating around a border sends one event per crossing.
+
+## Addendum: Plates and health on the recordings of 2026-12-22 and 2026-12-23
+
+Eight REDSEC recordings (2560×1440, German, about 41,500 checks at 10 per second) replace parts of the two addenda above. With the old bands about 20 % of the checks with a visible bar had no clean health reading, and some full bars read as critical.
+
+- **The bar is translucent.** Over sand, walls and fire the green shifts to hue 46-74 (0.1st to 100th percentile) with saturation down to about 100; the band is now H 40-78, S ≥ 85, V ≥ 140. Before, only the part over a dark scene matched, so a full bar could read 13-22 %.
+- **The bar is not always green.** It is white while healing (S ≤ 60, V ≥ 235) and pulses between salmon (H 172-10, S 60-175, V ≥ 225) and white at critical health. The health just lost shows for a moment as a darker red segment right of the fill and is not part of it.
+- **Fill reading.** A column is filled when most of its core rows (the middle 60 % of the bar's height) match; the frame drawn around a critical bar stays out. When the strip between plates and health bar (`HealthGap`, y 1326-1330) has the bar's colour along the fill, it is the scene and nothing is read.
+- **Plates.** They are read whenever the health bar reads, in any colour. A damaged plate drains to the left and stays partly filled, and a new plate adds to the rest (28 % left, then 1 plate and 25 %), so a block counts from a share of 0.015: empty blocks measure at most 0.005, the last slivers 0.02-0.05. The former threshold 0.4 reported a damaged plate as gone.
+- **Native layout.** Its regions lie on the minimap of the usual layout, which gave readings such as 2 % while the usual bar was white. Once the usual bar was read for 3 consecutive checks, the native regions are ignored until the Match ends.
+- **Result.** About 0.5 % of the checks with a visible bar are unreadable, almost all of them single checks in the middle of an animation.

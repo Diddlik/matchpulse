@@ -16,13 +16,6 @@
       }
     },
     {
-      "type": "plates_one",
-      "offset": 1.8,
-      "data": {
-        "plates": "1"
-      }
-    },
-    {
       "type": "knockdown",
       "offset": 2.7,
       "data": {}
@@ -35,5 +28,5 @@
       }
     }
   ],
-  "notes": "The Player's right armour plate empties between 1.7 s and 1.8 s (the right block of the plate bar goes from filled to the empty grey), so plates_one at 1.8 s. Player knocks an opponent through a sniper scope. The Kill Marker is red for only 4 frames of the 60 fps source (~2.08-2.15 s), two of them under the red hit flash, so 10 checks per second miss it. Knockdown Badge (skull with down arrow, 300 points) from ~2.6 s. The game credits the kill ('KILL BESTÄTIGT') about 17 s later, after the clip: no kill, the Squad finished him. The Player's knockdown is the Player's kill: kill with the knockdown."
+  "notes": "The Player's right armour plate is damaged at 1.5 s and 1.8 s but keeps about 12 %, so it still counts and there is no plate event. Player knocks an opponent through a sniper scope. The Kill Marker is red for only 4 frames of the 60 fps source (~2.08-2.15 s), two of them under the red hit flash, so 10 checks per second miss it. Knockdown Badge (skull with down arrow, 300 points) from ~2.6 s. The game credits the kill ('KILL BESTÄTIGT') about 17 s later, after the clip: no kill, the Squad finished him. The Player's knockdown is the Player's kill: kill with the knockdown."
 }

@@ -37,6 +37,17 @@ public class KillDetectionTests
     }
 
     [Fact]
+    public void Two_knockdowns_within_one_Kill_Marker_window_yield_two_knockdowns()
+    {
+        // The second knockdown sends the first one, still held, whose Kill Marker is then dropped from the list
+        // (2026-12-22 23-42-21 at 59 s: the detector failed there).
+        var events = Run(Blank(3), KillMarker(1), WithBadges(2, "knockdown_badge"), KillMarker(1), WithBadges(20, "knockdown_badge", "knockdown_badge"), Blank(5));
+
+        Assert.Equal(["knockdown", "kill", "knockdown", "kill"], events.Select(e => e.Type));
+        Assert.Equal("2", events[^1].Data["kills"]);
+    }
+
+    [Fact]
     public void Squad_finishing_the_Players_knockdown_yields_no_second_kill()
     {
         var events = Run(Blank(3), KillMarker(2), WithBadges(20, "knockdown_badge"), Blank(20), WithBadges(20, "kill_badge"), Blank(5));

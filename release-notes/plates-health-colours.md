@@ -1,0 +1,6 @@
+- REDSEC health is now read reliably over bright, sandy and orange scenes. A full health bar no longer sends a false `health_critical`.
+- `health_critical` is now sent when your health really is critical and the bar pulses red and white.
+- Health and armour plates are now followed while you heal, so `health_full` and the plate events are no longer missing or late.
+- A damaged armour plate now counts until it is empty. Before, it counted as gone below about 40 %, so `plates_one` and `plates_zero` came too early.
+- Colours on the minimap are no longer mistaken for a health bar.
+- Fixed: detection could stop with an error when you knocked down two opponents in quick succession.

@@ -56,6 +56,16 @@ public class PlateDetectionTests
     }
 
     [Fact]
+    public void A_damaged_plate_counts_until_it_is_empty()
+    {
+        // plate-sliver: the left plate full, 5 % left of the right one; plate-damaged: 28 % left of the last one.
+        var events = Plates_(Run(Plates("plates-two.png", 10), Plates("plate-sliver.png", 10), Plates("plate-damaged.png", 10), Plates("plates-zero.png", 10))).ToList();
+
+        Assert.Equal(["plates_one", "plates_zero"], events.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(2), Start.AddSeconds(3)], events.Select(e => e.OccurredAt));
+    }
+
+    [Fact]
     public void Flickering_for_fewer_than_K_checks_yields_nothing()
     {
         Assert.Empty(Run(Plates("plates-two.png", 10), Plates("plates-one.png", 2), Plates("plates-two.png", 10)));
