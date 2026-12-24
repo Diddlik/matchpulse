@@ -420,12 +420,14 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             {
                 var ids = await LightIdsAsync(rule.Group, cancellationToken);
                 if (ids is null) return; // the room or zone was deleted: there is nothing to flash
+                // Read before anything is taken over: when this fails nothing was sent, and the flash that is still
+                // running keeps its lamps and ends on its own time.
+                var lights = (await GetAsync("lights", cancellationToken)).AsObject();
                 flash = ++slot.Flash; // this flash replaces the restore of the one before
                 slot.FlashRunning = true;
                 // A sector flash from before a mode change is still running: this flash takes over only the lamps it hits,
                 // and each of the two ends on its own time.
                 if (slot.Claims.Any) slot.Claims.Claim(Owner(flash), ids);
-                var lights = (await GetAsync("lights", cancellationToken)).AsObject();
                 // Keep the state from before the first of back-to-back flashes.
                 foreach (var id in ids) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
                 try { await PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, rule.Effect), cancellationToken); }

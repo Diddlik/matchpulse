@@ -1167,6 +1167,53 @@ public sealed class HueTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task A_room_flash_that_cannot_read_the_lamps_leaves_them_to_the_sector_flash_still_running(bool match)
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var first = new HueSink(new HttpClient(bridge), SectorBridge(host, "sectors", SectorFlash("kill", "p1", 0.5)), (_, e) => later.Add(e));
+        await first.SendAsync(Event("kill"), default); // lamp 2, no Match yet
+        var second = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r2", "death", "flash", "1", "#0000FF", "blink", 60)), (_, e) => later.Add(e));
+        await first.ReplacedAsync([second]);
+        if (match)
+        {
+            await second.SendAsync(Match("match_started", "redsec"), default);
+            await Show(second, 2, "full"); // only remembered while the flash runs
+        }
+
+        bridge.ReadFailsWhen = path => path == "lights"; // the room is known, its lamps cannot be read
+        await Assert.ThrowsAsync<HttpRequestException>(() => second.SendAsync(Event("death"), default));
+        Assert.True(Shows(bridge, "2", "#FF0000")); // the sector flash goes on
+        Assert.Single(bridge.Put);                  // and nothing else was sent
+
+        await Until(() => later.Count == 1); // on its own time, not after the 60 seconds of the flash that failed
+        Assert.Null(later[0]);
+        Assert.Equal(match ? G("1", "#22C55E") : Back("2"), Sent(bridge.Put.Last()));
+    }
+
+    [Fact]
+    public async Task A_room_flash_that_cannot_read_the_lamps_leaves_them_to_the_room_flash_still_running()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1", "off",
+            new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.5), new HueRule("r2", "death", "flash", "1", "#0000FF", "blink", 60)), (_, e) => later.Add(e));
+        await sink.SendAsync(Event("kill"), default);
+
+        bridge.ReadFailsWhen = path => path == "lights";
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Event("death"), default));
+
+        await Until(() => later.Count == 1);
+        Assert.Null(later[0]);
+        Assert.Equal([Back("1"), Back("2")], bridge.Put.TakeLast(2).Select(Sent));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task A_room_flash_from_before_a_change_to_the_sectors_ends_on_its_own_time(bool match)
     {
         var host = NewHost();
@@ -1243,6 +1290,9 @@ public sealed class HueTests
 
         public bool ReadFails { get; set; }
 
+        /// <summary>Set, the reads it returns true for fail, so a test can fail one read of several.</summary>
+        public Func<string, bool>? ReadFailsWhen { get; set; }
+
         /// <summary>Set, only the commands it returns true for fail, so a test can fail one command.</summary>
         public Func<string, bool>? WriteFailsWhen { get; set; }
 
@@ -1290,7 +1340,7 @@ public sealed class HueTests
                 lock (Put) Put.Add((path, body));
                 return Json("""[{"success":{}}]""");
             }
-            if (ReadFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            if (ReadFails || (ReadFailsWhen?.Invoke(path) ?? false)) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             var api = url[url.IndexOf("/api", StringComparison.Ordinal)..];
             if (api.StartsWith("/api/key/groups/"))
             {
