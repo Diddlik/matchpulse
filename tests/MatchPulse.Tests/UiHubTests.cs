@@ -769,7 +769,8 @@ public sealed class WledHubTests : IDisposable
                 && p.Payload?["devices"]?["d1"] is JsonObject obj
                 && obj.ContainsKey("testProtocol") && obj["testProtocol"] is null);
         });
-        Assert.Equal("error", DeviceStatus(_hub, "d1"));
+        // The controller answered, so this is "ruleFailed" as for any HTTP error status, not the connection problem "error".
+        Assert.Equal("ruleFailed", DeviceStatus(_hub, "d1"));
         Assert.Null(WledDeviceJson(_hub, "d1")["testProtocol"]);
         var afterErrorStatus = conn.LastContactAt!.Value;
         Assert.True(afterErrorStatus > beforeErrorStatus);
@@ -788,6 +789,7 @@ public sealed class WledHubTests : IDisposable
                 && p.Payload?["devices"]?["d1"] is JsonObject obj
                 && obj.ContainsKey("testProtocol") && obj["testProtocol"] is null);
         });
+        Assert.Equal("error", DeviceStatus(_hub, "d1")); // no answer at all: a connection problem
         Assert.Equal(beforeOutageTest, conn.LastContactAt!.Value);
 
         // 5. In-flight test whose device address changes before /json/info completes must not update either controller.
