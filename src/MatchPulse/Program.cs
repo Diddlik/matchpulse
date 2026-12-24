@@ -63,11 +63,21 @@ static class Program
     {
         var config = configPath == Config.DefaultPath ? Config.LoadOrDefault(configPath) : Config.Load(configPath);
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        var dispatcher = new EventDispatcher(Sinks(config, http), log);
-        using var stop = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
-        GameWatcher.Run(() => config, dispatcher.Dispatch, log, stop.Token, playerState: dispatcher.DispatchState);
-        dispatcher.CompleteAsync().GetAwaiter().GetResult();
+        // The WLED plugin keeps its connections across the run; they close before the HttpClient below.
+        var wled = new WledConnections(log, http);
+        wled.Configure(config.Wled);
+        try
+        {
+            var dispatcher = new EventDispatcher(Sinks(config, http, wled: wled), log);
+            using var stop = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+            GameWatcher.Run(() => config, dispatcher.Dispatch, log, stop.Token, playerState: dispatcher.DispatchState);
+            dispatcher.CompleteAsync().GetAwaiter().GetResult();
+        }
+        finally
+        {
+            wled.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(5));
+        }
         return 0;
     }
 
@@ -98,8 +108,9 @@ static class Program
     /// <param name="later">Results of OBS rules that run after a delay.</param>
     /// <param name="log">What the OBS plugin writes to the log.</param>
     /// <param name="recording">The Match Recording, kept across calls (settings saves).</param>
+    /// <param name="wled">The kept WLED connections (live modes); null (replay, tests) sends the WLED rules over plain HTTP.</param>
     public static IEnumerable<IEventSink> Sinks(Config config, HttpClient http, Action<IEventSink, Exception?>? later = null, Action<string>? log = null,
-        MatchRecording? recording = null) =>
+        MatchRecording? recording = null, WledConnections? wled = null) =>
         [
             .. config.Webhooks.Select(url => new WebhookSink(http, url)),
             .. config.Scripts.Select(command => new ScriptSink(command, TimeSpan.FromSeconds(10))),
@@ -107,7 +118,8 @@ static class Program
                 || obs.Outcomes.Concat(obs.ModeOutcomes).Any(o => o.Shortcut != "")) ? [new ObsSink(obs, later, log, recording: recording)] : Array.Empty<IEventSink>(),
             .. config.Mqtt.Enabled ? [new MqttSink(config.Mqtt, config.HomeAssistant, later)] : Array.Empty<IEventSink>(),
             // A device without rules still gets a sink when its steady light shows the Player's status.
-            .. config.Wled.Enabled ? config.Wled.Devices.Where(d => (d.Rules.Count > 0 || d.Steady.Mode != "off") && d.Host.Trim() != "").Select(d => new WledSink(http, d, later)) : [],
+            .. config.Wled.Enabled ? config.Wled.Devices.Where(d => (d.Rules.Count > 0 || d.Steady.Mode != "off") && d.Host.Trim() != "").Select(d =>
+                wled?.For(d.Host) is { } connection ? new WledSink(connection, connection.BaseUrl, d, later, http) : (IEventSink)new WledSink(http, d, later)) : [],
             .. config.Hue.Enabled ? config.Hue.Bridges.Where(b => (b.Rules.Count > 0 || b.Steady.Mode != "off") && b.Host.Trim() != "" && b.AppKey != "").Select(b => new HueSink(http, b, later)) : [],
             .. config.Sound is { Enabled: true, Rules.Count: > 0 } ? [new SoundSink(config.Sound)] : Array.Empty<IEventSink>(),
         ];

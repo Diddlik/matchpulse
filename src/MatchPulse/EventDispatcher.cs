@@ -171,7 +171,7 @@ public sealed class EventDispatcher
                 try { await stateSink!.SendStateAsync(state, CancellationToken.None); }
                 catch (Exception e)
                 {
-                    _log.LogWarning(e, "Event Sink {Sink} failed for the Player State", sink);
+                    if (e is not WledUnavailableException) _log.LogWarning(e, "Event Sink {Sink} failed for the Player State", sink); // as below
                     Delivered?.Invoke(sink, e);
                 }
                 continue;
@@ -184,7 +184,9 @@ public sealed class EventDispatcher
             }
             catch (Exception e)
             {
-                _log.LogWarning(e, "Event Sink {Sink} failed for {Type} #{Sequence}", sink, gameEvent.Type, gameEvent.Sequence);
+                // A WLED controller that is not reachable is reported once by the connection itself; one warning
+                // per event would flood the log. The delivery result still reaches the sinks' listener.
+                if (e is not WledUnavailableException) _log.LogWarning(e, "Event Sink {Sink} failed for {Type} #{Sequence}", sink, gameEvent.Type, gameEvent.Sequence);
                 Delivered?.Invoke(sink, e);
             }
         }
