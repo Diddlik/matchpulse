@@ -162,7 +162,24 @@ Turn on **Plugins → Stream overlay** and add `http://localhost:4466/` in OBS a
 
 **WLED** — under **Plugins → WLED**, add one or more WLED controllers (name and address). Each controller has its own rules: *flash* a colour (solid, blink or strobe) for a moment, *load a preset*, *set a colour*, or turn the lights *on* or *off*. After a flash MatchPulse puts the lights back the way they were; several kills in a row restore the state from before the first.
 
-**Steady light** — a WLED controller or a Hue Bridge can also show the Player's own status during a REDSEC Match as one steady colour: green, yellow or red for full, middle and critical health, darker and warmer with fewer armour plates, and dimmed white while the Player is dead. It is set per device in `config.json` under `steady` (`mode`, the nine `spectrum` colours, the three `health` colours, `deadColor` and `deadBrightness`) and stays off until it is set; a Hue Bridge shows it in one room or zone (`steadyGroup`, `"0"` for all lights). The light runs from the start of the Match until its end, the flashes still run on top of it and then bring the colour back, and at the end the lights go back to what they were before the Match. Rules that set a scene, a colour or on/off are skipped while it runs. The settings window has no controls for it yet.
+**Steady light** — a WLED controller or a Hue Bridge can also show the Player's own status during a REDSEC Match as one steady colour: green, yellow or red for full, middle and critical health, darker and warmer with fewer armour plates, and dimmed white while the Player is dead. The light runs from the start of the Match until its end, the flashes still run on top of it and then bring the colour back, and at the end the lights go back to what they were before the Match. It is off until you choose a display for the device under **Plugins → WLED** or **Plugins → Philips Hue**, *Steady light*:
+
+| Display | Shows |
+|---|---|
+| Spectrum | one colour for health and plates together: nine colours, one per health level and plate count |
+| Health only | one of three colours for the health level |
+| Sectors | health, plate 1 and plate 2 on their own LEDs or lamps, with the three health colours and one plate colour |
+
+Every colour can be changed, and so can the brightness while the Player is dead. A Hue Bridge shows *Spectrum* and *Health only* in the room or zone you choose. Switching the display keeps all colours, sectors and rules.
+
+For *Sectors*, add a sector for each part of the status and give it a range of LEDs (WLED, counted from 1) or its lamps (Hue, click *Test connection* first to load them). Ranges must not overlap, and a lamp belongs to one sector only. Unfinished sectors are marked and not saved; until they are complete the saved settings stay in force. A *flash* rule can then target one sector. Removing a sector also removes it as the target of its rules.
+
+Limits of the steady light:
+
+- Only *flash* rules run on top of it. Rules that load a preset, set a scene or a colour, or turn the lights on or off are skipped while it runs in a REDSEC Match; they are marked in the rule list.
+- There is no steady light in multiplayer.
+- With the English game language deaths are not detected (see Limits), so the colour for a dead Player does not appear.
+- Neighbouring spectrum colours can look alike on LEDs and lamps; choose clearly different ones if you cannot tell them apart.
 
 Every rule reacts to exactly one event, and a flash is a moment, not a permanent state: a critical health level does not keep the lights red. When two flashes overlap on the same controller, the newer one takes over right away and the older one is not continued; after the last flash the lights come back to what was on before the first. If plates and health change in the same frame, MatchPulse sends the plates event first and the health event after, so the health colour is what stays visible. When more than one flash rule matches the same event, they run in list order and the bottom one wins. Each flash runs for the time you set (0.1–30 s) or until a newer flash takes over, whichever comes first — so a running flash can be replaced before its duration has elapsed. For example:
 
@@ -174,7 +191,7 @@ Every rule reacts to exactly one event, and a flash is a moment, not a permanent
 | `health_critical` | flash | solid | `#FF0000` | 5 s |
 | `health_middle` | flash | solid | `#FFFF00` | 5 s |
 
-**Philips Hue** — under **Plugins → Philips Hue**, add your Hue Bridge (its address is in the Hue app under *Settings → Bridges*), press the button on top of the bridge and click *Pair* within 30 seconds. *Test* then loads the bridge's rooms, zones and scenes. Each rule acts on one room or zone, or on all lights: *flash* a colour (solid or blink) for a moment, *recall a scene*, *set a colour*, or turn the lights *on* or *off*. After a flash MatchPulse puts every light back the way it was. The same rules apply as for WLED — a newer flash in the same room takes over the running one and the lights return to what was on before the first — but flashes in different rooms do not replace each other, and all rooms are restored after the last flash. A bridge can show the steady light of the Player's status in one room or zone as well. MatchPulse talks to the bridge on your network only, through its local API.
+**Philips Hue** — under **Plugins → Philips Hue**, add your Hue Bridge (its address is in the Hue app under *Settings → Bridges*), press the button on top of the bridge and click *Pair* within 30 seconds. *Test* then loads the bridge's rooms, zones, scenes and lamps. Each rule acts on one room or zone, or on all lights: *flash* a colour (solid or blink) for a moment, *recall a scene*, *set a colour*, or turn the lights *on* or *off*. After a flash MatchPulse puts every light back the way it was. The same rules apply as for WLED — a newer flash in the same room takes over the running one and the lights return to what was on before the first — but flashes in different rooms do not replace each other, and all rooms are restored after the last flash. A bridge can show the steady light of the Player's status as well, in one room or zone or on sectors of lamps. MatchPulse talks to the bridge on your network only, through its local API.
 
 **Sound** — under **Plugins → Sound**, pick a built-in sound (ding, double ding, low tone, fanfare) or your own WAV or MP3 file for any event, with its own volume. Sounds play on the Windows default output device without holding anything up; ▶ next to each rule plays it as a test.
 

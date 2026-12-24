@@ -72,6 +72,10 @@ _Avoid_: HP, hitpoints
 The Player's own status in a REDSEC Match as MatchPulse last confirmed it: the armour plates, the health level and whether the Player is dead. Sinks that show it are told it whenever it changes, and a sink taking over during a Match is told the current one first. It is no Game Event and not part of the event JSON.
 _Avoid_: HUD state, status event
 
+**Steady light**:
+The light of a WLED controller or a Hue Bridge that shows the Player State for the whole of a REDSEC Match, set per device: as one colour for health and plates (`spectrum`), for the health alone (`health`) or on separate sectors (`sectors`). Flashes run on top of it, other light actions are skipped meanwhile, and after the Match the lights go back to what they were.
+_Avoid_: status light, ambient light, permanent flash
+
 **Sector**:
 One part of a WLED controller's LEDs or a Hue Bridge's lamps that the steady light shows in its `sectors` mode: the health, plate one or plate two, each with its own colour, dark while its part of the Player State is unknown. A WLED flash can target a sector and run on its LEDs alone; on a Hue Bridge a targeted flash runs on its lamps.
 _Avoid_: zone, group (a Hue room or zone is something else), segment (that is the WLED piece a sector is shown on)

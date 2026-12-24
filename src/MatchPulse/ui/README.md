@@ -72,6 +72,7 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `livePreview` | `{ capturedAt, imageUrl }` (JPEG-Data-URL) | etwa jede Sekunde, solange `askLivePreview` kommt |
 | `sinks` | Liste der Ziele | nach jedem Senden (Erfolg/Fehler) |
 | `pluginStatus` | `{ id, status }` | Verbindungsänderung eines Plugins |
+| `plugin` | ein Plugin wie gespeichert; bei WLED und Hue zusätzlich `error` (Text) | OBS: nach jedem `savePlugin`; WLED und Hue: nur wenn das Speichern abgelehnt wurde |
 | `settings` | Einstellungen | wenn sie sich außerhalb der UI ändern |
 | `diagnostics` | Liste der Fälle | neuer Fall, Ordner geleert |
 | `hostProblems` | `["capture_failed", "no_picture", "mpo_on", "mpo_restart", "config_invalid"]` | wenn sich Probleme ändern |
@@ -167,7 +168,7 @@ WLED-Geräte (`id: "wled"`, Liste `devices`) und Hue-Bridges (`id: "hue"`, Liste
 `off` (Standard, auch was eine Config ohne `steady` hat) zeigt nichts. `spectrum` wählt die Farbe nach Gesundheit und
 Panzerplatten (`spectrum` in der Reihenfolge full/0 Platten, full/1, full/2, middle/0, …, critical/2), `health` nur nach
 der Gesundheit (`health` in der Reihenfolge full, middle, critical) und `sectors` zeigt Gesundheit und Platten auf
-eigenen Bereichen (siehe unten). Alle Farben sind `#RRGGBB`, `deadBrightness` liegt zwischen 1 und 255. Das Dauerlicht
+eigenen Bereichen (siehe unten). Ein anderer `mode` ändert die übrigen Felder nicht. Alle Farben sind `#RRGGBB`, `deadBrightness` liegt zwischen 1 und 255. Das Dauerlicht
 gilt ab `match_started` eines REDSEC-Matches bis zu seinem Ende; die Regeln blenden darüber weiter und holen die Farbe
 danach zurück. Fehlende Felder behalten diese Standardwerte.
 
@@ -185,6 +186,13 @@ Eine Hue-Bridge trägt zusätzlich `steadyGroup`: die Nummer des Raums oder der 
 Bridge. Der App-Key einer Bridge wird dem Fenster nie gesendet (`paired` zeigt nur, ob eine Bridge gekoppelt ist) und
 bleibt beim Speichern erhalten, solange die Adresse gleich bleibt. Der Zustand einer Bridge enthält neben `rooms` und
 `scenes` auch `lights` (Id und Name jeder Lampe); alle drei Listen kommen mit dem Test-Knopf.
+
+`savePlugin` für WLED und Hue enthält immer das ganze Plugin mit allen `devices`. Lehnt der Host es ab (z. B. überlappende
+Bereiche oder ein `target` ohne Bereich), bleibt `config.json` unverändert, und er sendet `plugin` mit dem gespeicherten
+Stand (`devices` samt Status und Listen) und dem Grund in `error` (Englisch). Die Oberfläche übernimmt `devices`, zeigt den
+Fehler und behält das abgelehnte Dauerlicht als Entwurf. Sie prüft die Bereiche vorher selbst (`sectorErrors` in `app.js`,
+dieselben Regeln wie `Config.SectorProblem`) und sendet einen unfertigen Entwurf nicht. Wird ein Bereich entfernt, leert sie
+im selben `savePlugin` jedes `target`, das auf ihn zeigt.
 
 Plugin-Aktionen: OBS `start_recording`, `stop_recording`, `save_replay`, `switch_scene` (`param` = Name der Szene). Audio `duck` (senkt die Programme auf ihre `volume` in Prozent), `restore`.
 

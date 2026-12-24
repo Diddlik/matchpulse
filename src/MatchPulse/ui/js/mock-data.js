@@ -7,6 +7,11 @@
   const A = 'a3c0e117-58d2-4b6e-8f10-2c9d4e7a1b03';
   const B = '91fdb6ce-4f2a-4e0b-9c1d-7a3e52b8f0aa';
 
+  // The steady light of a WLED or Hue device: the defaults of SteadyLight.cs with what the demo device changes.
+  const steady = (change) => Object.assign({ mode: 'off',
+    spectrum: ['#0F5C24', '#178A36', '#22C55E', '#7A5C00', '#B38F00', '#EAB308', '#7A1010', '#B81C1C', '#FF3030'],
+    health: ['#22C55E', '#EAB308', '#FF3030'], plateColor: '#A020F0', deadColor: '#FFFFFF', deadBrightness: 40, sectors: [] }, change);
+
   window.MP_MOCK = {
     appState: 'match',
     match: { matchId: B, startedAt: ago(13, 28) },
@@ -51,17 +56,21 @@
       { id: 'wled', enabled: true, status: 'connected', lastError: null, config: {}, rules: [],
         devices: [
           { id: 'd1', name: 'Desk', host: '192.168.1.50', status: 'connected', lastError: null,
-            rules: [ { id: 'w1', event: 'kill', action: 'flash', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, preset: 1 },
-                     { id: 'w2', event: 'match_ended', action: 'preset', color: '#FF0000', effect: 'solid', durationSeconds: 1.5, preset: 3 } ] },
-          { id: 'd2', name: 'Shelf', host: '192.168.1.51', status: 'connected', lastError: null,
-            rules: [ { id: 'w3', event: 'death', action: 'color', color: '#0000FF', effect: 'solid', durationSeconds: 1.5, preset: 1 } ] } ] },
+            steady: steady({ mode: 'sectors', sectors: [ { id: 'health', role: 'health', from: 1, to: 30, lights: [] },
+              { id: 'plate1', role: 'plate1', from: 31, to: 45, lights: [] }, { id: 'plate2', role: 'plate2', from: 46, to: 60, lights: [] } ] }),
+            rules: [ { id: 'w1', event: 'kill', action: 'flash', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, preset: 1, target: 'health' },
+                     { id: 'w2', event: 'match_ended', action: 'preset', color: '#FF0000', effect: 'solid', durationSeconds: 1.5, preset: 3, target: '' } ] },
+          { id: 'd2', name: 'Shelf', host: '192.168.1.51', status: 'connected', lastError: null, steady: steady({}),
+            rules: [ { id: 'w3', event: 'death', action: 'color', color: '#0000FF', effect: 'solid', durationSeconds: 1.5, preset: 1, target: '' } ] } ] },
       { id: 'hue', enabled: true, status: 'connected', lastError: null, config: {}, rules: [],
         devices: [
           { id: 'h1', name: 'Hue Bridge', host: '192.168.1.60', paired: true, status: 'connected', lastError: null,
             rooms: [{ id: '0', name: '*' }, { id: '1', name: 'Arbeitszimmer' }, { id: '2', name: 'Wohnzimmer' }],
+            lights: [{ id: '1', name: 'Schreibtisch links' }, { id: '2', name: 'Schreibtisch rechts' }, { id: '3', name: 'Stehlampe' }, { id: '4', name: 'Deckenlampe' }],
+            steady: steady({ mode: 'spectrum' }), steadyGroup: '1',
             scenes: [{ id: 'abc', name: 'Arbeitszimmer · Konzentrieren' }, { id: 'def', name: 'Wohnzimmer · Entspannen' }],
-            rules: [ { id: 'h1r', event: 'kill', action: 'flash', group: '1', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, scene: '' },
-                     { id: 'h2r', event: 'match_ended', action: 'scene', group: '0', color: '#FF0000', effect: 'solid', durationSeconds: 1.5, scene: 'abc' } ] } ] },
+            rules: [ { id: 'h1r', event: 'kill', action: 'flash', group: '1', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, scene: '', target: '' },
+                     { id: 'h2r', event: 'match_ended', action: 'scene', group: '0', color: '#FF0000', effect: 'solid', durationSeconds: 1.5, scene: 'abc', target: '' } ] } ] },
       { id: 'sound', enabled: true, status: 'ready', lastError: null, config: {},
         rules: [ { id: 's1', event: 'kill', sound: 'ding', volume: 70 }, { id: 's2', event: 'death', sound: 'low', volume: 60 } ] },
       { id: 'overlay', enabled: true, status: 'ready', lastError: null, config: { port: 4466, url: 'http://localhost:4466/' } },

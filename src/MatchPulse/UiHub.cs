@@ -367,9 +367,9 @@ public sealed class UiHub : IEventSink
             case "testPlugin" when (string?)payload!["id"] == "mqtt": _ = TestMqttAsync(_config().Mqtt); break;
             case "savePlugin" when (string?)payload!["id"] == "homeassistant": Apply(_config() with { HomeAssistant = HomeAssistantFrom(payload!.AsObject()) }); break;
             case "testPlugin" when (string?)payload!["id"] == "homeassistant": _ = TestHomeAssistantAsync(_config()); break;
-            case "savePlugin" when (string?)payload!["id"] == "wled": Apply(_config() with { Wled = WledFrom(payload!.AsObject()) }); break;
+            case "savePlugin" when (string?)payload!["id"] == "wled": SaveDevices(_config() with { Wled = WledFrom(payload!.AsObject()) }, () => Wled(_config().Wled)); break;
             case "testPlugin" when (string?)payload!["id"] == "wled": _ = TestWledAsync((string?)payload["device"]); break;
-            case "savePlugin" when (string?)payload!["id"] == "hue": Apply(_config() with { Hue = HueFrom(payload!.AsObject(), _config().Hue) }); break;
+            case "savePlugin" when (string?)payload!["id"] == "hue": SaveDevices(_config() with { Hue = HueFrom(payload!.AsObject(), _config().Hue) }, () => Hue(_config().Hue)); break;
             case "testPlugin" when (string?)payload!["id"] == "hue": _ = TestHueAsync((string?)payload["device"]); break;
             case "pairHue": _ = PairHueAsync((string?)payload!["device"]); break;
             case "savePlugin" when (string?)payload!["id"] == "overlay": Apply(_config() with { Overlay = OverlayFrom(payload!.AsObject()) }); break;
@@ -439,19 +439,33 @@ public sealed class UiHub : IEventSink
             };
     }
 
-    void Apply(Config config)
+    /// <summary>Puts the settings in force, or logs why they were refused and returns that reason (null when saved).</summary>
+    string? Apply(Config config)
     {
+        string? error = null;
         try
         {
             _apply(config);
         }
         catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
         {
+            error = e.Message;
             Logged(DateTimeOffset.Now, LogLevel.Error, $"Settings not saved: {e.Message}");
         }
         // Echo what is in force now, so the window shows a rejected change reverted.
         Send("settings", Settings(_config()));
         Send("sinks", Sinks());
+        return error;
+    }
+
+    /// <summary>Saves the WLED or Hue plugin. The window keeps its own copy of it, so a refused save sends the plugin
+    /// as it is still in force together with the reason; otherwise the next edit would send the refused copy again.</summary>
+    void SaveDevices(Config config, Func<JsonObject> saved)
+    {
+        if (Apply(config) is not { } error) return;
+        var plugin = saved();
+        plugin["error"] = error;
+        Send("plugin", plugin);
     }
 
     void SendTestEvent(HashSet<string> ids)
