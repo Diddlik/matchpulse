@@ -1,4 +1,3 @@
-using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
@@ -46,7 +45,7 @@ public sealed record WledRule(string Id, string Event, string Action, string Col
 /// the lights go back to what they were before the Match. Every read and write of one controller runs after the one
 /// before, so a steady colour is never overtaken by a flash that is still working.
 /// </summary>
-public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSink, Exception?>? later = null) : IEventSink, IPlayerStateSink
+public sealed class WledSink : IEventSink, IPlayerStateSink
 {
     static readonly Dictionary<string, int> EffectIds = new() { ["solid"] = 0, ["blink"] = 1, ["strobe"] = 23 };
 
@@ -58,8 +57,8 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     sealed class ControllerState
     {
         public readonly SemaphoreSlim Gate = new(1, 1); // one read or write of the controller at a time
-        public JsonNode? Saved;                         // the lights before the Match
-        public JsonNode? FlashRestore;                 // the lights before the running flash
+        public JsonObject? Saved;                       // the lights before the Match
+        public JsonObject? FlashRestore;               // the lights before the running flash
         public bool MatchActive;                       // a REDSEC Match with a steady light is running
         public bool FlashRunning;                      // a flash is on screen; a Player state is only remembered then
         public (string Color, int Brightness)? Steady; // the colour the steady light showed last
@@ -80,18 +79,23 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         public int TempSeq;
     }
 
-    public WledDevice Device => device;
+    readonly IWledTransport transport;
+    readonly WledDevice device;
+    readonly Action<IEventSink, Exception?>? later;
+    readonly string slotKey; // the normalized address, so sinks of the same controller share a slot
 
-    string Url => BaseUrl(device.Host);
+    public WledSink(HttpClient http, WledDevice device, Action<IEventSink, Exception?>? later = null)
+        : this(new WledHttpClient(http, device.Host), WledHttpClient.BaseUrl(device.Host), device, later) { }
 
-    /// <summary>"192.168.1.50", "http://192.168.1.50/" or "wled.local" all become "http://host/json".</summary>
-    static string BaseUrl(string host)
+    internal WledSink(IWledTransport transport, string slotKey, WledDevice device, Action<IEventSink, Exception?>? later = null)
     {
-        var h = host.Trim();
-        if (h.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) h = h[7..];
-        else if (h.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) h = h[8..];
-        return $"http://{h.Split('/')[0]}/json";
+        this.transport = transport;
+        this.slotKey = slotKey;
+        this.device = device;
+        this.later = later;
     }
+
+    public WledDevice Device => device;
 
     public async Task SendAsync(GameEvent gameEvent, CancellationToken cancellationToken)
     {
@@ -114,7 +118,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         var steady = device.Steady.Show(player);
         if (steady is not { } colour) return;
         var (color, brightness) = colour;
-        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
         await WithGateAsync(slot, cancellationToken, async () =>
         {
             if (device.Steady.Mode == "off") return;
@@ -123,7 +127,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             slot.Steady = steady;
             // A flash on screen must not be cut short: the colour is remembered and sent when the flash ends.
             if (slot.FlashRunning) return;
-            await PostAsync(Solid(color, "solid", brightness), cancellationToken);
+            await transport.SendAsync(Solid(color, "solid", brightness), cancellationToken);
         });
     }
 
@@ -134,7 +138,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     async Task StartMatchAsync(CancellationToken cancellationToken)
     {
         if (device.Steady.Mode == "off") return;
-        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
         await WithGateAsync(slot, cancellationToken, async () =>
         {
             slot.MatchActive = true;
@@ -156,7 +160,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     /// the flash ends. A state that changes the sectors rebuilds the layout without saving again.</summary>
     async Task ShowSectorsAsync(PlayerState player, CancellationToken cancellationToken)
     {
-        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
         await WithGateAsync(slot, cancellationToken, async () =>
         {
             await SaveFullAsync(slot, cancellationToken);
@@ -174,8 +178,9 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     async Task SaveFullAsync(ControllerState slot, CancellationToken cancellationToken)
     {
         if (slot.Saved is not null) return;
-        var state = await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken);
-        if (state?["seg"] is JsonArray segs)
+        var state = await transport.ReadRawStateAsync(cancellationToken) as JsonObject
+            ?? throw new InvalidDataException("The WLED controller sent no state.");
+        if (state["seg"] is JsonArray segs)
             state["seg"] = new JsonArray([.. segs.Where(s => (int?)s?["id"] is not { } id || !slot.TempSegs.ContainsKey(id)).Select(s => s!.DeepClone())]);
         slot.Saved = state;
     }
@@ -194,7 +199,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         var signature = string.Join("|", device.Steady.Sectors.OrderBy(s => s.Id, StringComparer.Ordinal)
             .Select(s => $"{s.Id}:{s.Role}:{s.From}:{s.To}"));
         if (slot.Layout == signature) return;
-        var info = await http.GetFromJsonAsync<JsonObject>($"{Url}/info", cancellationToken)
+        var info = await transport.ReadInfoAsync(cancellationToken)
             ?? throw new InvalidDataException("The WLED controller sent no LED information.");
         var count = (int?)info["leds"]?["count"] ?? throw new InvalidDataException("The WLED controller sent no LED count.");
         var maxseg = (int?)info["leds"]?["maxseg"] ?? 8;
@@ -213,7 +218,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         if (cursor < count) layout.Add((cursor, count, null)); // the gap after the last sector
         if (layout.Count > maxseg)
             throw new InvalidDataException($"The steady light needs {layout.Count} segments, but the WLED controller allows {maxseg}.");
-        var state = await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken);
+        var state = await transport.ReadRawStateAsync(cancellationToken) as JsonObject;
         var existing = (state?["seg"]?.AsArray() ?? []).Select(s => (int?)s?["id"] ?? 0).Distinct().OrderBy(id => id).ToList();
         var next = existing.Count > 0 ? existing.Max() + 1 : 1; // the layout's ids stay clear of the ones from before
         // Until the POST is answered with success either layout may be on the controller: LayoutSegs keeps the one
@@ -221,7 +226,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         slot.MatchSegs.UnionWith(layout.Select((_, i) => next + i));
         slot.Layout = "";
         // One POST: the segments of before go out (stop 0) and the layout comes in with it, the strip powered on.
-        await PostAsync(new JsonObject
+        await transport.SendAsync(new JsonObject
         {
             ["on"] = true,
             ["seg"] = new JsonArray([
@@ -247,7 +252,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         {
             if (Holds(slot, id.ToString())) continue; // the flash on it brings this segment back when it ends
             var shown = sector is null ? null : steady.ShowSector(sector, player);
-            await PostAsync(WithSeg(shown is { } colour
+            await transport.SendAsync(WithSeg(shown is { } colour
                 ? SegmentColour(id, colour.Color, colour.Brightness)
                 : SegmentColour(id, "#000000", 255)), cancellationToken);
         }
@@ -258,8 +263,9 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     async Task SaveAsync(ControllerState slot, CancellationToken cancellationToken)
     {
         if (slot.Saved is not null) return;
-        if (slot.FlashRestore is not null) slot.Saved = slot.FlashRestore.DeepClone();
-        else slot.Saved = Restorable(await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken));
+        if (slot.FlashRestore is not null) slot.Saved = (JsonObject)slot.FlashRestore.DeepClone();
+        else slot.Saved = Restorable(await transport.ReadStateAsync(cancellationToken)
+            ?? throw new InvalidDataException("The WLED controller sent no state."));
     }
 
     /// <summary>Ends the steady light: the controller goes back to the lights it had before the Match, and a flash that
@@ -268,7 +274,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     /// Match and restores them. A save that cannot be sent stays, so the next Match does not start from the steady colour.</summary>
     async Task RestoreAsync(CancellationToken cancellationToken)
     {
-        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
         await WithGateAsync(slot, cancellationToken, async () =>
         {
             if (!slot.MatchActive) return; // no steady light: a running flash still restores its own lights
@@ -280,11 +286,11 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             slot.Claims.Clear(); // the flashes of this Match restore nothing more; the layout goes back with them
             var saved = slot.Saved ?? slot.FlashRestore;
             if (saved is null) { slot.Layout = ""; slot.LayoutSegs = []; slot.MatchSegs.Clear(); slot.Settings = null; return; }
-            await PostAsync(saved, cancellationToken);
+            await transport.SendAsync(saved, cancellationToken);
             // The sector segments are not part of the saved state; they are removed, and the layout of before is whole.
             // That includes the ones of a layout a failed rebuild was meant to replace.
             foreach (var id in slot.MatchSegs.Order())
-                await PostAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), cancellationToken);
+                await transport.SendAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), cancellationToken);
             slot.Layout = "";
             slot.LayoutSegs = [];
             slot.MatchSegs.Clear();
@@ -301,14 +307,14 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     internal Task ReplacedAsync(IReadOnlyList<IEventSink> successors)
     {
         var keeps = successors.OfType<WledSink>()
-            .Where(s => s.Url.Equals(Url, StringComparison.OrdinalIgnoreCase) && s.Device.Steady.Mode != "off").ToList();
+            .Where(s => s.slotKey.Equals(slotKey, StringComparison.OrdinalIgnoreCase) && s.Device.Steady.Mode != "off").ToList();
         if (keeps.Count == 0) return RestoreAsync(CancellationToken.None);
         // A mode change away from or to the sectors rebuilds the way the light shows: the sector layout goes back to
         // what it was before the Match first, so the new mode starts from the lights of before.
         if (keeps.Any(s => (s.Device.Steady.Mode == "sectors") != (device.Steady.Mode == "sectors")))
             return RestoreAsync(CancellationToken.None);
         if (keeps[0].Device.Steady.Mode != "sectors") return Task.CompletedTask;
-        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
         return WithGateAsync(slot, CancellationToken.None, () =>
         {
             slot.Settings = keeps[0].Device.Steady; // a flash still running ends with the settings that are current now
@@ -319,7 +325,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     /// <summary>Asks the controller for its name and version; throws when it cannot be reached.</summary>
     public static async Task<string> TestAsync(HttpClient http, string host, CancellationToken cancellationToken)
     {
-        var info = await http.GetFromJsonAsync<JsonObject>($"{BaseUrl(host)}/info", cancellationToken);
+        var info = await new WledHttpClient(http, host).ReadInfoAsync(cancellationToken);
         return $"{(string?)info?["name"] ?? "WLED"} {(string?)info?["ver"]}".Trim();
     }
 
@@ -329,10 +335,10 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         switch (rule.Action)
         {
             case "flash": await FlashAsync(rule, cancellationToken); break;
-            case "preset": await PostUnlessSteadyAsync(() => PostAsync(new JsonObject { ["on"] = true, ["ps"] = rule.Preset }, cancellationToken), cancellationToken); break;
-            case "color": await PostUnlessSteadyAsync(() => PostAsync(Solid(rule.Color, "solid"), cancellationToken), cancellationToken); break;
-            case "on": await PostUnlessSteadyAsync(() => PostAsync(new JsonObject { ["on"] = true }, cancellationToken), cancellationToken); break;
-            case "off": await PostUnlessSteadyAsync(() => PostAsync(new JsonObject { ["on"] = false }, cancellationToken), cancellationToken); break;
+            case "preset": await PostUnlessSteadyAsync(() => transport.SendAsync(new JsonObject { ["on"] = true, ["ps"] = rule.Preset }, cancellationToken), cancellationToken); break;
+            case "color": await PostUnlessSteadyAsync(() => transport.SendAsync(Solid(rule.Color, "solid"), cancellationToken), cancellationToken); break;
+            case "on": await PostUnlessSteadyAsync(() => transport.SendAsync(new JsonObject { ["on"] = true }, cancellationToken), cancellationToken); break;
+            case "off": await PostUnlessSteadyAsync(() => transport.SendAsync(new JsonObject { ["on"] = false }, cancellationToken), cancellationToken); break;
             default: throw new InvalidDataException($"Unknown WLED action {rule.Action}.");
         }
     }
@@ -342,7 +348,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     /// gate, so a Player state that arrives at the same time is never painted over.</summary>
     Task PostUnlessSteadyAsync(Func<Task> post, CancellationToken cancellationToken)
     {
-        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
         return WithGateAsync(slot, cancellationToken, async () =>
         {
             if (slot.MatchActive && device.Steady.Mode != "off") return; // a preset, a colour, on or off would end the Match light for good
@@ -353,7 +359,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     async Task FlashAsync(WledRule rule, CancellationToken cancellationToken)
     {
         if (device.Steady.Mode == "sectors") { await FlashSectorsAsync(rule, cancellationToken); return; }
-        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
         var flash = 0;
         var ended = DateTime.UtcNow; // used when the gate could not even be reached: the flash is over from now
         try
@@ -364,8 +370,8 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                 slot.FlashRunning = true;
                 // Save the state only when no flash is running, so back-to-back kills restore what was there before the first.
                 if (slot.FlashRestore is null)
-                    slot.FlashRestore = Restorable(await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken));
-                try { await PostAsync(Solid(rule.Color, rule.Effect), cancellationToken); }
+                    slot.FlashRestore = await transport.ReadStateAsync(cancellationToken) is { } state ? Restorable(state) : null;
+                try { await transport.SendAsync(Solid(rule.Color, rule.Effect), cancellationToken); }
                 // The flash counts from the end of the send attempt, so a slow controller does not shorten it.
                 finally { ended = DateTime.UtcNow; }
             });
@@ -380,7 +386,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
     /// its LEDs over from the previews still running, so the older one does not appear again under it.</summary>
     async Task FlashSectorsAsync(WledRule rule, CancellationToken cancellationToken)
     {
-        var slot = Controllers.GetOrAdd(Url, _ => new());
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
         var flash = -1; // stays -1 when nothing was sent, so no end is scheduled
         var temp = false;
         var owner = ""; // the temporary flash's own key, never reused while it may still end
@@ -406,7 +412,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                     slot.Claims.Claim($"s{flash}", areas.Select(id => id.ToString()));
                     try
                     {
-                        foreach (var id in areas) await PostAsync(WithSeg(SegmentFlash(id, rule.Color, rule.Effect)), cancellationToken);
+                        foreach (var id in areas) await transport.SendAsync(WithSeg(SegmentFlash(id, rule.Color, rule.Effect)), cancellationToken);
                     }
                     // The flash counts from the end of the send attempt, so a slow controller does not shorten it.
                     finally { ended = DateTime.UtcNow; }
@@ -414,11 +420,11 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                 else
                 {
                     // Outside a Match: temporary, unselected segments over the ranges, removed when the flash ends.
-                    var info = await http.GetFromJsonAsync<JsonObject>($"{Url}/info", cancellationToken)
+                    var info = await transport.ReadInfoAsync(cancellationToken)
                         ?? throw new InvalidDataException("The WLED controller sent no LED information.");
                     var count = (int?)info["leds"]?["count"] ?? throw new InvalidDataException("The WLED controller sent no LED count.");
                     var maxseg = (int?)info["leds"]?["maxseg"] ?? 8;
-                    var state = await http.GetFromJsonAsync<JsonObject>($"{Url}/state", cancellationToken);
+                    var state = await transport.ReadRawStateAsync(cancellationToken) as JsonObject;
                     var existing = (state?["seg"]?.AsArray() ?? []).Select(s => (int?)s?["id"] ?? 0).ToList();
                     var ranges = (rule.Target == ""
                             ? new[] { (From: 0, To: count) }
@@ -446,7 +452,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                         {
                             if (free.Count == 0)
                             {
-                                await PostAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), cancellationToken);
+                                await transport.SendAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), cancellationToken);
                                 slot.TempSegs.Remove(id);
                             }
                             else
@@ -454,12 +460,12 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                                 // Every part keeps what the older segment showed, colour and effect among them, also
                                 // the ones split off into new segments.
                                 var shown = SegmentOf(state, id);
-                                await PostAsync(WithSeg(SplitOff(shown, id, free[0])), cancellationToken); // the older id keeps the first free range
+                                await transport.SendAsync(WithSeg(SplitOff(shown, id, free[0])), cancellationToken); // the older id keeps the first free range
                                 slot.TempSegs[id] = (older, free[0].From, free[0].Stop);
                                 for (var j = 1; j < free.Count; j++)
                                 {
                                     var extra = next++;
-                                    await PostAsync(WithSeg(SplitOff(shown, extra, free[j])), cancellationToken);
+                                    await transport.SendAsync(WithSeg(SplitOff(shown, extra, free[j])), cancellationToken);
                                     slot.TempSegs[extra] = (older, free[j].From, free[j].Stop);
                                 }
                             }
@@ -471,7 +477,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                             seg["start"] = ranges[i].From;
                             seg["stop"] = ranges[i].To;
                             seg["sel"] = false;
-                            await PostAsync(WithSeg(seg), cancellationToken);
+                            await transport.SendAsync(WithSeg(seg), cancellationToken);
                             slot.TempSegs[id] = (owner, ranges[i].From, ranges[i].To);
                         }
                     }
@@ -501,7 +507,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                     var ids = slot.TempSegs.Where(p => p.Value.Owner == owner).Select(p => p.Key).OrderBy(id => id).ToList();
                     foreach (var id in ids)
                     {
-                        await PostAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), CancellationToken.None);
+                        await transport.SendAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), CancellationToken.None);
                         slot.TempSegs.Remove(id);
                     }
                     later?.Invoke(this, null);
@@ -516,7 +522,7 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                     var (id, sector) = slot.LayoutSegs.First(s => s.Id.ToString() == area);
                     var current = sector is null ? null : steady.Sectors.FirstOrDefault(s => s.Id == sector.Id && s.From == sector.From && s.To == sector.To);
                     var shown = current is not null && slot.Player is { } player ? steady.ShowSector(current, player) : null;
-                    await PostAsync(WithSeg(shown is { } colour
+                    await transport.SendAsync(WithSeg(shown is { } colour
                         ? SegmentColour(id, colour.Color, colour.Brightness)
                         : SegmentColour(id, "#000000", 255)), CancellationToken.None);
                 }
@@ -545,11 +551,11 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
             if (slot.MatchActive && slot.Saved is null) slot.Saved = slot.FlashRestore;
             slot.FlashRestore = null;
             slot.FlashRunning = false;
-            JsonNode? body = steady is { } s ? Solid(s.Color, "solid", s.Brightness) : restore;
+            var body = steady is { } s ? Solid(s.Color, "solid", s.Brightness) : restore;
             if (body is null) return;
             try
             {
-                await PostAsync(body, CancellationToken.None);
+                await transport.SendAsync(body, CancellationToken.None);
                 later?.Invoke(this, null);
             }
             catch (Exception e)
@@ -567,20 +573,42 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
         finally { slot.Gate.Release(); }
     }
 
-    // The parts of a state that a flash changes: power, brightness, preset and each segment's colours and effect.
-    static JsonNode? Restorable(JsonObject? state) => state is null ? null : new JsonObject
+    // The parts of a state that a flash changes: power, brightness and each segment's id, colours and effect.
+    // Fields the state does not have are left out of the body.
+    static JsonObject Restorable(WledState state)
     {
-        ["on"] = state["on"]?.DeepClone(),
-        ["bri"] = state["bri"]?.DeepClone(),
-        ["seg"] = new JsonArray([.. (state["seg"]?.AsArray() ?? []).Select(s => (JsonNode)new JsonObject
+        var body = new JsonObject();
+        if (state.On is { } on) body["on"] = on;
+        if (state.Brightness is { } bri) body["bri"] = bri;
+        body["seg"] = new JsonArray([.. state.Segments.Select(s => (JsonNode)RestorableSegment(s))]);
+        return body;
+    }
+
+    static JsonObject RestorableSegment(WledSegment segment)
+    {
+        var o = new JsonObject();
+        if (segment.Id is { } id) o["id"] = id;
+        if (segment.Colors.Count > 0) o["col"] = Colors(segment.Colors);
+        if (segment.Fx is { } fx) o["fx"] = fx;
+        if (segment.Sx is { } sx) o["sx"] = sx;
+        if (segment.Pal is { } pal) o["pal"] = pal;
+        return o;
+    }
+
+    // Keeps the slot of every colour: a colour saved as missing stays a JSON null, so the valid colours
+    // do not move into another slot on the controller.
+    static JsonArray Colors(IReadOnlyList<IReadOnlyList<int>?> colors)
+    {
+        var array = new JsonArray();
+        foreach (var color in colors)
         {
-            ["id"] = s?["id"]?.DeepClone(),
-            ["col"] = s?["col"]?.DeepClone(),
-            ["fx"] = s?["fx"]?.DeepClone(),
-            ["sx"] = s?["sx"]?.DeepClone(),
-            ["pal"] = s?["pal"]?.DeepClone(),
-        })]),
-    };
+            if (color is null) { array.Add(null); continue; }
+            var c = new JsonArray();
+            foreach (var channel in color) c.Add(JsonValue.Create(channel));
+            array.Add(c);
+        }
+        return array;
+    }
 
     /// <summary>A POST that carries a single segment.</summary>
     static JsonObject WithSeg(JsonObject segment) => new() { ["seg"] = segment };
@@ -669,15 +697,6 @@ public sealed class WledSink(HttpClient http, WledDevice device, Action<IEventSi
                 ["sx"] = 200,
             }),
         };
-    }
-
-    async Task PostAsync(JsonNode state, CancellationToken cancellationToken)
-    {
-        // With a fixed length: WLED's web server (ESP8266/ESP32) answers 400 to a chunked request body.
-        using var body = new StringContent(state.ToJsonString(), System.Text.Encoding.UTF8, "application/json");
-        using var response = await http.PostAsync($"{Url}/state", body, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"WLED answered {(int)response.StatusCode} {response.ReasonPhrase}.", null, response.StatusCode);
     }
 
     public override string ToString() => $"WLED {device.Name} ({device.Host})";
