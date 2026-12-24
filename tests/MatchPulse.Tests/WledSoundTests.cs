@@ -76,7 +76,7 @@ public sealed class WledSoundTests
         await sink.SendAsync(Event("plates_zero"), default);
         await sink.SendAsync(Event("health_middle"), default);
         for (var i = 0; i < 100 && later.Count == 0; i++) await Task.Delay(20);
-        await Task.Delay(100); // the replaced flash must not post anything more
+        await Task.Delay(1200); // past the replaced flash's own end at 1.0 s: it must not post anything more
 
         Assert.Equal(1, controller.StateReads);
         Assert.Single(later);
