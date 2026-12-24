@@ -93,39 +93,856 @@ public sealed class HueTests
         Assert.Equal("", Assert.Single(UiHub.HueFrom(From("192.168.1.61"), current).Bridges).AppKey);
     }
 
-    /// <summary>A bridge with room 1 (lights 1 and 2) and room 2; PUTs are recorded.</summary>
-    sealed class FakeBridge : HttpMessageHandler
+    // ---------- The steady light: the Player's own status during a REDSEC Match ----------
+
+    static int _hosts;
+
+    /// <summary>The steady light of a bridge is kept per address, so every test has one of its own; the name keeps the
+    /// addresses of the tests apart even while other test classes ask for one at the same time.</summary>
+    internal static string NewHost() => $"hue-{System.Threading.Interlocked.Increment(ref _hosts)}.local";
+
+    static HueBridge SteadyBridge(string host, string group = "0", string mode = "spectrum", params HueRule[] rules) =>
+        new("b1", "Bridge", host, "key", rules, new SteadyLightSettings { Mode = mode }, group);
+
+    static GameEvent Match(string type, string game) => new(type, "m1", 2, Start, new Dictionary<string, string> { ["game"] = game });
+
+    /// <summary>The Player's state, as the Event Dispatcher sends it to a sink that shows it.</summary>
+    internal static Task Show(HueSink sink, int? plates, string health, bool dead = false) =>
+        ((IPlayerStateSink)sink).SendStateAsync(new PlayerState("m1", plates, health, dead), default);
+
+    static PlayerState State(int? plates, string health, bool dead = false) => new("m1", plates, health, dead);
+
+    /// <summary>The steady light shows a colour on a room or zone.</summary>
+    static string G(string group, string hex, int brightness = 255) => $"groups/{group}/action {HueSink.Colour(hex, "solid", brightness).ToJsonString()}";
+
+    /// <summary>A flash of a room or zone.</summary>
+    static string F(string group, string hex = "#FF0000", string effect = "blink") => $"groups/{group}/action {HueSink.Colour(hex, effect).ToJsonString()}";
+
+    /// <summary>A light back the way the test bridge had it before the Match: light 1 warm and on, light 2 off, light 3 dim.</summary>
+    static string Back(string id) => $"lights/{id}/state {id switch
     {
+        "1" => """{"transitiontime":0,"alert":"none","on":true,"bri":120,"ct":366}""",
+        "2" => """{"transitiontime":0,"alert":"none","on":false,"bri":254,"xy":[0.3,0.3]}""",
+        _ => """{"transitiontime":0,"alert":"none","on":true,"bri":1,"xy":[0.5,0.5]}""",
+    }}";
+
+    static string Sent((string Path, JsonNode Body) put) => $"{put.Path} {put.Body.ToJsonString()}";
+
+    static async Task Until(Func<bool> done)
+    {
+        for (var i = 0; i < 100 && !done(); i++) await Task.Delay(20);
+    }
+
+    [Theory]
+    [InlineData("full", 0)]
+    [InlineData("full", 1)]
+    [InlineData("full", 2)]
+    [InlineData("middle", 0)]
+    [InlineData("middle", 1)]
+    [InlineData("middle", 2)]
+    [InlineData("critical", 0)]
+    [InlineData("critical", 1)]
+    [InlineData("critical", 2)]
+    public void Every_health_and_plate_combination_has_its_own_hue_command(string health, int plates)
+    {
+        var steady = new SteadyLightSettings { Mode = "spectrum" };
+        var index = Array.IndexOf(SteadyLightSettings.HealthLevels, health);
+        var (color, brightness) = steady.Show(State(plates, health))!.Value;
+
+        Assert.Equal(steady.Spectrum[index * 3 + plates], color);
+        // xy carries the hue only, so the brightness of a colour has to reach the light too.
+        Assert.Equal((int)Math.Clamp(Math.Round(254.0 * Convert.FromHexString(color[1..]).Max() / 255.0 * brightness / 255.0), 1, 254),
+            (int)HueSink.Colour(color, "solid", brightness)["bri"]!);
+    }
+
+    [Fact]
+    public void The_nine_spectrum_states_make_nine_different_commands_and_fewer_plates_are_dimmer()
+    {
+        var steady = new SteadyLightSettings { Mode = "spectrum" };
+        List<string> commands = [];
+        foreach (var health in SteadyLightSettings.HealthLevels)
+        {
+            var byPlates = new List<int>();
+            foreach (var plates in new[] { 0, 1, 2 })
+            {
+                var (color, brightness) = steady.Show(State(plates, health))!.Value;
+                commands.Add(HueSink.Colour(color, "solid", brightness).ToJsonString());
+                byPlates.Add((int)HueSink.Colour(color, "solid", brightness)["bri"]!);
+            }
+            Assert.True(byPlates[0] < byPlates[1] && byPlates[1] < byPlates[2], $"{health}: {string.Join(", ", byPlates)}");
+        }
+
+        Assert.Equal(9, commands.Distinct().Count());
+    }
+
+    [Fact]
+    public void The_dead_colour_is_dimmed_by_its_own_brightness_and_a_flash_keeps_full_brightness()
+    {
+        var steady = new SteadyLightSettings { Mode = "spectrum", DeadBrightness = 100 };
+
+        Assert.Equal(40, Bri("#FFFFFF", 40));           // the dead colour as it is set
+        Assert.Equal(100, Bri("#FFFFFF", steady.DeadBrightness));
+        Assert.Equal(254, Bri("#FFFFFF", 255));         // white at full brightness
+        Assert.Equal(196, Bri("#22C55E", 255));         // a darker colour stays darker
+        Assert.Equal(254, Bri("#22C55E", 0));           // a flash and the color action keep their full brightness
+    }
+
+    static int Bri(string hex, int brightness) => (int)HueSink.Colour(hex, "solid", brightness)["bri"]!;
+
+    [Fact]
+    public async Task The_health_mode_ignores_the_plates()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "0", "health"));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 0, "middle");
+        await Show(sink, 2, "middle");
+
+        // The plates make no difference: the same yellow, not the darker one of fewer plates.
+        Assert.Equal([G("0", "#EAB308"), G("0", "#EAB308")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task The_steady_light_shows_the_state_and_the_end_of_the_Match_returns_the_lights()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        Assert.Empty(bridge.Put); // the lights are only saved, nothing is painted before the first state
+        await Show(sink, 2, "full");
+        await Show(sink, 0, "critical");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.Equal([G("0", "#22C55E"), G("0", "#7A1010")], bridge.Put.Take(2).Select(Sent));
+        Assert.Equal([Back("1"), Back("2"), Back("3")], bridge.Put.Skip(2).Select(Sent).Order());
+        // Light 2 was off before the Match and is off again.
+        Assert.False((bool)bridge.Light("2")["on"]!);
+    }
+
+    [Fact]
+    public async Task Only_the_lights_of_the_chosen_room_show_the_steady_light()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1"));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.Equal([G("1", "#22C55E")], bridge.Put.Take(1).Select(Sent));
+        // Only the two lights of room 1 come back; light 3 of room 2 was never touched.
+        Assert.Equal([Back("1"), Back("2")], bridge.Put.Skip(1).Select(Sent));
+        Assert.Equal("""{"on":true,"bri":1,"xy":[0.5,0.5],"colormode":"xy"}""", bridge.Light("3").ToJsonString());
+    }
+
+    [Fact]
+    public async Task A_state_during_a_flash_on_the_steady_room_is_shown_after_the_flash()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "0", "spectrum", new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.3)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Show(sink, 0, "critical"); // during the flash: remembered, not shown
+        await Until(() => later.Count > 0);
+        await Task.Delay(100);
+
+        // The flashed lights are in the steady room, so the colour of the group brings them back; no light is sent back.
+        Assert.Equal([G("0", "#22C55E"), F("1"), G("0", "#7A1010")], bridge.Put.Select(Sent));
+        Assert.Null(Assert.Single(later));
+        Assert.DoesNotContain(bridge.Put, p => p.Path.StartsWith("lights/"));
+    }
+
+    [Fact]
+    public async Task A_flash_in_another_room_comes_back_while_the_steady_room_keeps_its_colour()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", "#FF0000", "blink", 0.3)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Until(() => later.Count > 0);
+
+        Assert.Equal([G("1", "#22C55E"), F("2"), G("1", "#22C55E"), Back("3")], bridge.Put.Select(Sent));
+        Assert.Null(Assert.Single(later));
+    }
+
+    [Fact]
+    public async Task A_flash_before_the_first_colour_returns_the_lights_from_before_the_Match()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "0", "spectrum", new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.3)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await sink.SendAsync(Event("kill"), default);
+        await Until(() => later.Count > 0);
+
+        Assert.Equal([F("1"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_Match_that_starts_during_a_flash_uses_the_lights_that_flash_saved()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "1", DurationSeconds: 0.5)));
+
+        await sink.SendAsync(Event("kill"), default); // outside a Match: the lights of room 1 are saved
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full"); // during the flash: remembered
+        await Task.Delay(700);
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        // The Match starts from the save of the flash, so light 1 comes back warm and not as the flash left it.
+        Assert.Equal([F("1"), G("1", "#22C55E"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_save_that_failed_is_read_again_before_the_first_colour_is_shown()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host) { ReadFails = true };
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        Assert.Empty(bridge.Put);
+        bridge.ReadFails = false;
+        await Show(sink, 2, "full");
+
+        Assert.Equal([G("0", "#22C55E")], bridge.Put.Select(Sent));
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Contains(Back("1"), bridge.Put.Select(Sent)); // the lights before the Match, not the steady colour
+    }
+
+    [Fact]
+    public async Task The_end_of_the_Match_during_a_flash_restores_and_no_late_send_comes()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "0", "spectrum", new HueRule("r1", "kill", "flash", "0", DurationSeconds: 0.5)));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(700); // the flash is over by now
+
+        Assert.Equal([G("0", "#22C55E"), F("0")], bridge.Put.Take(2).Select(Sent));
+        Assert.Equal([Back("1"), Back("2"), Back("3")], bridge.Put.Skip(2).Select(Sent).Order());
+    }
+
+    [Fact]
+    public async Task A_Match_saves_the_lights_of_every_flash_group_so_a_lamp_that_was_off_goes_off_again()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", DurationSeconds: 0.5)));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);       // flashes room 2
+        await sink.SendAsync(Match("match_ended", "redsec"), default); // the Match ends while the flash still runs
+        await Task.Delay(700);
+
+        var sent = bridge.Put.Select(Sent).ToList();
+        Assert.Equal([G("1", "#22C55E"), F("2")], sent.Take(2));
+        // Every saved light comes back, also the one of the flashed room: light 2 was off before the Match and is off again.
+        Assert.Equal([Back("1"), Back("2"), Back("3")], sent.Skip(2).Order());
+        Assert.False((bool)bridge.Light("2")["on"]!);
+    }
+
+    [Fact]
+    public async Task A_group_that_changed_during_a_flash_gets_the_colour_that_is_valid_by_now_when_it_ends()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        HueSink Sink(string group) => new(new HttpClient(bridge),
+            SteadyBridge(host, group, "spectrum", new HueRule("r1", "kill", "flash", "2", "#FF0000", "blink", 0.4)), (_, e) => later.Add(e));
+
+        var first = Sink("1");
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        await first.SendAsync(Event("kill"), default); // flashes room 2, the flash is still running
+        var second = Sink("2");                        // the steady light moved to room 2 during the flash
+        await Show(second, 0, "critical");            // remembered until the flash ends
+
+        await Until(() => later.Count > 0);
+
+        Assert.Equal(
+            [G("1", "#22C55E"), F("2"), Back("1"), Back("2"), G("2", "#7A1010")],
+            bridge.Put.Select(Sent));
+        Assert.Null(Assert.Single(later));
+        // The flashed light belongs to the steady group by now, the colour of the group brings it back.
+        Assert.DoesNotContain(bridge.Put, p => p.Path == "lights/3/state");
+    }
+
+    [Fact]
+    public async Task The_lights_outside_the_steady_group_come_back_even_when_the_bridge_refuses_the_steady_colour()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", "#FF0000", "blink", 0.2)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        bridge.WriteFailsWhen = path => path == "groups/1/action"; // the group of the steady light refuses the colour at the end of the flash
+        await Until(() => later.Count > 0);
+
+        Assert.Contains(Back("3"), bridge.Put.Select(Sent)); // the flashed light of room 2 still comes back
+        Assert.NotNull(Assert.Single(later));               // and the refusal is reported
+    }
+
+    [Fact]
+    public async Task After_a_death_the_lights_stay_dimmed_until_the_health_is_read_again()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await Show(sink, null, null, dead: true);
+        await Show(sink, 1, null);   // the plates are known again, the health is not: no new colour
+        await Show(sink, 1, "middle");
+
+        Assert.Equal([G("0", "#22C55E"), G("0", "#FFFFFF", 40), G("0", "#B38F00")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task The_end_of_the_Match_uses_the_flash_save_when_the_Match_save_failed()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host) { ReadFails = true };
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "1", DurationSeconds: 0.3)));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        bridge.ReadFails = false;
+        await sink.SendAsync(Event("kill"), default); // the flash's read is the only save of the lights from before the Match
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(500); // the flash's own restore must not come after
+
+        Assert.Equal([F("1"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_flash_save_that_the_bridge_refuses_stays_saved_until_the_light_comes_back()
+    {
+        // The Match's save failed, so the flash's save is the only record of the lights; the bridge refuses light 3 on
+        // the way back and keeps it, and the next Match brings it back from that save while the other lights are saved
+        // the way they are then.
+        var host = NewHost();
+        var bridge = new FakeBridge(host) { ReadFails = true };
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", DurationSeconds: 0.2)), (_, e) => later.Add(e));
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        bridge.ReadFails = false;
+        await sink.SendAsync(Event("kill"), default); // the flash's save is the only one
+        bridge.WriteFailsWhen = path => path == "lights/3/state";
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(400);
+
+        Assert.NotNull(Assert.Single(later));
+        Assert.Equal([F("2")], bridge.Put.Select(Sent)); // light 3 is refused on its way back and stays saved
+        bridge.WriteFailsWhen = null;
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        var back = bridge.Put.Where(p => p.Path.StartsWith("lights/")).ToList();
+        Assert.Equal(["lights/1/state", "lights/2/state", "lights/3/state"], back.Select(p => p.Path));
+        Assert.Equal([Back("1"), Back("2")], [Sent(back[0]), Sent(back[1])]); // saved the way they are before this Match
+        Assert.Equal(Back("3"), Sent(back[2]));                               // the refused light from the flash's save
+    }
+
+    [Fact]
+    public async Task Scene_color_on_and_off_are_skipped_while_the_steady_light_runs()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "0", "spectrum",
+            new HueRule("r1", "kill", "scene", Scene: "abc"), new HueRule("r2", "death", "off", "2"), new HueRule("r3", "health_full", "color", "2", "#00FF00")));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await sink.SendAsync(Event("death"), default);
+        await sink.SendAsync(Event("health_full"), default);
+
+        Assert.Equal([G("0", "#22C55E")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_scene_rule_without_a_scene_is_skipped_while_the_steady_light_runs_so_the_flash_after_it_runs()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "0", "spectrum", new HueRule("r1", "kill", "scene"), new HueRule("r2", "kill", "flash", "1", "#FF0000", "blink", 0.3)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Until(() => later.Count > 0);
+        await Task.Delay(50);
+
+        // The scene rule without a scene is skipped like the scene rule with one, and the flash for the same Event runs.
+        Assert.Equal([G("0", "#22C55E"), F("1"), G("0", "#22C55E")], bridge.Put.Select(Sent));
+        Assert.Null(Assert.Single(later));
+    }
+
+    [Fact]
+    public async Task A_scene_rule_without_a_scene_still_errors_outside_a_Match()
+    {
+        var bridge = new FakeBridge(NewHost());
+        var sink = new HueSink(new HttpClient(bridge), Bridge(new HueRule("r1", "kill", "scene")));
+
+        await Assert.ThrowsAsync<HueException>(() => sink.SendAsync(Event("kill"), default));
+        Assert.Empty(bridge.Put);
+    }
+
+    [Fact]
+    public async Task Outside_a_Match_the_same_rules_run_as_before()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "0", "spectrum",
+            new HueRule("r1", "match_ended", "scene", Scene: "abc"), new HueRule("r2", "death", "off", "2")));
+
+        await sink.SendAsync(Event("match_ended"), default); // no REDSEC Match was running
+        await sink.SendAsync(Event("death"), default);
+
+        Assert.Equal(["groups/0/action {\"scene\":\"abc\"}", "groups/2/action {\"on\":false}"], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_multiplayer_Match_keeps_the_rules_and_sends_no_steady_colour()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "0", "spectrum", new HueRule("r1", "match_started", "color", "1", "#00FF00")));
+
+        await sink.SendAsync(Match("match_started", "multiplayer"), default);
+
+        Assert.Equal(["groups/1/action " + HueSink.Colour("#00FF00", "solid").ToJsonString()], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_new_sink_during_a_Match_shows_the_state_that_is_current_then()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var first = new HueSink(new HttpClient(bridge), SteadyBridge(host));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        var second = new HueSink(new HttpClient(bridge), SteadyBridge(host)); // rebuilt by a settings change
+
+        await Show(second, 0, "middle");
+
+        Assert.Equal([G("0", "#22C55E"), G("0", "#7A5C00")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_steady_group_that_changed_during_a_Match_saves_its_new_lights_and_puts_the_old_ones_back()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var first = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1"));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+
+        var second = new HueSink(new HttpClient(bridge), SteadyBridge(host, "2")); // the steady light moved to room 2
+        await Show(second, 0, "critical");
+        await second.SendAsync(Match("match_ended", "redsec"), default);
+
+        var sent = bridge.Put.Select(Sent).ToList();
+        Assert.Equal(G("1", "#22C55E"), Assert.Single(sent.Take(1)));
+        // The lights that left come back before the new room is painted, and light 3 is back at the end of the Match.
+        Assert.True(sent.IndexOf(Back("1")) < sent.IndexOf(G("2", "#7A1010")), "the lights that left the group come back first");
+        Assert.Contains(G("2", "#7A1010"), sent);
+        Assert.Equal(Back("3"), sent.Last());
+    }
+
+    [Fact]
+    public async Task The_end_of_the_Match_restores_a_light_that_only_the_running_flash_saved()
+    {
+        // Rules change during the Match: room 2 was not part of the Match's save, and the flash in it is still running
+        // when the Match ends. The flash's save is the only record of light 3, and it still comes back.
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var first = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1"));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        var second = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", DurationSeconds: 0.3)));
+        await second.SendAsync(Event("kill"), default); // the flash is still running at the end of the Match
+        await second.SendAsync(Match("match_ended", "redsec"), default);
+        await Task.Delay(500);
+
+        Assert.Equal([G("1", "#22C55E"), F("2"), Back("1"), Back("2"), Back("3")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task Switching_the_steady_light_off_during_a_Match_returns_the_lights_and_the_next_Match_shows_right_away()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var first = new HueSink(new HttpClient(bridge), SteadyBridge(host));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+
+        await first.ReplacedAsync([]); // the dispatcher hands over once the queue is empty: no sink takes over
+
+        var second = new HueSink(new HttpClient(bridge), SteadyBridge(host)); // a Match later
+        await second.SendAsync(Match("match_started", "redsec"), default);
+        await Show(second, 0, "critical");
+
+        Assert.Equal([G("0", "#22C55E"), Back("1"), Back("2"), Back("3"), G("0", "#7A1010")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task Switching_off_during_a_flash_in_a_new_room_brings_the_flashed_light_back_from_its_save()
+    {
+        // The steady light is switched off while a flash runs in a room the Match's save never covered; the flash's
+        // save is the only record of light 3 and restores it, and no late send comes after.
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var first = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1"));
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        var second = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", DurationSeconds: 0.3)));
+        await second.SendAsync(Event("kill"), default); // the flash is still running at the switch-off
+        await second.ReplacedAsync([]);
+
+        await Task.Delay(500);
+
+        Assert.Equal([G("1", "#22C55E"), F("2"), Back("1"), Back("2"), Back("3")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_group_change_during_a_flash_keeps_the_flash_time_and_brings_the_left_lights_back_after_it()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        HueSink Sink(string group) => new(new HttpClient(bridge),
+            SteadyBridge(host, group, "spectrum", new HueRule("r1", "kill", "flash", "0", "#FF0000", "blink", 0.4)), (_, e) => later.Add(e));
+
+        var first = Sink("1");
+        await first.SendAsync(Match("match_started", "redsec"), default);
+        await Show(first, 2, "full");
+        await first.SendAsync(Event("kill"), default); // flashes every light, the flash is still running
+        var second = Sink("2");                        // the steady light moves to room 2 during the flash
+        await Show(second, 0, "critical");            // remembered until the flash ends
+
+        // The lights the group left are still on screen for the rest of the flash: nothing sends them back yet.
+        Assert.DoesNotContain(bridge.Put, p => p.Path == "lights/1/state");
+        Assert.DoesNotContain(bridge.Put, p => p.Path == "lights/2/state");
+        await Until(() => later.Count > 0);
+
+        // After the flash the current colour is on the new group and the lights that left come back.
+        Assert.Equal([G("1", "#22C55E"), F("0"), G("2", "#7A1010"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+        Assert.Null(Assert.Single(later));
+        // Light 3 belongs to the new steady group, so the colour of the group brings it back, not a single light.
+        Assert.DoesNotContain(bridge.Put, p => p.Path == "lights/3/state");
+    }
+
+    [Fact]
+    public async Task A_light_the_bridge_refuses_stays_saved_and_the_others_come_back_anyway()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        bridge.WriteFailsWhen = path => path == "lights/1/state"; // light 1 is refused on its way back
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.NotNull(Assert.Single(later));
+        Assert.Equal([Back("2"), Back("3")], bridge.Put.Skip(1).Select(Sent)); // light 1 is missing and stays saved
+        bridge.WriteFailsWhen = null;
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Contains(Back("1"), bridge.Put.Select(Sent)); // the refused light is tried again
+    }
+
+    [Fact]
+    public async Task Only_the_lights_the_bridge_refused_keep_their_save()
+    {
+        // Light 1 is refused on its way back after the first Match and light 3 is deleted; the user switches light 2 on
+        // in between. The next Match brings light 1 back to where the first one found it, but light 2 back the way the
+        // user left it and not to the state of the first Match, and it does not save the light that is gone.
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "0", "spectrum", new HueRule("r1", "death", "color", "1", "#FF0000")), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        bridge.WriteFailsWhen = path => path == "lights/1/state"; // light 1 is refused on its way back
+        bridge.GoneLights.Add("3");                              // and light 3 is deleted during the Match
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.NotNull(Assert.Single(later));
+        Assert.Equal([Back("2")], bridge.Put.Skip(1).Select(Sent));
+        bridge.WriteFailsWhen = null;
+        await sink.SendAsync(Event("death"), default); // the user switches room 1 on again
+        Assert.Equal("groups/1/action", bridge.Put[^1].Path);
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        var back = bridge.Put.Where(p => p.Path.StartsWith("lights/")).ToList();
+        Assert.Contains(Back("1"), back.Select(Sent)); // the light the bridge refused still comes from the first Match
+        Assert.DoesNotContain("lights/3/state", string.Join(" ", back.Select(p => p.Path))); // the deleted light is not saved
+        Assert.Equal(["lights/1/state", "lights/2/state"], back.Skip(1).Select(p => p.Path));
+        var light2 = back[^1].Body;
+        Assert.True((bool)light2["on"]!);   // light 2 comes back on, the way the user left it
+        Assert.Equal(254, (int)light2["bri"]!);
+    }
+
+    [Fact]
+    public async Task A_light_that_is_gone_does_not_hold_up_the_others_and_is_not_saved_for_later()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        bridge.GoneLights.Add("3"); // the light is deleted during the Match
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+
+        Assert.Equal([Back("1"), Back("2")], bridge.Put.Skip(1).Select(Sent)); // the light that is gone is not sent to again
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        // The next Match shows the colour again and brings the two lights that are still there back; light 3 is not sent to.
+        Assert.Equal(["groups/0/action", "lights/1/state", "lights/2/state"], bridge.Put.Skip(3).Select(p => p.Path));
+        Assert.DoesNotContain("lights/3/state", string.Join(" ", bridge.Put.Select(p => p.Path)));
+    }
+
+    [Fact]
+    public async Task A_flash_in_a_room_that_is_gone_is_skipped()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", "#FF0000", "blink", 0.2)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        bridge.GoneGroups.Add("2");
+        await sink.SendAsync(Event("kill"), default);
+        await Task.Delay(400);
+
+        Assert.Equal([G("1", "#22C55E")], bridge.Put.Select(Sent));
+        Assert.Empty(later); // nothing was flashed, so there is nothing to bring back
+    }
+
+    [Fact]
+    public async Task A_steady_room_that_is_gone_paints_nothing_until_it_can_be_read_again()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1"));
+        bridge.GoneGroups.Add("1"); // the room of the steady light is deleted during the Match
+
+        await Assert.ThrowsAsync<HueException>(() => sink.SendAsync(Match("match_started", "redsec"), default));
+        await Assert.ThrowsAsync<HueException>(() => Show(sink, 2, "full")); // no colour without the save
+        Assert.Empty(bridge.Put);
+        bridge.GoneGroups.Remove("1");
+        await Show(sink, 2, "full");
+
+        Assert.Equal([G("1", "#22C55E")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task A_successor_whose_address_differs_only_in_case_keeps_the_lights()
+    {
+        var bridge = new FakeBridge("hue-desk.local");
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge("hue-desk.local"));
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+
+        var successor = new HueSink(new HttpClient(bridge), new HueBridge("b1", "Bridge", "HUE-Desk.Local", "key", [],
+            new SteadyLightSettings { Mode = "health" }));
+
+        await sink.ReplacedAsync([successor]); // the retyped address is the same bridge: no restore
+
+        Assert.Equal([G("0", "#22C55E")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public void A_bridge_without_rules_gets_a_sink_only_when_its_steady_light_is_on()
+    {
+        var hue = new HueSettings(true,
+        [
+            new HueBridge("b1", "Desk", "10.0.9.1", "key"),
+            new HueBridge("b2", "Room", "10.0.9.2", "key", null, new SteadyLightSettings { Mode = "health" }),
+            new HueBridge("b3", "Hall", "10.0.9.3", ""),
+        ]);
+        using var http = new HttpClient();
+
+        Assert.Equal(["Hue Room (10.0.9.2)"], Program.Sinks(new Config([], Hue: hue), http).Select(s => s.ToString()));
+        Assert.Empty(Program.Sinks(new Config([], Hue: hue with { Enabled = false }), http));
+    }
+
+    [Fact]
+    public void A_bridge_without_a_steady_light_stays_off_and_shows_no_room()
+    {
+        var bridge = new HueBridge("b1", "Bridge", "hue.lan", "key");
+
+        Assert.Equal(("off", "0"), (bridge.Steady.Mode, bridge.SteadyGroup));
+        var from = Assert.Single(UiHub.HueFrom(JsonNode.Parse("""{"devices":[{"id":"b1","host":"hue.lan"}]}""")!.AsObject(), new HueSettings()).Bridges);
+        Assert.Equal(("off", "0"), (from.Steady.Mode, from.SteadyGroup));
+    }
+
+    /// <summary>A Hue Bridge with room 1 (lights 1 and 2), room 2 (light 3) and group "0" for all of them. Every command
+    /// that is answered changes the state the bridge reports, so a test can see what the lights do; reads and writes can
+    /// be told to fail and rooms and lights can be gone. The address is free, because the state of a bridge is kept per
+    /// address.</summary>
+    internal sealed class FakeBridge : HttpMessageHandler
+    {
+        public string Host { get; }
+
         public bool LinkPressed { get; init; }
+
+        public bool ReadFails { get; set; }
+
+        /// <summary>Set, only the commands it returns true for fail, so a test can fail one command.</summary>
+        public Func<string, bool>? WriteFailsWhen { get; set; }
+
+        /// <summary>Every command the bridge answered with success.</summary>
         public List<(string Path, JsonNode Body)> Put { get; } = [];
-        bool _flashing; // light 1 shows the flash until it is restored
+
+        /// <summary>Rooms the bridge does not know any more; a command for one is refused the way it refuses one.</summary>
+        public HashSet<string> GoneGroups { get; } = [];
+
+        /// <summary>Lights the bridge does not know any more.</summary>
+        public HashSet<string> GoneLights { get; } = [];
+
+        /// <summary>The rooms and zones the bridge knows, with their lights.</summary>
+        readonly Dictionary<string, string[]> _groups = new() { ["0"] = ["1", "2", "3"], ["1"] = ["1", "2"], ["2"] = ["3"] };
+
+        readonly Dictionary<string, JsonObject> _lights = new()
+        {
+            ["1"] = State("""{"on":true,"bri":120,"ct":366,"xy":[0.4,0.4],"colormode":"ct"}"""),
+            ["2"] = State("""{"on":false,"bri":254,"xy":[0.3,0.3],"colormode":"xy"}"""),
+            ["3"] = State("""{"on":true,"bri":1,"xy":[0.5,0.5],"colormode":"xy"}"""),
+        };
+
+        public FakeBridge(string host = "192.168.1.60") => Host = host;
+
+        /// <summary>The state one light shows now.</summary>
+        public JsonObject Light(string id) => (JsonObject)_lights[id].DeepClone()!;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var url = request.RequestUri!.ToString();
-            Assert.StartsWith("http://192.168.1.60/api", url);
+            Assert.StartsWith($"http://{Host}/api", url);
             if (request.Method == HttpMethod.Post)
                 return Json(LinkPressed ? """[{"success":{"username":"new-key"}}]""" : """[{"error":{"type":101,"address":"","description":"link button not pressed"}}]""");
+            var path = url[$"http://{Host}/api/key/".Length..];
             if (request.Method == HttpMethod.Put)
             {
-                Assert.NotNull(request.Content!.Headers.ContentLength);
+                Assert.NotNull(request.Content!.Headers.ContentLength); // like the bridge: no chunked bodies
                 var body = JsonNode.Parse(await request.Content.ReadAsStringAsync(cancellationToken))!;
-                var path = url["http://192.168.1.60/api/key/".Length..];
+                if (WriteFailsWhen?.Invoke(path) ?? false) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                var refused = Refused(path, body);
+                if (refused is not null) return Json(refused);
                 lock (Put) Put.Add((path, body));
-                if (path == "groups/1/action" && body["alert"] is not null) _flashing = true;
-                if (path == "lights/1/state") _flashing = false;
                 return Json("""[{"success":{}}]""");
             }
-            return Json(url[url.IndexOf("/api", StringComparison.Ordinal)..] switch
+            if (ReadFails) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            var api = url[url.IndexOf("/api", StringComparison.Ordinal)..];
+            if (api.StartsWith("/api/key/groups/"))
+            {
+                var group = api["/api/key/groups/".Length..].Trim('/');
+                return Json(Known(group) ?? Gone("group", group));
+            }
+            return Json(api switch
             {
                 "/api/config" => """{"name":"Hue","apiversion":"1.70"}""",
-                "/api/key/groups/1" => """{"name":"Desk","lights":["1","2"],"type":"Room"}""",
                 "/api/key/groups" => """{"1":{"name":"Desk","type":"Room"},"2":{"name":"Living","type":"Room"},"3":{"name":"Entertainment","type":"Entertainment"}}""",
                 "/api/key/scenes" => """{"abc":{"name":"Bright","group":"1"},"x":{"name":"Old","type":"LightScene"}}""",
-                "/api/key/lights" => """{"1":{"state":{"on":true,"bri":""" + (_flashing ? 254 : 120) + ""","ct":366,"xy":[0.4,0.4],"colormode":"ct"}},"2":{"state":{"on":false,"bri":254,"xy":[0.3,0.3],"colormode":"xy"}},"3":{"state":{"on":true,"bri":1}}}""",
+                "/api/key/lights" => "{" + string.Join(",", _lights.Where(l => !GoneLights.Contains(l.Key))
+                    .Select(l => $"\"{l.Key}\":{{\"state\":{l.Value.ToJsonString()}}}")) + "}",
                 var other => throw new InvalidOperationException(other),
             });
         }
+
+
+        /// <summary>A room or zone the bridge knows, as its JSON, or null when it does not know it any more.</summary>
+        string? Known(string group) => _groups.TryGetValue(group, out var lights) && !GoneGroups.Contains(group)
+            ? "{\"name\":\"" + group + "\",\"lights\":[" + string.Join(",", lights.Select(id => $"\"{id}\"")) + "],\"type\":\"Room\"}"
+            : null;
+
+        /// <summary>The command as the bridge carries it out, or the refusal it answers with.</summary>
+        string? Refused(string path, JsonNode body)
+        {
+            if (path.StartsWith("lights/") && path.EndsWith("/state"))
+            {
+                var id = path["lights/".Length..^"/state".Length];
+                if (GoneLights.Contains(id)) return Gone("light", id);
+                Apply(id, body);
+                return null;
+            }
+            if (!path.StartsWith("groups/") || !path.EndsWith("/action")) return null;
+            var group = path["groups/".Length..^"/action".Length];
+            if (!_groups.TryGetValue(group, out var lights) || GoneGroups.Contains(group)) return Gone("group", group);
+            foreach (var id in lights) Apply(id, body);
+            return null;
+        }
+
+        /// <summary>Power, brightness and colour of a command reach the light; a scene is not one of them.</summary>
+        void Apply(string id, JsonNode body)
+        {
+            if (_lights[id] is not { } light) return;
+            foreach (var key in new[] { "on", "bri", "xy", "ct", "hue", "sat" })
+                if (body[key] is { } value) light[key] = value.DeepClone();
+            if (body["xy"] is not null) light["colormode"] = "xy";
+        }
+
+        /// <summary>The refusal a bridge answers with for something it does not know any more.</summary>
+        static string Gone(string what, string id) =>
+            "[{\"error\":{\"type\":3,\"address\":\"/" + what + "s/" + id + "\",\"description\":\"internal error, resource not available\"}}]";
+
+        static JsonObject State(string json) => (JsonObject)JsonNode.Parse(json)!;
 
         static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body) };
     }

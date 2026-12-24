@@ -768,6 +768,8 @@ public sealed class UiHub : IEventSink
                     d["id"] = b.Id;
                     d["name"] = b.Name;
                     d["host"] = b.Host;
+                    d["steady"] = Steady(b.Steady);
+                    d["steadyGroup"] = b.SteadyGroup;
                     d["rules"] = new JsonArray([.. b.Rules.Select(r => (JsonNode)new JsonObject
                     {
                         ["id"] = r.Id, ["event"] = r.Event, ["action"] = r.Action, ["group"] = r.Group, ["color"] = r.Color,
@@ -791,7 +793,8 @@ public sealed class UiHub : IEventSink
                 [.. (d["rules"]?.AsArray() ?? []).Select(r => new HueRule(
                     (string?)r!["id"] ?? Guid.NewGuid().ToString("N"), (string?)r["event"] ?? "", (string?)r["action"] ?? "",
                     (string?)r["group"] ?? "0", ((string?)r["color"] ?? "#FF0000").ToUpperInvariant(), (string?)r["effect"] ?? "blink",
-                    (double?)r["durationSeconds"] ?? 1.5, (string?)r["scene"] ?? ""))]);
+                    (double?)r["durationSeconds"] ?? 1.5, (string?)r["scene"] ?? ""))],
+                SteadyFrom(d["steady"]), (string?)d["steadyGroup"] ?? "0");
         })]);
 
     JsonObject SoundPlugin(SoundSettings s)
@@ -808,7 +811,8 @@ public sealed class UiHub : IEventSink
             };
     }
 
-    /// <summary>The steady light of a device as the window shows it; every field is sent back with <see cref="WledFrom"/>.</summary>
+    /// <summary>The steady light of a device as the window shows it; every field is sent back with <see cref="WledFrom"/>
+    /// and <see cref="HueFrom"/>.</summary>
     static JsonObject Steady(SteadyLightSettings s) => new()
     {
         ["mode"] = s.Mode,
