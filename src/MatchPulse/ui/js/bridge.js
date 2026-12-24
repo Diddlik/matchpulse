@@ -49,6 +49,7 @@
       const out = Object.assign({}, base);
       if (p.enabled !== undefined) out.enabled = p.enabled;
       if (p.rules !== undefined) out.rules = p.rules;
+      if (p.devices !== undefined) out.devices = p.devices;
       if (p.config) {
         const config = Object.assign({}, base.config);
         Object.keys(p.config).forEach((k) => {
@@ -72,7 +73,7 @@
     savePlugin: (p) => {
       const was = db.plugins.find((x) => x.id === p.id);
       const patch = { id: p.id };
-      ['enabled', 'rules', 'config'].forEach((k) => { if (p[k] !== undefined) patch[k] = p[k]; }); // editLegacyObs/legacyBase stay on the host side
+      ['enabled', 'rules', 'config', 'devices'].forEach((k) => { if (p[k] !== undefined) patch[k] = p[k]; }); // editLegacyObs/legacyBase stay on the host side
       db.plugins = db.plugins.map((x) => (x.id === p.id ? (was ? handlers.mergePlugin(was, patch) : patch) : x));
       const now = db.plugins.find((x) => x.id === p.id);
       if (p.id === 'obs' && now && now.config.highlightReel && !(was && was.config.highlightReel)) handlers.checkFfmpeg();

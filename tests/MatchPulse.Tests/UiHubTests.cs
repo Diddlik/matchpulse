@@ -1256,6 +1256,101 @@ public sealed class UiHubTests : IDisposable
         Assert.Equal("health", Assert.Single(bridge.Rules).Target);
     }
 
+    // One WLED controller and one Hue Bridge with two sectors and a flash on the second one, saved to config.json.
+    void WithSectors()
+    {
+        var steady = new SteadyLightSettings
+        {
+            Mode = "sectors",
+            Spectrum = ["#010101", "#020202", "#030303", "#040404", "#050505", "#060606", "#070707", "#080808", "#090909"],
+            Health = ["#111111", "#222222", "#333333"],
+            PlateColor = "#123456",
+            DeadColor = "#654321",
+            DeadBrightness = 99,
+            Sectors = [new SteadySector("a", "health", 1, 10, ["1"]), new SteadySector("b", "plate1", 11, 30, ["2", "3"])],
+        };
+        _config = _config with
+        {
+            Wled = new WledSettings(true, [new WledDevice("d1", "Desk", "wled.lan", [new WledRule("r1", "kill", "flash", Target: "b"), new WledRule("r2", "death", "preset", Preset: 7)], steady)]),
+            Hue = new HueSettings(true, [new HueBridge("b1", "Bridge", "hue.lan", "key", [new HueRule("r1", "kill", "flash", "1", Target: "b"), new HueRule("r2", "death", "scene", Scene: "s")], steady, "2")]),
+        };
+        _config.Save(ConfigPath);
+    }
+
+    string ConfigPath => Path.Combine(_data, "config.json");
+    JsonNode Plugin(string id) => _hub.Snapshot()["plugins"]!.AsArray().Single(p => (string?)p!["id"] == id)!;
+    void SavePlugin(JsonNode plugin) => _hub.Receive($$"""{"type":"savePlugin","payload":{{plugin.ToJsonString()}}}""");
+
+    [Theory]
+    [InlineData("wled")]
+    [InlineData("hue")]
+    public void Refused_sectors_change_nothing_and_send_the_saved_plugin_with_the_error(string id)
+    {
+        WithSectors();
+        var file = File.ReadAllText(ConfigPath);
+        var before = _config;
+        var saved = Plugin(id);
+        var refused = saved.DeepClone();
+        var sector = refused["devices"]![0]!["steady"]!["sectors"]![1]!;
+        sector["from"] = 5; // overlaps the first sector's LEDs
+        sector["lights"] = new JsonArray("1"); // the first sector's lamp
+
+        SavePlugin(refused);
+
+        Assert.Same(before, _config);
+        Assert.Equal(file, File.ReadAllText(ConfigPath));
+        var sent = Assert.Single(_posted, p => p.Type == "plugin").Payload!.AsObject();
+        Assert.Contains(id == "wled" ? "overlap" : "more than one sector", (string?)sent["error"]);
+        sent.Remove("error");
+        Assert.Equal(saved.ToJsonString(), sent.ToJsonString());
+
+        _posted.Clear();
+        SavePlugin(sent); // the window's copy is the saved one again, so its next save goes through
+        Assert.DoesNotContain(_posted, p => p.Type == "plugin");
+    }
+
+    [Theory]
+    [InlineData("wled")]
+    [InlineData("hue")]
+    public void Changing_the_steady_mode_and_back_keeps_everything_else_also_after_a_restart(string id)
+    {
+        WithSectors();
+        var original = Plugin(id).ToJsonString();
+
+        foreach (var mode in new[] { "off", "spectrum", "health", "sectors" })
+        {
+            var plugin = Plugin(id);
+            plugin["devices"]![0]!["steady"]!["mode"] = mode;
+            var expected = plugin.ToJsonString();
+            SavePlugin(plugin);
+            _config = Config.Load(ConfigPath); // as after a restart
+            Assert.Equal(expected, Plugin(id).ToJsonString());
+        }
+
+        Assert.Equal(original, Plugin(id).ToJsonString());
+    }
+
+    [Theory]
+    [InlineData("wled")]
+    [InlineData("hue")]
+    public void A_sector_can_be_removed_together_with_the_targets_on_it(string id)
+    {
+        WithSectors();
+        var plugin = Plugin(id);
+        plugin["devices"]![0]!["steady"]!["sectors"]!.AsArray().RemoveAt(1);
+
+        SavePlugin(plugin); // the rule still targets it
+        Assert.Contains("targets the steady light sector 'b'", (string?)Assert.Single(_posted, p => p.Type == "plugin").Payload!["error"]);
+
+        plugin["devices"]![0]!["rules"]![0]!["target"] = "";
+        SavePlugin(plugin);
+
+        Assert.Single(_posted, p => p.Type == "plugin"); // only the refused one
+        var device = Plugin(id)["devices"]![0]!;
+        Assert.Equal("a", (string?)Assert.Single(device["steady"]!["sectors"]!.AsArray())!["id"]);
+        Assert.Equal(["", ""], device["rules"]!.AsArray().Select(r => (string?)r!["target"]));
+    }
+
     [Fact]
     public void A_plugin_without_sectors_or_targets_keeps_the_defaults()
     {

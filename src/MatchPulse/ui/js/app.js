@@ -129,7 +129,8 @@
     editId: null, editDraft: '', editError: '', addKind: 'webhook', addTarget: '', addError: '',
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
     autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', devSel: {}, newApp: '', liveIdx: -1, toast: '',
-    livePreview: false, preview: null, ffmpeg: null, obsShortcutCond: null, obsReplayOpen: null
+    livePreview: false, preview: null, ffmpeg: null, obsShortcutCond: null, obsReplayOpen: null,
+    steadyDraft: {}, plugError: {} // steady lights not saved yet (by plugin|device), refused saves (by plugin)
   };
 
   // ---------- Abgeleitete Werte ----------
@@ -394,11 +395,119 @@
       </div>`;
   }
 
+  // ---------- Dauerlicht (WLED, Hue) ----------
+  // The settings and defaults of SteadyLightSettings (SteadyLight.cs), for a device that has none yet.
+  const STEADY_MODES = ['off', 'spectrum', 'health', 'sectors'];
+  const STEADY_LEVELS = ['full', 'middle', 'critical'];
+  const STEADY_ROLES = ['health', 'plate1', 'plate2'];
+  const STEADY_DEFAULT = { mode: 'off',
+    spectrum: ['#0F5C24', '#178A36', '#22C55E', '#7A5C00', '#B38F00', '#EAB308', '#7A1010', '#B81C1C', '#FF3030'],
+    health: ['#22C55E', '#EAB308', '#FF3030'], plateColor: '#A020F0', deadColor: '#FFFFFF', deadBrightness: 40, sectors: [] };
+  const steadyKey = (p, d) => p.id + '|' + d.id;
+  const steadySaved = (d) => Object.assign({}, STEADY_DEFAULT, d.steady);
+  // What the page shows: the draft while there is one, otherwise the saved steady light.
+  const steadyShown = (p, d) => S.steadyDraft[steadyKey(p, d)] || steadySaved(d);
+  const steadyUnsaved = (p, d) => {
+    const draft = S.steadyDraft[steadyKey(p, d)];
+    return !!draft && (draft.mode === 'sectors' || !eqJson(Object.assign({}, draft, { sectors: [] }), Object.assign({}, steadySaved(d), { sectors: [] })));
+  };
+  const lampName = (d, id) => { const l = (d.lights || []).find((x) => x.id === id); return l ? l.name : t((d.lights || []).length ? 'st_lamp_unknown' : 'st_lamp', { id }); };
+  const sectorName = (p, d, x) => (STEADY_ROLES.indexOf(x.role) >= 0 ? t('st_role_' + x.role) : x.id) + ' · ' + (p.id === 'hue' ? x.lights.map((l) => lampName(d, l)).join(', ') : 'LED ' + x.from + '–' + x.to);
+  // The rules of Config.SectorProblem, so a problem shows at its sector in the chosen language. The host still decides.
+  // One list of messages per sector.
+  const sectorErrors = (p, d, sectors) => {
+    const rangeOk = (x) => Number.isInteger(x.from) && Number.isInteger(x.to) && x.from >= 1 && x.to >= x.from && x.to <= 2147483647;
+    return sectors.map((x, i) => {
+      const list = [], others = sectors.filter((_, k) => k !== i);
+      if (!String(x.id || '').trim() || others.some((o) => o.id === x.id)) list.push(t('st_e_id'));
+      if (STEADY_ROLES.indexOf(x.role) < 0) list.push(t('st_e_role'));
+      if (p.id === 'hue') {
+        if (!x.lights.length || x.lights.some((l) => !l.trim())) list.push(t('st_e_nolamp'));
+        const twice = x.lights.filter((l) => others.some((o) => o.lights.indexOf(l) >= 0));
+        if (twice.length) list.push(t('st_e_twice', { lamps: twice.map((l) => lampName(d, l)).join(', ') }));
+      } else if (!rangeOk(x)) list.push(t('st_e_range'));
+      else sectors.forEach((o, k) => { if (k !== i && rangeOk(o) && x.from <= o.to && o.from <= x.to) list.push(t('st_e_overlap', { n: k + 1 })); });
+      return list;
+    });
+  };
+  // Changes the steady light of the selected device. A sectors mode that is not valid yet stays a draft outside
+  // S.plugins, so it does not get in the way of other changes: savePlugin always sends the whole plugin.
+  const editSteady = (fn) => {
+    const p = curPlug(), d = wlDev(p), key = steadyKey(p, d), s = clone(steadyShown(p, d));
+    fn(s);
+    const sectorsOk = !sectorErrors(p, d, s.sectors).some((list) => list.length);
+    if (s.mode === 'sectors' && !(sectorsOk && s.sectors.length)) { S.steadyDraft[key] = s; return; }
+    // Another mode saves without its unfinished sectors: they wait in the draft, the saved ones stay.
+    if (sectorsOk) delete S.steadyDraft[key]; else S.steadyDraft[key] = s;
+    const steady = sectorsOk ? s : Object.assign({}, s, { sectors: steadySaved(d).sectors });
+    editPlug((q) => {
+      const x = wlDev(q);
+      x.steady = clone(steady);
+      // The host refuses a target without its sector, so both leave in the same save.
+      x.rules.forEach((r) => { if (r.target && !steady.sectors.some((k) => k.id === r.target)) r.target = ''; });
+    });
+  };
+  const colorInput = (id, label, value, key, i) => `<input id="${id}" class="color-input" type="color" aria-label="${esc(label)}" value="${esc(value.toLowerCase())}" data-change="stColor" data-key="${key}" data-idx="${i}">`;
+  const colorField = (id, label, value, key, i) => `<label class="row-flex small" style="gap:8px">${colorInput(id, label, value, key, i)}<span>${esc(label)}</span></label>`;
+
+  function steadySector(p, d, x, i, errors) {
+    const hue = p.id === 'hue', known = d.lights || [], used = d.rules.filter((r) => r.target && r.target === x.id).length;
+    const led = (key) => `<input id="st-${key}-${i}" class="input num" type="number" min="1" step="1" style="width:90px" value="${esc(x[key])}" ${errors.length ? 'aria-invalid="true"' : ''} aria-describedby="st-err-${i}" data-change="stLed" data-key="${key}" data-idx="${i}">`;
+    const lamps = known.concat(x.lights.filter((l) => !known.some((k) => k.id === l)).map((l) => ({ id: l, name: lampName(d, l) })));
+    return `
+      <div class="rule${errors.length ? ' bad' : ''}">
+        <span class="small muted" style="width:20px">${i + 1}</span>
+        <select id="st-role-${i}" class="select" aria-label="${esc(t('st_role', { n: i + 1 }))}" data-change="stRole" data-idx="${i}">${STEADY_ROLES.indexOf(x.role) < 0 ? `<option value="${esc(x.role)}" selected>–</option>` : ''}${STEADY_ROLES.map((r) => `<option value="${r}" ${x.role === r ? 'selected' : ''}>${esc(t('st_role_' + r))}</option>`).join('')}</select>
+        ${hue ? `<span class="row-flex" role="group" aria-label="${esc(t('st_lamps'))}" style="gap:6px 14px;flex:1 1 240px">${lamps.map((l, k) => `<label class="row-flex small" style="gap:6px;flex-wrap:nowrap"><input id="st-lamp-${i}-${k}" class="check" type="checkbox" ${x.lights.indexOf(l.id) >= 0 ? 'checked' : ''} data-change="stLamp" data-idx="${i}" data-id="${esc(l.id)}"><span>${esc(l.name)}</span></label>`).join('')}</span>`
+          : `<label class="row-flex small muted" style="gap:6px">${esc(t('st_from'))}${led('from')}</label><label class="row-flex small muted" style="gap:6px">${esc(t('st_to'))}${led('to')}</label>`}
+        <button type="button" class="icon-btn" style="margin-left:auto" aria-label="${esc(t('st_remove_sector', { n: i + 1 }))}" title="${esc(t('st_remove_sector', { n: i + 1 }))}" data-act="stRemoveSector" data-arg="${i}">${X_ICON}</button>
+        ${errors.length ? `<span class="small err-text rule-note" id="st-err-${i}">${errors.map(esc).join('<br>')}</span>` : ''}
+        ${used ? `<span class="small muted rule-note">${esc(t('st_used', { n: used }))}</span>` : ''}
+      </div>`;
+  }
+
+  function steadySection(p, d) {
+    const s = steadyShown(p, d), hue = p.id === 'hue', on = s.mode !== 'off', sectors = s.mode === 'sectors';
+    const errors = sectors ? sectorErrors(p, d, s.sectors) : [];
+    const valid = !sectors || (s.sectors.length > 0 && !errors.some((list) => list.length));
+    return `
+      <div class="stack steady" style="gap:12px">
+        <h3>${esc(t('st_title'))}</h3>
+        <span class="small muted">${esc(t('st_intro'))}</span>
+        <div class="row-flex" style="align-items:flex-end">
+          <label class="field" style="flex:0 1 340px"><span>${esc(t('st_mode'))}</span><select id="st-mode" class="select" data-change="stMode">${STEADY_MODES.map((m) => `<option value="${m}" ${s.mode === m ? 'selected' : ''}>${esc(t('st_mode_' + m))}</option>`).join('')}</select></label>
+          ${hue && on && !sectors ? `<label class="field" style="flex:0 1 240px"><span>${esc(t('st_group'))}</span>${huSelect('stGroup', { id: 'steady' }, d.steadyGroup || '0', huRooms(d), 'st_group')}</label>` : ''}
+        </div>
+        ${steadyUnsaved(p, d) ? `<div class="notice warn row-flex" role="status">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(t('st_unsaved'))}</span>
+          ${valid ? `<button type="button" class="btn s" data-act="stRetry">${esc(t('st_retry'))}</button>` : ''}<button type="button" class="btn s" data-act="stDiscard">${esc(t('st_discard'))}</button></div>` : ''}
+        ${s.mode === 'spectrum' ? `<table class="steady-table">
+          <thead><tr><td></td>${[0, 1, 2].map((n) => `<th scope="col">${esc(t('st_plates_' + n))}</th>`).join('')}</tr></thead>
+          <tbody>${STEADY_LEVELS.map((level, row) => `<tr><th scope="row">${esc(t('st_health_' + level))}</th>${[0, 1, 2].map((n) => `<td>${colorInput('st-spectrum-' + (row * 3 + n), t('st_health_' + level) + ' · ' + t('st_plates_' + n), s.spectrum[row * 3 + n], 'spectrum', row * 3 + n)}</td>`).join('')}</tr>`).join('')}</tbody>
+        </table>
+        <span class="small muted">${esc(t('st_hint_spectrum'))}</span>` : ''}
+        ${s.mode === 'health' || sectors ? `<div class="stack-s"><span class="small muted">${esc(t('st_health_colors'))}</span>
+          <div class="row-flex" style="gap:18px">${STEADY_LEVELS.map((level, i) => colorField('st-health-' + i, t('st_health_' + level), s.health[i], 'health', i)).join('')}</div></div>` : ''}
+        ${sectors ? colorField('st-plate', t('st_plate_color'), s.plateColor, 'plateColor', '') : ''}
+        ${on ? `<div class="row-flex" style="gap:18px">${colorField('st-dead', t('st_dead_color'), s.deadColor, 'deadColor', '')}
+          <label class="row-flex small" style="gap:10px"><span>${esc(t('st_dead_brightness'))}</span><input id="st-bright" class="range" type="range" min="1" max="255" step="1" value="${s.deadBrightness}" data-input="stBrightLive" data-change="stBright" style="width:180px"><span class="num" id="st-bright-val" style="width:32px;text-align:right;font-weight:600">${s.deadBrightness}</span></label></div>` : ''}
+        ${sectors ? `<div class="stack-s">
+          <div class="row-flex"><span class="small muted grow">${esc(t('st_sectors'))}</span><button type="button" class="btn s" data-act="stAddSector">${esc(t('st_add_sector'))}</button></div>
+          ${hue && !(d.lights || []).length ? `<span class="small muted">${esc(t('st_no_lamps'))}</span>` : ''}
+          ${s.sectors.map((x, i) => steadySector(p, d, x, i, errors[i])).join('') || `<span class="small err-text">${esc(t('st_e_none'))}</span>`}
+        </div>` : ''}
+        <ul class="small muted" style="margin:0;padding-left:20px"><li>${esc(t('st_hint_multiplayer'))}</li><li>${esc(t('st_hint_english'))}</li></ul>
+      </div>`;
+  }
+
   function pagePlugins() {
     const p = S.plugins.find((x) => x.id === S.plugSel) || S.plugins[0];
     if (!p) return `<h1>${esc(t('nav_plugins'))}</h1>`;
     const s = plugStatus(p);
     const actions = p.id === 'wled' ? ['flash', 'preset', 'color', 'on', 'off'] : p.id === 'hue' ? ['flash', 'scene', 'color', 'on', 'off'] : p.id === 'obs' ? ['start_recording', 'stop_recording', 'pause_recording', 'resume_recording', 'split_recording', 'record_chapter', 'start_replay_buffer', 'stop_replay_buffer', 'switch_scene', 'set_text', 'show_source', 'start_streaming', 'stop_streaming'] : ['duck', 'restore'];
+    // The rules follow the saved steady light, not a draft: that is what the device does.
+    const steady = p.devices && wlDev(p) ? steadySaved(wlDev(p)) : null;
+    const steadyOn = !!steady && steady.mode !== 'off';
+    const targets = steady && steady.mode === 'sectors' ? steady.sectors : null;
     const paramPh = { switch_scene: 'a_scene_ph', set_text: 'ph_source', show_source: 'ph_source', record_chapter: 'ph_chapter' };
     return `
       <h1>${esc(t('nav_plugins'))}</h1>
@@ -528,6 +637,7 @@
             <div class="stack" style="gap:12px">
               <div class="row-flex"><h3 class="grow">${esc(t(hue ? 'hu_devices' : 'wl_devices'))}</h3><button type="button" class="btn s" data-act="addWlDev">${esc(t(hue ? 'hu_add_device' : 'wl_add_device'))}</button></div>
               ${p.devices.length ? `<div class="row-flex" style="gap:8px">${p.devices.map((x) => `<button type="button" class="btn s" aria-pressed="${x === d}" style="${x === d ? 'border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)' : ''}" data-act="wlDevSel" data-arg="${esc(x.id)}"><span class="status-text ${p.enabled ? plugCls(x.status) : 'st-idle'}" style="font-weight:inherit"><span class="dot"></span>${esc(x.name || x.host || t('pl_' + p.id))}</span></button>`).join('')}</div>` : `<p class="small muted">${esc(t(hue ? 'hu_no_devices' : 'wl_no_devices'))}</p>`}
+              ${S.plugError[p.id] ? `<div class="notice error" role="alert" style="font-size:13px"><span class="wrap-any">${esc(t('st_rejected'))} ${esc(S.plugError[p.id])}</span></div>` : ''}
               ${d ? `<div class="row-flex" style="align-items:flex-end">
                 <label class="field" style="flex:1 1 160px"><span>${esc(t('wl_name'))}</span><input class="input" type="text" placeholder="${esc(t('pl_' + p.id))}" value="${esc(d.name)}" data-change="wl" data-key="name"></label>
                 <label class="field" style="flex:1 1 220px"><span>${esc(t(hue ? 'hu_host' : 'wl_host'))}</span><input class="input mono" type="text" placeholder="192.168.1.50" value="${esc(d.host)}" data-change="wl" data-key="host"></label>
@@ -539,6 +649,7 @@
               ${hue && !d.paired ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('hu_unpaired'))}</span></div>` : ''}` : ''}
               ${hue ? `<ol class="small muted" style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:4px">${[1, 2, 3, 4, 5].map((n) => `<li>${esc(t('hu_step' + n))}</li>`).join('')}</ol>`
                 : `<span class="small muted">${esc(t('wl_hint'))}</span>`}
+              ${d ? steadySection(p, d) : ''}
             </div>`; })() : p.id === 'sound' ? `
             <div class="stack" style="gap:12px">
               <span class="small muted">${esc(t('so_hint'))}</span>
@@ -612,8 +723,10 @@
                 <span class="row-flex" style="gap:6px;flex-wrap:nowrap;margin-left:auto"><button type="button" class="icon-btn" aria-label="${esc(t('pl_try'))}" title="${esc(t('pl_try'))}" data-act="testRule" data-arg="${esc(r.id)}"><svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg></button>
                   <button type="button" class="icon-btn" aria-label="${esc(t('pl_remove_rule'))}" data-act="removeRule" data-arg="${esc(r.id)}">${X_ICON}</button></span>
               </div>` : ''}${p.id === 'sound' ? '' : `
-                <select class="select" aria-label="${esc(t('pl_action'))}" data-change="ruleAction" data-id="${esc(r.id)}">${actions.map((a) => `<option value="${a}" ${r.action === a ? 'selected' : ''}>${esc(t('a_' + a))}</option>`).join('')}</select>
-                ${p.id === 'hue' && r.action !== 'scene' ? huSelect('huGroup', r, r.group, [{ id: '0', name: t('hu_all') }].concat((wlDev(p).rooms || []).filter((x) => x.id !== '0')), 'hu_room') : ''}
+                <select class="select" aria-label="${esc(t('pl_action'))}" data-change="ruleAction" data-id="${esc(r.id)}">${actions.filter((a) => !steadyOn || a === 'flash' || a === r.action).map((a) => `<option value="${a}" ${r.action === a ? 'selected' : ''}>${esc(t('a_' + a))}</option>`).join('')}</select>
+                ${steadyOn && r.action !== 'flash' ? `<span class="badge" title="${esc(t('st_skipped_d'))}">${esc(t('st_skipped'))}</span>` : ''}
+                ${targets && r.action === 'flash' ? `<select class="select" aria-label="${esc(t('st_target'))}" title="${esc(t('st_target'))}" data-change="ruleTarget" data-id="${esc(r.id)}"><option value="">${esc(t('st_no_target'))}</option>${targets.map((x) => `<option value="${esc(x.id)}" ${x.id === r.target ? 'selected' : ''}>${esc(sectorName(p, wlDev(p), x))}</option>`).join('')}</select>` : ''}
+                ${p.id === 'hue' && r.action !== 'scene' && !(targets && r.action === 'flash' && r.target) ? huSelect('huGroup', r, r.group, huRooms(wlDev(p)), 'hu_room') : ''}
                 ${p.id === 'hue' && r.action === 'scene' ? huSelect('huScene', r, r.scene, wlDev(p).scenes || [], 'hu_scene') : ''}
                 ${p.devices && (r.action === 'flash' || r.action === 'color') ? `<input type="color" aria-label="${esc(t('pick_color'))}" value="${esc((r.color || '#FF0000').toLowerCase())}" data-change="wlColor" data-id="${esc(r.id)}" style="width:48px;height:36px;padding:2px;border-radius:6px;border:1px solid var(--border);background:var(--surface2)">` : ''}
                 ${p.devices && r.action === 'flash' ? `<select class="select" aria-label="${esc(t('wl_effect'))}" data-change="wlEffect" data-id="${esc(r.id)}">${(p.id === 'hue' ? ['solid', 'blink'] : ['solid', 'blink', 'strobe']).map((x) => `<option value="${x}" ${r.effect === x ? 'selected' : ''}>${esc(t('wl_fx_' + x))}</option>`).join('')}</select>
@@ -774,7 +887,23 @@
     root.lang = lang();
     if (S.settings) { root.style.setProperty('--marker', S.settings.killMarkerColor); root.style.setProperty('--marker-fg', fgFor(S.settings.killMarkerColor)); }
   }
-  function render() {
+  // A click counts only if the button pressed is still there on release. While the pointer is held, drawing waits, no
+  // matter who asks for it: a field that just lost the focus, or the host answering the save that field started.
+  let pointerHeld = false, waiting = [];
+  function whenReleased(fn) { if (!pointerHeld) fn(); else if (waiting.indexOf(fn) < 0) waiting.push(fn); }
+  function pointerReleased() {
+    pointerHeld = false;
+    const fns = waiting; waiting = [];
+    if (fns.length) setTimeout(() => fns.forEach(whenReleased), 0); // after the click that follows the release
+  }
+  document.addEventListener('pointerdown', () => { pointerHeld = true; }, true);
+  ['pointerup', 'pointercancel'].forEach((type) => document.addEventListener(type, pointerReleased, true));
+  // The release can go missing (an open select list, another window in front): then these end the wait.
+  document.addEventListener('pointermove', (e) => { if (pointerHeld && !e.buttons) pointerReleased(); }, true);
+  window.addEventListener('blur', pointerReleased);
+
+  function render() { whenReleased(draw); }
+  function draw() {
     applyTheme();
     if (!S.loaded) return;
     const focusId = document.activeElement && document.activeElement.id;
@@ -805,11 +934,13 @@
   const rulesOf = (p) => (p.devices ? (wlDev(p) || { rules: [] }).rules : p.rules);
   const pluginForEditor = (p) => p.id === 'obs' && p.legacyRules ? { ...p, rules: p.legacyRules } : p;
   // A Hue room or scene list from the bridge's last test; a saved choice the list does not know stays selectable.
+  const huRooms = (d) => [{ id: '0', name: t('hu_all') }].concat((d.rooms || []).filter((x) => x.id !== '0'));
   const huSelect = (chg, r, value, list, label) => `<select class="select" aria-label="${esc(t(label))}" data-change="${chg}" data-id="${esc(r.id)}">${
     (value && !list.some((x) => x.id === value) ? [{ id: value, name: value }] : !value ? [{ id: '', name: '–' }] : []).concat(list)
       .map((x) => `<option value="${esc(x.id)}" ${x.id === value ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`;
   // OBS: legacyBase is the plugin as shown before this edit, so the service applies only what this edit changed.
   const savePlug = (p, base) => {
+    delete S.plugError[p.id];
     S.plugins = S.plugins.map((x) => (x.id === p.id ? p : x));
     B.send('savePlugin', p.id === 'obs' ? { ...p, editLegacyObs: true, legacyBase: base ? { config: base.config, rules: base.rules } : undefined } : p);
   };
@@ -908,7 +1039,16 @@
     pairHue: () => B.send('pairHue', { device: wlDev(curPlug()).id }),
     wlDevSel: (id) => { S.devSel[curPlug().id] = id; },
     addWlDev: () => { const id = uid('d'); editPlug((p) => { p.devices.push({ id, name: t('pl_' + p.id) + ' ' + (p.devices.length + 1), host: '', status: 'disconnected', lastError: null, rules: [] }); }); S.devSel[curPlug().id] = id; },
-    removeWlDev: () => editPlug((p) => { const d = wlDev(p); p.devices = p.devices.filter((x) => x.id !== d.id); S.devSel[p.id] = null; }),
+    removeWlDev: () => editPlug((p) => { const d = wlDev(p); delete S.steadyDraft[steadyKey(p, d)]; p.devices = p.devices.filter((x) => x.id !== d.id); S.devSel[p.id] = null; }),
+    stAddSector: () => editSteady((s) => {
+      const role = STEADY_ROLES.find((r) => !s.sectors.some((x) => x.role === r)) || 'health';
+      // The new range starts behind the last one; its end is only known to the user.
+      const next = Math.max(0, ...s.sectors.map((x) => Number(x.to) || 0)) + 1;
+      s.sectors.push(curPlug().id === 'hue' ? { id: uid('x'), role, from: 0, to: 0, lights: [] } : { id: uid('x'), role, from: next, to: '', lights: [] });
+    }),
+    stRemoveSector: (i) => editSteady((s) => { s.sectors.splice(Number(i), 1); }),
+    stRetry: () => editSteady(() => {}),
+    stDiscard: () => { const p = curPlug(); delete S.steadyDraft[steadyKey(p, wlDev(p))]; delete S.plugError[p.id]; },
     addApp: () => { const n = S.newApp.trim(); if (!n) return; editPlug((p) => { p.config.apps.push({ name: n, volume: 30 }); }); S.newApp = ''; },
     removeApp: (i) => editPlug((p) => { p.config.apps.splice(Number(i), 1); }),
     addRule: () => editPlug((p) => { rulesOf(p).push(p.id === 'wled' ? { id: uid('r'), event: 'kill', action: 'flash', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, preset: 1 }
@@ -1008,6 +1148,14 @@
     huGroup: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).group = v; }, 'hue'),
     huScene: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).scene = v; }, 'hue'),
     wlPreset: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).preset = Math.min(250, Math.max(1, Math.round(Number(v) || 1))); }, 'wled'),
+    stMode: (v) => editSteady((s) => { s.mode = v; }),
+    stColor: (v, el) => editSteady((s) => { const k = el.dataset.key; if (el.dataset.idx === '') s[k] = v.toUpperCase(); else s[k][Number(el.dataset.idx)] = v.toUpperCase(); }),
+    stBright: (v) => editSteady((s) => { s.deadBrightness = Number(v); }),
+    stRole: (v, el) => editSteady((s) => { s.sectors[Number(el.dataset.idx)].role = v; }),
+    stLed: (v, el) => editSteady((s) => { s.sectors[Number(el.dataset.idx)][el.dataset.key] = v === '' ? '' : Number(v); }), // kept as typed; sectorErrors says what is wrong
+    stLamp: (v, el) => editSteady((s) => { const x = s.sectors[Number(el.dataset.idx)], id = el.dataset.id; x.lights = x.lights.filter((l) => l !== id).concat(el.checked ? [id] : []); }),
+    stGroup: (v) => editPlug((p) => { wlDev(p).steadyGroup = v; }, 'hue'),
+    ruleTarget: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).target = v; }),
     soSound: (v, el) => editPlug((p) => { p.rules.find((r) => r.id === el.dataset.id).sound = v; }, 'sound'),
     soFile: (v, el) => editPlug((p) => { p.rules.find((r) => r.id === el.dataset.id).sound = v.trim().replace(/^"|"$/g, '') || 'file'; }, 'sound'),
     soVolume: (v, el) => editPlug((p) => { p.rules.find((r) => r.id === el.dataset.id).volume = Number(v); }, 'sound'),
@@ -1027,6 +1175,7 @@
     newApp: (v) => { S.newApp = v; },
     rateLive: (v) => { $('rate-val').textContent = v; },
     appVolLive: (v, el) => { $('vol-' + el.dataset.idx).textContent = v + ' %'; },
+    stBrightLive: (v) => { $('st-bright-val').textContent = v; },
     mnLive: (v, el) => { $('mn-' + el.dataset.key).textContent = v + el.dataset.unit; }
   };
 
@@ -1041,8 +1190,14 @@
   });
   document.addEventListener('change', (e) => {
     const el = e.target.closest('[data-change]'); if (!el) return;
-    const fn = CHG[el.dataset.change]; if (fn) { fn(el.value, el); render(); }
+    const fn = CHG[el.dataset.change]; if (!fn) return;
+    fn(el.value, el);
+    if (el.matches('select')) pointerReleased(); // a choice from the list ends the press that opened it
+    if (el.dataset.change === 'stLed') renderAfterFocus(); else render();
   });
+  // An LED field reports its change while Tab is still moving the focus. Redrawing right then would lose the next field.
+  const drawAfterFocus = () => { draw(); const a = document.activeElement; if (a && a.dataset.change === 'stLed') a.select(); };
+  const renderAfterFocus = () => setTimeout(() => whenReleased(drawAfterFocus), 0);
   document.addEventListener('input', (e) => {
     const el = e.target.closest('[data-input]'); if (!el) return;
     const fn = INP[el.dataset.input]; if (fn) fn(el.value, el);
@@ -1084,7 +1239,7 @@
   const MSG = {
     snapshot: (p) => {
       Object.assign(S, { appState: p.appState, match: p.match, capture: p.capture || null, hostProblems: p.hostProblems || [], events: p.events || [], sinks: p.sinks || [], plugins: (p.plugins || []).map(pluginForEditor),
-        settings: p.settings, draft: clone(p.settings), hexDraft: p.settings.killMarkerColor, diagnostics: p.diagnostics || [], highlights: p.highlights || [], log: p.log || [], update: p.update || null, loaded: true });
+        settings: p.settings, draft: clone(p.settings), hexDraft: p.settings.killMarkerColor, diagnostics: p.diagnostics || [], highlights: p.highlights || [], log: p.log || [], update: p.update || null, loaded: true, steadyDraft: {}, plugError: {} });
       const lastKill = S.events.slice().reverse().find((e) => e.type === 'kill'); if (lastKill) S.selEvent = evKey(lastKill);
       checkFfmpeg();
     },
@@ -1094,8 +1249,21 @@
     livePreview: (p) => { if (S.livePreview) S.preview = p; },
     killHighlight: (h) => { S.highlights = S.highlights.concat([h]); S.liveIdx = -1; },
     sinks: (list) => { S.sinks = list; },
-    // The plugin's settings as saved (OBS, after each save): status and error stay as reported by pluginStatus.
-    plugin: (np) => { S.plugins = S.plugins.map((p) => (p.id === np.id ? Object.assign({}, p, { enabled: np.enabled, config: np.config, rules: pluginForEditor(np).rules }) : p)); },
+    // The plugin's settings as saved: OBS after each save, WLED and Hue only when a save was refused (with the error).
+    // OBS keeps status and error as reported by pluginStatus. A refused steady light stays on the page as a draft.
+    plugin: (np) => {
+      if (np.devices) {
+        const shown = S.plugins.find((p) => p.id === np.id);
+        np.devices.forEach((d) => {
+          const mine = shown && shown.devices.find((x) => x.id === d.id), key = steadyKey(np, d);
+          if (mine && !S.steadyDraft[key] && !eqJson(steadySaved(mine), steadySaved(d))) S.steadyDraft[key] = steadySaved(mine);
+        });
+        if (np.error) S.plugError[np.id] = np.error;
+        S.plugins = S.plugins.map((p) => (p.id === np.id ? Object.assign({}, p, { enabled: np.enabled, devices: np.devices }) : p));
+        return;
+      }
+      S.plugins = S.plugins.map((p) => (p.id === np.id ? Object.assign({}, p, { enabled: np.enabled, config: np.config, rules: pluginForEditor(np).rules }) : p));
+    },
     pluginStatus: ({ id, status, lastError, devices }) => { S.plugins = S.plugins.map((p) => (p.id === id ? Object.assign({}, p, { status, lastError: lastError || null },
       devices && p.devices ? { devices: p.devices.map((d) => Object.assign({}, d, devices[d.id] || {})) } : {}) : p)); if (status !== 'error' && id !== 'sound') toast(t(id === 'obs' ? 'obs_ok' : id === 'homeassistant' ? 'ha_ok' : id === 'wled' ? 'wl_ok' : id === 'hue' ? 'hu_ok' : 'mq_ok')); },
     settings: applyHostSettings,
@@ -1117,6 +1285,13 @@
     fn(m.payload);
     const a = document.activeElement;
     if (!(a && a.matches('input[type=text], input[type=password], input[type=number], textarea'))) render();
+    else if (m.type === 'plugin' && m.payload.error && S.page === 'plugins') { // a refused save shows at once; what is being typed stays
+      whenReleased(() => {
+        const { id, value, defaultValue } = document.activeElement;
+        draw();
+        if (id && $(id) && value !== defaultValue) $(id).value = value;
+      });
+    }
     else if (m.type === 'settings' && S.page === 'setup' && $('cs')) {
       $('cs').value = S.draft.captureSource;
       const desc = $('cs').parentElement && $('cs').parentElement.querySelector('.desc');
