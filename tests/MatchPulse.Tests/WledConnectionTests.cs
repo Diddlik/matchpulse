@@ -691,6 +691,81 @@ public sealed class WledConnectionTests
         await Until(() => fake.Commands.Count > 0);
     }
 
+    [Fact]
+    public async Task LastContactAt_and_ContactChanged_update_on_ws_http_probe_read_send_and_error_status()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(new LogCollector(), http, Fast());
+        var contacts = new List<(WledConnection Conn, DateTimeOffset At)>();
+        connections.ContactChanged += (conn, at) => { lock (contacts) contacts.Add((conn, at)); };
+
+        connections.Configure(Settings((fake.Host, true)));
+        var connection = connections.For(fake.Host)!;
+
+        // First WebSocket state message sets LastContactAt and raises ContactChanged via WledConnections.
+        await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+        Assert.NotNull(connection.LastContactAt);
+        var afterConnect = connection.LastContactAt!.Value;
+        await Until(() => { lock (contacts) return contacts.Count >= 1 && contacts[0].Conn == connection; });
+
+        // External WebSocket state push advances LastContactAt.
+        await Task.Delay(25);
+        fake.ChangeState(new JsonObject { ["on"] = true, ["bri"] = 180 });
+        await Until(() => connection.LastContactAt > afterConnect);
+        var afterPush = connection.LastContactAt!.Value;
+
+        // HTTP probe advances LastContactAt when falling back to HTTP.
+        await Task.Delay(25);
+        fake.WebSocketEnabled = false;
+        fake.DropConnections();
+        await Until(() => connection.State == WledConnectionState.ConnectedHttp);
+        await Until(() => connection.LastContactAt > afterPush);
+        var afterProbe = connection.LastContactAt!.Value;
+
+        // HTTP read advances LastContactAt.
+        await Task.Delay(25);
+        _ = await connection.ReadStateAsync(default);
+        Assert.True(connection.LastContactAt > afterProbe);
+        var afterRead = connection.LastContactAt!.Value;
+
+        // HTTP send 200 advances LastContactAt.
+        await Task.Delay(25);
+        await connection.SendAsync(new JsonObject { ["on"] = false }, default);
+        Assert.True(connection.LastContactAt > afterRead);
+        var afterSend = connection.LastContactAt!.Value;
+
+        // HTTP send with error status (400) still counts as contact with the controller.
+        await Task.Delay(25);
+        fake.HttpPostStatus = System.Net.HttpStatusCode.BadRequest;
+        await Assert.ThrowsAsync<HttpRequestException>(() => connection.SendAsync(new JsonObject { ["on"] = true }, default));
+        Assert.True(connection.LastContactAt > afterSend);
+    }
+
+    [Fact]
+    public async Task Sector_reads_of_raw_state_and_info_count_as_contact_also_with_an_error_status()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connection = new WledConnection(http, fake.Host, new LogCollector(), Fast());
+        // The WebSocket stays up and quiet, so only the reads below can be a contact.
+        await Until(() => connection.State == WledConnectionState.ConnectedWebSocket);
+
+        async Task IsContact(Func<Task> read)
+        {
+            var before = connection.LastContactAt;
+            await Task.Delay(25);
+            Assert.Equal(before, connection.LastContactAt);
+            await read();
+            Assert.True(connection.LastContactAt > before);
+        }
+
+        await IsContact(() => connection.ReadRawStateAsync(default));
+        await IsContact(() => connection.ReadInfoAsync(default));
+        fake.InfoStatus = System.Net.HttpStatusCode.InternalServerError;
+        await IsContact(() => Assert.ThrowsAsync<HttpRequestException>(() => connection.ReadInfoAsync(default)));
+    }
+
     /// <summary>Reads until one read is served from the cache (no HTTP read) with the pushed brightness.</summary>
     static Task UntilCacheServes(WledConnection connection, FakeWled fake, int brightness) =>
         WledTestHelpers.UntilCacheServes(connection, fake, brightness);

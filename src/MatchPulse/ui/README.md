@@ -73,6 +73,7 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `sinks` | Liste der Ziele | nach jedem Senden (Erfolg/Fehler) |
 | `pluginStatus` | `{ id, status }` | Verbindungsänderung eines Plugins |
 | `plugin` | ein Plugin wie gespeichert; bei WLED und Hue zusätzlich `error` (Text) | OBS: nach jedem `savePlugin`; WLED und Hue: nur wenn das Speichern abgelehnt wurde |
+| `wledConnection` | `{ devices: { <id>: { connection, protocol, lastContactAt, presets?, testProtocol? } } }` | Live-Verbindungsdaten von WLED ohne Toast und ohne Neuaufbau (`connection`: `connecting`, `websocket`, `http`, `reconnecting`, `disconnected` oder `null`; `protocol`: `websocket`, `http` oder `null`; `presets` nur bei Änderung; `testProtocol` nach Test und als `null` beim Zurücksetzen nach Adresswechsel) |
 | `settings` | Einstellungen | wenn sie sich außerhalb der UI ändern |
 | `diagnostics` | Liste der Fälle | neuer Fall, Ordner geleert |
 | `hostProblems` | `["capture_failed", "no_picture", "mpo_on", "mpo_restart", "config_invalid"]` | wenn sich Probleme ändern |
@@ -89,7 +90,7 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `saveSinks` | Liste der Ziele (gilt sofort) |
 | `sendTestEvent` | `{ sinkIds: [...] }` |
 | `savePlugin` | ein Plugin (gilt sofort) |
-| `testPlugin` | `{ id }` (WLED und Hue: `{ id, device }`) |
+| `testPlugin` | `{ id }` (WLED und Hue: `{ id, device }`; WLED prüft zusätzlich WebSocket und sendet `testProtocol` über `wledConnection`) |
 | `pairHue` | `{ device }`: koppelt die Hue Bridge, deren Knopf gerade gedrückt wurde |
 | `setLiveMonitor` | `{ enabled }` |
 | `matchNotePreview` | – (zeigt die Match-Notiz als verschiebbare Vorschau auf dem gewählten Monitor) |
@@ -193,6 +194,8 @@ Stand (`devices` samt Status und Listen) und dem Grund in `error` (Englisch). Di
 Fehler und behält das abgelehnte Dauerlicht als Entwurf. Sie prüft die Bereiche vorher selbst (`sectorErrors` in `app.js`,
 dieselben Regeln wie `Config.SectorProblem`) und sendet einen unfertigen Entwurf nicht. Wird ein Bereich entfernt, leert sie
 im selben `savePlugin` jedes `target`, das auf ihn zeigt.
+
+WLED (`id: "wled"`): Jedes Gerät in `devices` trägt zusätzlich die Laufzeitfelder `connection` (`connecting | websocket | http | reconnecting | disconnected | null`), `protocol` (`websocket | http | null`), `lastContactAt` (ISO-8601 oder `null`), `testProtocol` (`websocket | http | null`) und `presets` (`{ "<nr>": "<name>" }` oder `null`). Diese Felder werden beim Speichern nicht in die Konfiguration übernommen.
 
 Plugin-Aktionen: OBS `start_recording`, `stop_recording`, `save_replay`, `switch_scene` (`param` = Name der Szene). Audio `duck` (senkt die Programme auf ihre `volume` in Prozent), `restore`.
 

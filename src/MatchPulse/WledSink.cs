@@ -325,10 +325,12 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
         });
     }
 
-    /// <summary>Asks the controller for its name and version; throws when it cannot be reached.</summary>
-    public static async Task<string> TestAsync(HttpClient http, string host, CancellationToken cancellationToken)
+    /// <summary>Asks the controller for its name and version; throws when it cannot be reached.
+    /// <paramref name="onAnswer"/> runs once its answer is read, before the name and version in it are evaluated.</summary>
+    public static async Task<string> TestAsync(HttpClient http, string host, CancellationToken cancellationToken, Action? onAnswer = null)
     {
         var info = await new WledHttpClient(http, host).ReadInfoAsync(cancellationToken);
+        onAnswer?.Invoke();
         return $"{(string?)info?["name"] ?? "WLED"} {(string?)info?["ver"]}".Trim();
     }
 

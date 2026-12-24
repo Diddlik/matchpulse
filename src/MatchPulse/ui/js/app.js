@@ -137,6 +137,21 @@
   const plugStatus = (p) => (!p.enabled ? 'off' : p.status);
   const psLabel = (id, s) => t(id !== 'obs' && s === 'connected' ? 'ps_connected_mqtt' : 'ps_' + s);
   const soIsFile = (sound) => ['ding', 'double', 'low', 'fanfare'].indexOf(sound) < 0;
+  const wlConnCls = (c) => (c === 'websocket' || c === 'http' ? 'st-ok' : c === 'reconnecting' ? 'st-warn' : c === 'disconnected' ? 'st-err' : 'st-idle');
+  const wlConnKnown = (c) => ['connecting', 'websocket', 'http', 'reconnecting', 'disconnected'].indexOf(c) >= 0;
+  const wlProtoKnown = (pr) => pr === 'websocket' || pr === 'http';
+  const wlConnInner = (d) => {
+    if (!d) return '';
+    const parts = [];
+    if (wlConnKnown(d.connection)) {
+      parts.push(`<span class="status-text ${wlConnCls(d.connection)}" style="font-weight:500"><span class="dot"></span>${esc(t('wl_st_' + d.connection))}</span>`);
+      if (wlProtoKnown(d.protocol)) parts.push(`<span>${esc(t('wl_proto'))}: <strong style="color:var(--text);font-weight:500">${esc(t('wl_proto_' + d.protocol))}</strong></span>`);
+      parts.push(`<span>${esc(t('wl_last_contact'))}: <strong class="num" style="color:var(--text);font-weight:500">${esc(time(d.lastContactAt))}</strong></span>`);
+    }
+    if (wlProtoKnown(d.testProtocol)) parts.push(`<span>${esc(t('wl_test_proto', { p: t('wl_proto_' + d.testProtocol) }))}</span>`);
+    return parts.join('');
+  };
+  const wlPresetName = (d, n) => (d && d.presets && n != null && d.presets[String(n)]) || '';
   const plugCls = (s) => (s === 'error' ? 'st-err' : s === 'disconnected' || s === 'ruleFailed' ? 'st-warn' : s === 'off' ? 'st-idle' : 'st-ok');
   const sinkStatus = (k) => (k.lastError ? 'err' : k.lastSuccessAt ? 'ok' : 'new');
   const sinkCls = (s) => (s === 'err' ? 'st-err' : s === 'ok' ? 'st-ok' : 'st-idle');
@@ -645,6 +660,7 @@
                 <button type="button" class="btn" data-act="testPlugin" data-arg="${p.id}">${esc(t('obs_test'))}</button>
                 <button type="button" class="btn danger" data-act="removeWlDev">${esc(t('remove'))}</button>
               </div>
+              ${p.id === 'wled' ? (() => { const connHtml = wlConnInner(d); return `<div class="row-flex small muted" style="gap:6px 16px${connHtml ? '' : ';display:none'}" data-wled-conn="${esc(d.id)}">${connHtml}</div>`; })() : ''}
               ${p.enabled && (d.status === 'error' || d.status === 'ruleFailed') ? `<div class="notice error" style="border:0;padding:8px 12px;font-size:13px">${esc(d.lastError || t(hue ? 'hu_err' : 'wl_err'))}</div>` : ''}
               ${hue && !d.paired ? `<div class="notice warn row-flex">${WARN_ICON}<span class="small">${esc(t('hu_unpaired'))}</span></div>` : ''}` : ''}
               ${hue ? `<ol class="small muted" style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:4px">${[1, 2, 3, 4, 5].map((n) => `<li>${esc(t('hu_step' + n))}</li>`).join('')}</ol>`
@@ -731,7 +747,7 @@
                 ${p.devices && (r.action === 'flash' || r.action === 'color') ? `<input type="color" aria-label="${esc(t('pick_color'))}" value="${esc((r.color || '#FF0000').toLowerCase())}" data-change="wlColor" data-id="${esc(r.id)}" style="width:48px;height:36px;padding:2px;border-radius:6px;border:1px solid var(--border);background:var(--surface2)">` : ''}
                 ${p.devices && r.action === 'flash' ? `<select class="select" aria-label="${esc(t('wl_effect'))}" data-change="wlEffect" data-id="${esc(r.id)}">${(p.id === 'hue' ? ['solid', 'blink'] : ['solid', 'blink', 'strobe']).map((x) => `<option value="${x}" ${r.effect === x ? 'selected' : ''}>${esc(t('wl_fx_' + x))}</option>`).join('')}</select>
                   <label class="row-flex small muted" style="gap:6px">${esc(t('pl_for'))}<input class="input num" type="number" min="0.1" max="30" step="0.5" style="width:70px" value="${r.durationSeconds}" data-change="wlDuration" data-id="${esc(r.id)}">s</label>` : ''}
-                ${p.id === 'wled' && r.action === 'preset' ? `<label class="row-flex small muted" style="gap:6px">${esc(t('wl_preset'))}<input class="input num" type="number" min="1" max="250" style="width:70px" value="${r.preset}" data-change="wlPreset" data-id="${esc(r.id)}"></label>` : ''}
+                ${p.id === 'wled' && r.action === 'preset' ? (() => { const wd = wlDev(p); const pn = wlPresetName(wd, r.preset); return `<label class="row-flex small muted" style="gap:6px">${esc(t('wl_preset'))}<input class="input num" type="number" min="1" max="250" style="width:70px" value="${r.preset}" data-change="wlPreset" data-id="${esc(r.id)}"></label><span class="small muted ellipsis" style="max-width:220px${pn ? '' : ';display:none'}" data-wled-preset="${esc(wd.id)}" data-preset-num="${esc(r.preset)}">${esc(pn)}</span>`; })() : ''}
                 ${p.devices ? `<span class="row-flex" style="gap:6px;flex-wrap:nowrap;margin-left:auto"><button type="button" class="icon-btn" aria-label="${esc(t('pl_try'))}" title="${esc(t('pl_try'))}" data-act="testRule" data-arg="${esc(r.id)}"><svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg></button>
                   <button type="button" class="icon-btn" aria-label="${esc(t('pl_remove_rule'))}" data-act="removeRule" data-arg="${esc(r.id)}">${X_ICON}</button></span>
               </div>` : ''}${p.devices ? '' : `
@@ -1038,7 +1054,7 @@
     testPlugin: (id) => B.send('testPlugin', id === 'wled' || id === 'hue' ? { id, device: wlDev(curPlug()).id } : { id }),
     pairHue: () => B.send('pairHue', { device: wlDev(curPlug()).id }),
     wlDevSel: (id) => { S.devSel[curPlug().id] = id; },
-    addWlDev: () => { const id = uid('d'); editPlug((p) => { p.devices.push({ id, name: t('pl_' + p.id) + ' ' + (p.devices.length + 1), host: '', status: 'disconnected', lastError: null, rules: [] }); }); S.devSel[curPlug().id] = id; },
+    addWlDev: () => { const id = uid('d'); editPlug((p) => { const dev = { id, name: t('pl_' + p.id) + ' ' + (p.devices.length + 1), host: '', status: 'disconnected', lastError: null, rules: [] }; if (p.id === 'wled') Object.assign(dev, { connection: null, protocol: null, lastContactAt: null, testProtocol: null, presets: null }); p.devices.push(dev); }); S.devSel[curPlug().id] = id; },
     removeWlDev: () => editPlug((p) => { const d = wlDev(p); delete S.steadyDraft[steadyKey(p, d)]; p.devices = p.devices.filter((x) => x.id !== d.id); S.devSel[p.id] = null; }),
     stAddSector: () => editSteady((s) => {
       const role = STEADY_ROLES.find((r) => !s.sectors.some((x) => x.role === r)) || 'health';
@@ -1141,7 +1157,7 @@
     mq: (v, el) => editPlug((p) => { p.config[el.dataset.key] = el.dataset.key === 'password' ? v : v.trim(); }, 'mqtt'),
     mqNum: (v, el) => editPlug((p) => { p.config[el.dataset.key] = Number(String(v).replace(/[^0-9]/g, '')) || 0; }, 'mqtt'),
     ha: (v, el) => editPlug((p) => { p.config[el.dataset.key] = v.trim(); }, 'homeassistant'),
-    wl: (v, el) => editPlug((p) => { wlDev(p)[el.dataset.key] = v.trim(); if (el.dataset.key === 'host' && p.id === 'hue') wlDev(p).paired = false; }), // a new address needs pairing again
+    wl: (v, el) => editPlug((p) => { const d = wlDev(p); const next = v.trim(); if (el.dataset.key === 'host' && p.id === 'wled' && d.host !== next) d.testProtocol = null; d[el.dataset.key] = next; if (el.dataset.key === 'host' && p.id === 'hue') d.paired = false; }), // a new address needs pairing again
     wlColor: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).color = v.toUpperCase(); }),
     wlEffect: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).effect = v; }),
     wlDuration: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).durationSeconds = Math.min(30, Math.max(0.1, Number(v) || 1.5)); }),
@@ -1273,6 +1289,31 @@
     update: (u) => { S.update = u; },
     navigate: ({ page }) => { if (NAV.indexOf(page) >= 0) { S.page = page; checkFfmpeg(); } }
   };
+  const applyWledConnection = (payload) => {
+    const devs = payload && payload.devices;
+    if (!devs) return;
+    S.plugins = S.plugins.map((p) => (p.id === 'wled' && p.devices
+      ? Object.assign({}, p, { devices: p.devices.map((d) => (devs[d.id] ? Object.assign({}, d, devs[d.id]) : d)) })
+      : p));
+    if (S.page !== 'plugins' || S.plugSel !== 'wled') return;
+    const wp = S.plugins.find((p) => p.id === 'wled');
+    const cur = wp && wp.devices && wlDev(wp);
+    if (!cur || !devs[cur.id]) return;
+    document.querySelectorAll('[data-wled-conn]').forEach((el) => {
+      if (el.dataset.wledConn !== cur.id) return;
+      const html = wlConnInner(cur);
+      el.innerHTML = html;
+      el.style.display = html ? '' : 'none';
+    });
+    if (Object.prototype.hasOwnProperty.call(devs[cur.id], 'presets')) {
+      document.querySelectorAll('[data-wled-preset]').forEach((el) => {
+        if (el.dataset.wledPreset !== cur.id) return;
+        const pn = wlPresetName(cur, el.dataset.presetNum);
+        el.textContent = pn;
+        el.style.display = pn ? '' : 'none';
+      });
+    }
+  };
   B.onMessage((m) => {
     // Swap only the picture, without redrawing the page every second.
     if (m.type === 'livePreview' && $('live-preview')) {
@@ -1280,6 +1321,7 @@
       document.querySelectorAll('[data-tick="preview-at"]').forEach((n) => { n.textContent = t('live_preview_at', { t: time(m.payload.capturedAt) }); });
       return;
     }
+    if (m.type === 'wledConnection') { applyWledConnection(m.payload); return; }
     const fn = MSG[m.type]; if (!fn) return;
     // Tippen nicht unterbrechen: Log-Zeilen nur einreihen, solange ein Textfeld den Fokus hat
     fn(m.payload);

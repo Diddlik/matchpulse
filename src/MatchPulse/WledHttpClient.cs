@@ -44,7 +44,7 @@ public sealed class WledHttpClient(HttpClient http, string host) : IWledTranspor
     /// <summary>Reads <c>/json/palettes</c>, a JSON array of the installed palettes.</summary>
     public Task<JsonNode?> ReadPalettesAsync(CancellationToken cancellationToken) => ReadAsync($"{Url}/palettes", cancellationToken);
 
-    /// <summary>Reads <c>/presets.json</c> at the controller's root, a JSON array of the saved presets.</summary>
+    /// <summary>Reads <c>/presets.json</c> at the controller's root, a JSON object keyed by preset number with each preset's name in <c>"n"</c>.</summary>
     public Task<JsonNode?> ReadPresetsAsync(CancellationToken cancellationToken) => ReadAsync($"{RootUrl(host)}/presets.json", cancellationToken);
 
     async Task<JsonNode?> ReadAsync(string url, CancellationToken cancellationToken)

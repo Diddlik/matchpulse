@@ -56,6 +56,24 @@ sealed class FakeWled : IDisposable
     /// <summary>True sends the state once per WebSocket and then ignores every command: answers never arrive.</summary>
     public bool SilentAfterState { get; set; }
 
+    /// <summary>False suppresses WLED state messages on connect and on <c>{"v":true}</c> requests.</summary>
+    public bool SendWsState { get; set; } = true;
+
+    /// <summary>Optional raw text frame sent right after the WebSocket upgrades (before any state message).</summary>
+    public string? InitialWsText { get; set; }
+
+    /// <summary>Optional hook awaited on every <c>GET /json/info</c> request before answering.</summary>
+    public Func<Task>? OnInfoRequest { get; set; }
+
+    /// <summary>When set, <c>GET /json/info</c> answers with this HTTP status instead of 200 OK.</summary>
+    public HttpStatusCode? InfoStatus { get; set; }
+
+    /// <summary>The body <c>GET /json/info</c> answers with 200 OK.</summary>
+    public string InfoJson { get; set; } = """{"name":"Fake","ver":"test","leds":{"count":30,"maxseg":16}}""";
+
+    /// <summary>Optional hook awaited on every metadata request (<c>/json/effects</c>, <c>/json/palettes</c>, <c>/presets.json</c>) before answering.</summary>
+    public Func<string, Task>? OnMetadataRequest { get; set; }
+
     /// <summary>Delays the first state message of every WebSocket by this long, to hold a handshake open.</summary>
     public TimeSpan HandshakeDelay { get; set; }
 
@@ -76,6 +94,27 @@ sealed class FakeWled : IDisposable
     /// <summary>When set, the state the controller switches to when the delayed POST answer finally arrives,
     /// like a device applying a command slowly.</summary>
     public JsonObject? StateAfterPost { get; set; }
+
+    /// <summary>Metadata responses served by <c>/json/effects</c>, <c>/json/palettes</c> and <c>/presets.json</c>.</summary>
+    public string EffectsJson { get; set; } = """["Solid","Blink","Strobe"]""";
+    public string PalettesJson { get; set; } = """["Default","Rainbow"]""";
+    public string PresetsJson { get; set; } = """{"0":{},"1":{"n":"Warm White"},"3":{"n":"Rainbow Pulse"}}""";
+
+    /// <summary>Optional HTTP error statuses for metadata endpoints (defaults to 200 OK).</summary>
+    public HttpStatusCode? EffectsStatus { get; set; }
+    public HttpStatusCode? PalettesStatus { get; set; }
+    public HttpStatusCode? PresetsStatus { get; set; }
+
+    /// <summary>Delays each metadata response so concurrency and ordering tests can observe overlap.</summary>
+    public TimeSpan MetadataDelay { get; set; }
+
+    /// <summary>Counts of metadata requests, their order, and max concurrent metadata requests.</summary>
+    public int EffectsReads;
+    public int PalettesReads;
+    public int PresetsReads;
+    public List<string> MetadataOrder { get; } = [];
+    public int MaxConcurrentMetadataReads;
+    int _metadataInFlight;
 
     /// <summary>Commands recorded with the path they arrived on ("ws" or "http"); <c>{"v":true}</c> alone is no command.</summary>
     public List<(string Via, JsonObject Body)> Commands { get; } = [];
@@ -188,7 +227,52 @@ sealed class FakeWled : IDisposable
     async Task ServeHttpAsync(NetworkStream stream, string method, string path, string body)
     {
         string answer;
-        if (method == "GET" && path == "/json/info") { InfoReads++; answer = "{\"name\":\"Fake\",\"ver\":\"test\",\"leds\":{\"count\":30,\"maxseg\":16}}"; }
+        if (method == "GET" && path == "/json/info")
+        {
+            if (OnInfoRequest is { } onInfo) await onInfo();
+            if (Outage) return;
+            InfoReads++;
+            if (InfoStatus is { } infoStatus)
+            {
+                await WriteAsync(stream, $"HTTP/1.1 {(int)infoStatus} {infoStatus}\r\nContent-Type: application/json\r\nConnection: close\r\n", """{"error":"info"}""");
+                return;
+            }
+            answer = InfoJson;
+        }
+        else if (method == "GET" && path is "/json/effects" or "/json/palettes" or "/presets.json")
+        {
+            var current = Interlocked.Increment(ref _metadataInFlight);
+            lock (MetadataOrder)
+            {
+                MetadataOrder.Add(path);
+                if (current > MaxConcurrentMetadataReads) MaxConcurrentMetadataReads = current;
+                if (path == "/json/effects") EffectsReads++;
+                else if (path == "/json/palettes") PalettesReads++;
+                else PresetsReads++;
+            }
+            try
+            {
+                if (OnMetadataRequest is { } onMeta) await onMeta(path);
+                if (Outage) return;
+                if (MetadataDelay > TimeSpan.Zero) await Task.Delay(MetadataDelay);
+                var (status, payload) = path switch
+                {
+                    "/json/effects" => (EffectsStatus, EffectsJson),
+                    "/json/palettes" => (PalettesStatus, PalettesJson),
+                    _ => (PresetsStatus, PresetsJson),
+                };
+                if (status is { } code)
+                {
+                    await WriteAsync(stream, $"HTTP/1.1 {(int)code} {code}\r\nContent-Type: application/json\r\nConnection: close\r\n", """{"error":"metadata"}""");
+                    return;
+                }
+                answer = payload;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _metadataInFlight);
+            }
+        }
         else if (method == "GET" && path == "/json/state")
         {
             lock (Commands) StateReads++;
@@ -230,13 +314,14 @@ sealed class FakeWled : IDisposable
         try
         {
             if (HandshakeDelay > TimeSpan.Zero) await Task.Delay(HandshakeDelay);
-            await SendAsync(ws, FullState()); // the first state lets the handshake finish, even when answers stay silent
+            if (InitialWsText is { } initialText) await SendTextAsync(ws, initialText);
+            if (SendWsState) await SendAsync(ws, FullState()); // the first state lets the handshake finish, even when answers stay silent
             while (await ReceiveAsync(ws) is { } message)
             {
                 // A message with only "v" asks for the state (handshake or a command copy); anything else is a command.
                 if (message is JsonObject { } obj && obj.AsObject().All(p => p.Key == "v"))
                 {
-                    if (!SilentAfterState) // answers may stay silent
+                    if (!SilentAfterState && SendWsState) // answers may stay silent
                     {
                         if (WsReplyDelay > TimeSpan.Zero) await Task.Delay(WsReplyDelay);
                         await SendAsync(ws, FullState());
@@ -281,7 +366,10 @@ sealed class FakeWled : IDisposable
     }
 
     static Task SendAsync(WebSocket ws, JsonNode message) =>
-        ws.SendAsync(Encoding.UTF8.GetBytes(message.ToJsonString()), WebSocketMessageType.Text, true, CancellationToken.None);
+        SendTextAsync(ws, message.ToJsonString());
+
+    static Task SendTextAsync(WebSocket ws, string text) =>
+        ws.SendAsync(Encoding.UTF8.GetBytes(text), WebSocketMessageType.Text, true, CancellationToken.None);
 
     static async Task<JsonNode?> ReceiveAsync(WebSocket ws)
     {

@@ -56,11 +56,15 @@
       { id: 'wled', enabled: true, status: 'connected', lastError: null, config: {}, rules: [],
         devices: [
           { id: 'd1', name: 'Desk', host: '192.168.1.50', status: 'connected', lastError: null,
+            connection: 'websocket', protocol: 'websocket', lastContactAt: ago(0, 8), testProtocol: 'websocket',
+            presets: { '1': 'Warm White', '3': 'Rainbow Pulse' },
             steady: steady({ mode: 'sectors', sectors: [ { id: 'health', role: 'health', from: 1, to: 30, lights: [] },
               { id: 'plate1', role: 'plate1', from: 31, to: 45, lights: [] }, { id: 'plate2', role: 'plate2', from: 46, to: 60, lights: [] } ] }),
             rules: [ { id: 'w1', event: 'kill', action: 'flash', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, preset: 1, target: 'health' },
                      { id: 'w2', event: 'match_ended', action: 'preset', color: '#FF0000', effect: 'solid', durationSeconds: 1.5, preset: 3, target: '' } ] },
           { id: 'd2', name: 'Shelf', host: '192.168.1.51', status: 'connected', lastError: null, steady: steady({}),
+            connection: 'http', protocol: 'http', lastContactAt: ago(0, 42), testProtocol: 'http',
+            presets: { '1': 'Ambient Blue' },
             rules: [ { id: 'w3', event: 'death', action: 'color', color: '#0000FF', effect: 'solid', durationSeconds: 1.5, preset: 1, target: '' } ] } ] },
       { id: 'hue', enabled: true, status: 'connected', lastError: null, config: {}, rules: [],
         devices: [

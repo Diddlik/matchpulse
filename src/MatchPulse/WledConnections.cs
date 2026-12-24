@@ -17,6 +17,7 @@ public sealed class WledConnections(ILogger log, HttpClient http, WledConnection
     readonly WledConnectionOptions _options = options ?? new();
     readonly Lock _lock = new();
     readonly Dictionary<string, WledConnection> _connections = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, WledMetadata> _metadata = new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> _invalidLogged = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<int, Task> _closing = [];
     int _closeId;
@@ -24,6 +25,12 @@ public sealed class WledConnections(ILogger log, HttpClient http, WledConnection
 
     /// <summary>Raised when a connection changed its state; carries the connection itself.</summary>
     public event Action<WledConnection, WledConnectionState>? StateChanged;
+
+    /// <summary>Raised when a connection received data or an HTTP response from its controller.</summary>
+    public event Action<WledConnection, DateTimeOffset>? ContactChanged;
+
+    /// <summary>Raised when cached metadata (effects, palettes or presets) of a connection updated.</summary>
+    public event Action<WledConnection, WledMetadata>? MetadataChanged;
 
     /// <summary>Raised after <see cref="Configure"/> finished updating the connections, outside the lock.</summary>
     public event Action? Configured;
@@ -46,9 +53,11 @@ public sealed class WledConnections(ILogger log, HttpClient http, WledConnection
             foreach (var connection in removed)
             {
                 _connections.Remove(connection.BaseUrl);
+                _metadata.Remove(connection.BaseUrl, out var metadata);
+                metadata?.Cancel();
                 connection.MarkRemovedByConfigure();
                 var id = ++_closeId;
-                _closing[id] = CloseInBackgroundAsync(connection, id);
+                _closing[id] = CloseInBackgroundAsync(connection, metadata, id);
             }
             foreach (var (address, host) in wanted)
             {
@@ -71,7 +80,12 @@ public sealed class WledConnections(ILogger log, HttpClient http, WledConnection
             return;
         }
         _connections[address] = connection;
+        var metadata = new WledMetadata(connection, _http, host, _log, _options.MetadataTimeout);
+        _metadata[address] = metadata;
         connection.StateChanged += state => StateChanged?.Invoke(connection, state);
+        connection.ContactChanged += at => ContactChanged?.Invoke(connection, at);
+        metadata.Changed += () => MetadataChanged?.Invoke(connection, metadata);
+        metadata.Start();
     }
 
     /// <summary>The connection of a device address, or null when it has none.</summary>
@@ -79,6 +93,13 @@ public sealed class WledConnections(ILogger log, HttpClient http, WledConnection
     {
         if (!TryAddress(host, out var address)) return null;
         lock (_lock) return _connections.GetValueOrDefault(address);
+    }
+
+    /// <summary>The cached metadata of a device address, or null when it has none.</summary>
+    public WledMetadata? MetadataFor(string host)
+    {
+        if (!TryAddress(host, out var address)) return null;
+        lock (_lock) return _metadata.GetValueOrDefault(address);
     }
 
     /// <summary>The state of a device address, or null when it has no connection.</summary>
@@ -91,11 +112,24 @@ public sealed class WledConnections(ILogger log, HttpClient http, WledConnection
         catch (Exception e) when (e is UriFormatException or ArgumentException) { return false; }
     }
 
-    async Task CloseInBackgroundAsync(WledConnection connection, int id)
+    async Task CloseInBackgroundAsync(WledConnection connection, WledMetadata? metadata, int id)
     {
-        try { await Task.Run(() => connection.DisposeAsync().AsTask()).ConfigureAwait(false); }
+        try
+        {
+            await Task.Run(async () =>
+            {
+                if (metadata is not null) await DisposeMetadataAsync(metadata).ConfigureAwait(false);
+                await DisposeConnectionAsync(connection).ConfigureAwait(false);
+            }).ConfigureAwait(false);
+        }
         catch (Exception) { } // a connection reports its own errors; closing one never throws
         finally { lock (_lock) _closing.Remove(id); }
+    }
+
+    static async Task DisposeMetadataAsync(WledMetadata metadata)
+    {
+        try { await metadata.DisposeAsync().ConfigureAwait(false); }
+        catch (Exception) { }
     }
 
     static async Task DisposeConnectionAsync(WledConnection connection)
@@ -109,14 +143,18 @@ public sealed class WledConnections(ILogger log, HttpClient http, WledConnection
     public async ValueTask DisposeAsync()
     {
         WledConnection[] all;
+        WledMetadata[] allMetadata;
         Task[] closing;
         lock (_lock)
         {
             _disposed = true;
             all = [.. _connections.Values];
             _connections.Clear();
+            allMetadata = [.. _metadata.Values];
+            _metadata.Clear();
             closing = [.. _closing.Values];
         }
-        await Task.WhenAll([.. all.Select(DisposeConnectionAsync), .. closing]).ConfigureAwait(false);
+        foreach (var metadata in allMetadata) metadata.Cancel();
+        await Task.WhenAll([.. allMetadata.Select(DisposeMetadataAsync), .. all.Select(DisposeConnectionAsync), .. closing]).ConfigureAwait(false);
     }
 }
