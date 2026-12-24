@@ -571,6 +571,50 @@ public sealed class WledHubTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(true, "127.0.0.1:{0}", "http://127.0.0.1:{0}/")]
+    [InlineData(false, "127.0.0.1:{0}", "http://127.0.0.1:{0}/")]
+    [InlineData(true, "localhost:{0}", "LOCALHOST:{0}")]
+    [InlineData(false, "localhost:{0}", "LOCALHOST:{0}")]
+    public async Task Another_spelling_of_the_same_address_keeps_testProtocol(bool keptConnection, string saved, string respelled)
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var host = string.Format(saved, fake.Port);
+        respelled = string.Format(respelled, fake.Port);
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", host)) };
+        var posted = new List<(string Type, JsonNode? Payload)>();
+        // Like the app: applying the settings configures the kept connections before the hub compares the results.
+        var hub = new UiHub(() => _config, c => { _config = c; if (keptConnection) connections.Configure(c.Wled); }, _ => [], _data)
+        {
+            Wled = keptConnection ? connections : null,
+            WledTestWebSocketTimeout = TimeSpan.FromSeconds(5),
+        };
+        hub.Post += (type, payload) => { lock (posted) posted.Add((type, payload?.DeepClone())); };
+        if (keptConnection)
+        {
+            connections.Configure(_config.Wled);
+            await WledTestHelpers.Until(() => connections.StateOf(host) == WledConnectionState.ConnectedWebSocket);
+        }
+        hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
+        await WledTestHelpers.Until(() => { lock (posted) return posted.Any(p => p.Type == "wledConnection" && (string?)p.Payload?["devices"]?["d1"]?["testProtocol"] == "websocket"); });
+
+        foreach (var next in new[] { respelled, host, respelled }) // there, back and there again
+        {
+            lock (posted) posted.Clear();
+            var plugin = hub.Snapshot()["plugins"]!.AsArray().Single(p => (string?)p!["id"] == "wled")!.DeepClone();
+            plugin["devices"]![0]!["host"] = next;
+            hub.Receive(new JsonObject { ["type"] = "savePlugin", ["payload"] = plugin }.ToJsonString());
+
+            Assert.Equal(next, _config.Wled.Devices[0].Host);
+            Assert.Equal("websocket", (string?)WledDeviceJson(hub, "d1")["testProtocol"]);
+            lock (posted)
+                Assert.DoesNotContain(posted, p => p.Type == "wledConnection"
+                    && p.Payload?["devices"]?["d1"] is JsonObject obj && obj.ContainsKey("testProtocol"));
+        }
+    }
+
     [Fact]
     public async Task Refused_save_sends_the_saved_steady_light_with_the_connection_data_and_a_valid_save_keeps_both()
     {
