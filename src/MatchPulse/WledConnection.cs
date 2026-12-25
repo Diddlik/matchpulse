@@ -123,6 +123,8 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     int _commandDone;                  // counts finished commands; a read caches only when this stood still
     long _stateVersion;                // counts state messages seen over the WebSocket
     DateTimeOffset? _lastContactAt;    // last time any data or HTTP response arrived from the controller
+    int? _ledCount;                    // total LED count reported by /json/info or WebSocket "info"
+    int? _maxSegments;                 // maximum segments reported by /json/info or WebSocket "info"
     bool _errorLogged;                 // while the controller is not reachable, one warning is enough
     bool _probeTimeoutLogged;          // the same for a timed out HTTP probe, which mostly follows a logged WebSocket failure
     int _connectionLossGeneration;     // incremented each time the state transitions to Disconnected or Reconnecting
@@ -161,6 +163,21 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     {
         get { lock (_gateLock) return _lastContactAt; }
     }
+
+    /// <summary>Total LED count reported by the controller, or null before it has been seen.</summary>
+    public int? LedCount
+    {
+        get { lock (_gateLock) return _ledCount; }
+    }
+
+    /// <summary>Maximum segment count reported by the controller, or null before it has been seen.</summary>
+    public int? MaxSegments
+    {
+        get { lock (_gateLock) return _maxSegments; }
+    }
+
+    /// <summary>Raised outside the lock when <see cref="LedCount"/> or <see cref="MaxSegments"/> changes.</summary>
+    public event Action? InfoChanged;
 
     /// <summary>True while the loop waits out a reconnect backoff; lets tests tell "waiting" from "about to wait".</summary>
     internal bool InBackoff => _inBackoff;
@@ -646,6 +663,8 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
                     StopResponseTimer(); // any message counts as the answer a command waits for
                     CompleteWsAcks(true);
                 }
+                if (node is JsonObject msgObj && msgObj["info"] is JsonObject infoObj)
+                    RecordInfo(infoObj);
                 if (IsStateMessage(node))
                 {
                     CacheState(node);
@@ -815,7 +834,8 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
             timeout.CancelAfter(_options.ResponseTimeout);
-            _ = await _api.ReadInfoAsync(timeout.Token).ConfigureAwait(false);
+            var info = await _api.ReadInfoAsync(timeout.Token).ConfigureAwait(false);
+            RecordInfo(info);
             RecordContact();
             return true;
         }
@@ -844,6 +864,20 @@ public sealed class WledConnection : IWledTransport, IAsyncDisposable
     /// malformed JSON, or unsupported content type), as opposed to a timeout or connection failure.</summary>
     internal static bool IsHttpResponseException(Exception e) =>
         e is HttpRequestException { StatusCode: not null } or JsonException or NotSupportedException;
+
+    internal void RecordInfo(JsonNode? info)
+    {
+        if (info?["leds"] is not JsonObject leds) return;
+        int? count = leds["count"] is JsonValue cv && cv.TryGetValue<int>(out var c) && c > 0 ? c : null;
+        int? maxSeg = leds["maxseg"] is JsonValue mv && mv.TryGetValue<int>(out var m) && m > 0 ? m : null;
+        var changed = false;
+        lock (_gateLock)
+        {
+            if (count is not null && count != _ledCount) { _ledCount = count; changed = true; }
+            if (maxSeg is not null && maxSeg != _maxSegments) { _maxSegments = maxSeg; changed = true; }
+        }
+        if (changed) InfoChanged?.Invoke();
+    }
 
     internal void RecordContact()
     {

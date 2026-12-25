@@ -74,7 +74,7 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `pluginStatus` | `{ id, status }` | Verbindungsänderung eines Plugins |
 | `testResult` | `{ id, ruleId?, device?, kind: "rule" \| "steady", ok, error }` | Ergebnis eines Regel- oder Dauerlicht-Tests (`testRule` / `testSteady`) |
 | `plugin` | ein Plugin wie gespeichert; bei WLED und Hue zusätzlich `error` (Text) | OBS: nach jedem `savePlugin`; WLED und Hue: nur wenn das Speichern abgelehnt wurde |
-| `wledConnection` | `{ devices: { <id>: { connection, protocol, lastContactAt, presets?, testProtocol? } } }` | Live-Verbindungsdaten von WLED ohne Toast und ohne Neuaufbau (`connection`: `connecting`, `websocket`, `http`, `reconnecting`, `disconnected` oder `null`; `protocol`: `websocket`, `http` oder `null`; `presets` nur bei Änderung; `testProtocol` nach Test und als `null` beim Zurücksetzen nach Adresswechsel: Der Host setzt es nur bei einer tatsächlich anderen Adresse zurück, nicht bei einer anderen Schreibweise wie `http://wled.local/` statt `wled.local`; die UI löscht den Wert nicht selbst) |
+| `wledConnection` | `{ devices: { <id>: { connection, protocol, lastContactAt, ledCount, maxSegments, presets?, testProtocol? } } }` | Live-Verbindungsdaten von WLED ohne Toast und ohne Neuaufbau (`connection`: `connecting`, `websocket`, `http`, `reconnecting`, `disconnected` oder `null`; `protocol`: `websocket`, `http` oder `null`; `ledCount`/`maxSegments`: gemeldete LED- und Segment-Limits oder `null`; `presets` nur bei Änderung; `testProtocol` nach Test und als `null` beim Zurücksetzen nach Adresswechsel: Der Host setzt es nur bei einer tatsächlich anderen Adresse zurück, nicht bei einer anderen Schreibweise wie `http://wled.local/` statt `wled.local`; die UI löscht den Wert nicht selbst) |
 | `settings` | Einstellungen | wenn sie sich außerhalb der UI ändern |
 | `diagnostics` | Liste der Fälle | neuer Fall, Ordner geleert |
 | `hostProblems` | `["capture_failed", "no_picture", "mpo_on", "mpo_restart", "config_invalid"]` | wenn sich Probleme ändern |
@@ -168,7 +168,7 @@ Match-Notiz (`id: "matchnote"`, nach dem Stream-Overlay): `config: { monitor: "a
 
 WLED-Geräte (`id: "wled"`, Liste `devices`) und Hue-Bridges (`id: "hue"`, Liste `devices`) tragen neben den Regeln ein
 `steady`:
-`{ "mode": "off | spectrum | health | sectors", "spectrum": [9 Farben], "health": [3 Farben], "plateColor": "#A020F0", "deadColor": "#FFFFFF", "deadBrightness": 40, "sectors": [] }`.
+`{ "mode": "off | spectrum | health | sectors", "behavior": "continuous | brief", "displaySeconds": 3, "flashOnChange": false, "flashEffect": "blink | strobe", "flashSeconds": 1, "spectrum": [9 Farben], "health": [3 Farben], "plateColor": "#A020F0", "deadColor": "#FFFFFF", "deadBrightness": 40, "sectors": [] }`.
 `off` (Standard, auch was eine Config ohne `steady` hat) zeigt nichts. `spectrum` wählt die Farbe nach Gesundheit und
 Panzerplatten (`spectrum` in der Reihenfolge full/0 Platten, full/1, full/2, middle/0, …, critical/2), `health` nur nach
 der Gesundheit (`health` in der Reihenfolge full, middle, critical) und `sectors` zeigt Gesundheit und Platten auf
@@ -198,7 +198,7 @@ Fehler und behält das abgelehnte Dauerlicht als Entwurf. Sie prüft die Bereich
 dieselben Regeln wie `Config.SectorProblem`) und sendet einen unfertigen Entwurf nicht. Wird ein Bereich entfernt, leert sie
 im selben `savePlugin` jedes `target`, das auf ihn zeigt.
 
-WLED (`id: "wled"`): Jedes Gerät in `devices` trägt zusätzlich die Laufzeitfelder `connection` (`connecting | websocket | http | reconnecting | disconnected | null`), `protocol` (`websocket | http | null`), `lastContactAt` (ISO-8601 oder `null`), `testProtocol` (`websocket | http | null`) und `presets` (`{ "<nr>": "<name>" }` oder `null`). Diese Felder werden beim Speichern nicht in die Konfiguration übernommen.
+WLED (`id: "wled"`): Jedes Gerät in `devices` trägt zusätzlich die Laufzeitfelder `connection` (`connecting | websocket | http | reconnecting | disconnected | null`), `protocol` (`websocket | http | null`), `lastContactAt` (ISO-8601 oder `null`), `ledCount` (Zahl oder `null`), `maxSegments` (Zahl oder `null`), `testProtocol` (`websocket | http | null`) und `presets` (`{ "<nr>": "<name>" }` oder `null`). Diese Felder werden beim Speichern nicht in die Konfiguration übernommen.
 
 Plugin-Aktionen: OBS `start_recording`, `stop_recording`, `save_replay`, `switch_scene` (`param` = Name der Szene). Audio `duck` (senkt die Programme auf ihre `volume` in Prozent), `restore`.
 

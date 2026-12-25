@@ -1474,4 +1474,106 @@ public sealed class HueTests
         var green = HueSink.Colour("#22C55E", "solid", 255);
         Assert.Equal($"groups/1/action {green.ToJsonString()}", Sent(bridge.Put.Last()));
     }
+
+    [Fact]
+    public async Task Brief_steady_mode_shows_status_for_configured_duration_and_restores_without_blocking_scenes()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var b = new HueBridge("b1", "Bridge", host, "key", [new HueRule("r1", "kill", "scene", Scene: "abc")],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "brief", DisplaySeconds = 0.2 }, "1");
+        var sink = new HueSink(new HttpClient(bridge), b, (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        Assert.Equal($"groups/1/action {HueSink.Colour("#22C55E", "solid", 255).ToJsonString()}", Sent(bridge.Put[0]));
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal(120, (int)bridge.Put.Last(p => p.Path == "lights/1/state").Body["bri"]!);
+
+        await sink.RunAsync(b.Rules[0], default);
+        Assert.Equal("groups/0/action {\"scene\":\"abc\"}", Sent(bridge.Put.Last()));
+    }
+
+    [Fact]
+    public async Task Continuous_steady_mode_with_flash_on_change_flashes_then_settles_solid()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var b = new HueBridge("b1", "Bridge", host, "key", [],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "continuous", FlashOnChange = true, FlashEffect = "blink", FlashSeconds = 0.15 }, "1");
+        var sink = new HueSink(new HttpClient(bridge), b, (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        Assert.Equal($"groups/1/action {HueSink.Colour("#22C55E", "blink", 255).ToJsonString()}", Sent(bridge.Put[0]));
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal($"groups/1/action {HueSink.Colour("#22C55E", "solid", 255).ToJsonString()}", Sent(bridge.Put.Last()));
+    }
+
+    [Fact]
+    public async Task Brief_steady_mode_with_flash_on_change_flashes_then_holds_solid_then_restores()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var b = new HueBridge("b1", "Bridge", host, "key", [],
+            new SteadyLightSettings { Mode = "health", Behavior = "brief", DisplaySeconds = 0.35, FlashOnChange = true, FlashEffect = "blink", FlashSeconds = 0.12 }, "1");
+        var sink = new HueSink(new HttpClient(bridge), b, (_, e) => later.Add(e));
+
+        await Show(sink, 2, "middle");
+        Assert.Equal($"groups/1/action {HueSink.Colour("#EAB308", "blink", 255).ToJsonString()}", Sent(bridge.Put[0]));
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal($"groups/1/action {HueSink.Colour("#EAB308", "solid", 255).ToJsonString()}", Sent(bridge.Put[1]));
+        Assert.Equal(120, (int)bridge.Put.Last(p => p.Path == "lights/1/state").Body["bri"]!);
+    }
+
+    [Fact]
+    public async Task Brief_sectors_mode_shows_sector_lamps_temporarily_and_restores_originals()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var b = new HueBridge("b1", "Bridge", host, "key", [],
+            new SteadyLightSettings
+            {
+                Mode = "sectors", Behavior = "brief", DisplaySeconds = 0.15,
+                Sectors = [new("health", "health", Lights: ["1"]), new("p1", "plate1", Lights: ["2"])],
+            });
+        var sink = new HueSink(new HttpClient(bridge), b, (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        Assert.Empty(bridge.Put);
+
+        await Show(sink, 1, "full");
+        Assert.Equal($"lights/1/state {HueSink.Colour("#22C55E", "solid", 255).ToJsonString()}", Sent(bridge.Put[0]));
+        Assert.Equal($"lights/2/state {HueSink.Colour("#A020F0", "solid", 255).ToJsonString()}", Sent(bridge.Put[1]));
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal(120, (int)bridge.Put.Last(p => p.Path == "lights/1/state").Body["bri"]!);
+        Assert.False((bool)bridge.Put.Last(p => p.Path == "lights/2/state").Body["on"]!);
+    }
+
+    [Fact]
+    public async Task Switching_from_continuous_to_brief_during_match_restores_pre_match_lights()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var continuous = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1", "spectrum"));
+        await continuous.SendAsync(Match("match_started", "redsec"), default);
+        await Show(continuous, 2, "full");
+
+        var brief = new HueSink(new HttpClient(bridge), new HueBridge("b1", "Bridge", host, "key", [],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "brief", DisplaySeconds = 1.0 }, "1"));
+        await continuous.ReplacedAsync([brief]);
+        Assert.Equal(120, (int)bridge.Put.Last(p => p.Path == "lights/1/state").Body["bri"]!);
+    }
 }

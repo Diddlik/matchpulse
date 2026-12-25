@@ -131,7 +131,8 @@
     autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', devSel: {}, newApp: '', liveIdx: -1, toast: '',
     livePreview: false, preview: null, ffmpeg: null, obsShortcutCond: null, obsReplayOpen: null,
     steadyDraft: {}, plugError: {}, // steady lights not saved yet (by plugin|device), refused saves (by plugin)
-    testingRule: null, testingSteady: null, steadyPreview: { health: 'full', plates: 2, dead: false }
+    testingRule: null, testingSteady: null, steadyPreview: { health: 'full', plates: 2, dead: false },
+    steadyAnim: false, steadyAnimStep: 0, visualFlash: null
   };
 
   // ---------- Abgeleitete Werte ----------
@@ -417,6 +418,7 @@
   const STEADY_LEVELS = ['full', 'middle', 'critical'];
   const STEADY_ROLES = ['health', 'plate1', 'plate2'];
   const STEADY_DEFAULT = { mode: 'off',
+    behavior: 'continuous', displaySeconds: 3, flashOnChange: false, flashEffect: 'blink', flashSeconds: 1,
     spectrum: ['#0F5C24', '#178A36', '#22C55E', '#7A5C00', '#B38F00', '#EAB308', '#7A1010', '#B81C1C', '#FF3030'],
     health: ['#22C55E', '#EAB308', '#FF3030'], plateColor: '#A020F0', deadColor: '#FFFFFF', deadBrightness: 40, sectors: [] };
   const steadyKey = (p, d) => p.id + '|' + d.id;
@@ -442,9 +444,154 @@
         const twice = x.lights.filter((l) => others.some((o) => o.lights.indexOf(l) >= 0));
         if (twice.length) list.push(t('st_e_twice', { lamps: twice.map((l) => lampName(d, l)).join(', ') }));
       } else if (!rangeOk(x)) list.push(t('st_e_range'));
-      else sectors.forEach((o, k) => { if (k !== i && rangeOk(o) && x.from <= o.to && o.from <= x.to) list.push(t('st_e_overlap', { n: k + 1 })); });
+      else {
+        if (d.ledCount > 0 && x.to > d.ledCount) list.push(t('st_e_max', { to: x.to, max: d.ledCount }));
+        sectors.forEach((o, k) => { if (k !== i && rangeOk(o) && x.from <= o.to && o.from <= x.to) list.push(t('st_e_overlap', { n: k + 1 })); });
+      }
       return list;
     });
+  };
+  const wledLimitsText = (d) => d && d.ledCount > 0
+    ? (d.maxSegments > 0 ? t('st_led_limits', { count: d.ledCount, segs: d.maxSegments }) : t('st_led_count_only', { count: d.ledCount }))
+    : '';
+  const ANIM_STATES = [
+    { health: 'full', plates: 2, dead: false },
+    { health: 'full', plates: 1, dead: false },
+    { health: 'middle', plates: 1, dead: false },
+    { health: 'middle', plates: 0, dead: false },
+    { health: 'critical', plates: 0, dead: false },
+    { health: 'full', plates: 0, dead: true },
+  ];
+  let steadyAnimTimer = null, steadyAnimFlashTimer = null, visualFlashTimer = null;
+  let steadyAnimFlashing = false;
+  const stopSteadyAnim = () => {
+    S.steadyAnim = false;
+    steadyAnimFlashing = false;
+    clearInterval(steadyAnimTimer);
+    clearTimeout(steadyAnimFlashTimer);
+    steadyAnimTimer = null;
+    steadyAnimFlashTimer = null;
+  };
+  const steadyColorForState = (s, st) => {
+    if (st.dead) return { color: s.deadColor, opacity: Math.max(0.25, Math.min(1, (s.deadBrightness || 40) / 255)) };
+    const idx = STEADY_LEVELS.indexOf(st.health);
+    if (s.mode === 'health') return { color: s.health[idx] || s.health[0], opacity: 1 };
+    if (s.mode === 'spectrum') return { color: s.spectrum[idx * 3 + (st.plates || 0)] || s.spectrum[0], opacity: 1 };
+    return null;
+  };
+  const sectorColorForState = (s, sector, st) => {
+    if (st.dead) return { color: s.deadColor, opacity: Math.max(0.25, Math.min(1, (s.deadBrightness || 40) / 255)) };
+    if (sector.role === 'health') {
+      const idx = STEADY_LEVELS.indexOf(st.health);
+      return idx >= 0 && idx < s.health.length ? { color: s.health[idx], opacity: 1 } : null;
+    }
+    if (sector.role === 'plate1') return (st.plates || 0) >= 1 ? { color: s.plateColor, opacity: 1 } : null;
+    if (sector.role === 'plate2') return (st.plates || 0) >= 2 ? { color: s.plateColor, opacity: 1 } : null;
+    return null;
+  };
+  const activeVisualState = () => {
+    if (S.steadyAnim) return ANIM_STATES[S.steadyAnimStep % ANIM_STATES.length];
+    return S.steadyPreview;
+  };
+  const visualStateLabel = (s, st) => {
+    if (st.dead) return t('st_prev_dead');
+    const h = t('st_health_' + st.health);
+    return s.mode === 'health' ? h : h + ' · ' + t('st_plates_' + (st.plates || 0));
+  };
+  const fxClass = (fx) => fx === 'blink' ? ' fx-blink' : fx === 'strobe' ? ' fx-strobe' : '';
+  function renderVisualPreviewHtml(p, d, s) {
+    const st = activeVisualState();
+    const flash = S.visualFlash && S.visualFlash.plugin === p.id && S.visualFlash.device === d.id ? S.visualFlash : null;
+    const label = flash && flash.label ? flash.label : visualStateLabel(s, st);
+    const hue = p.id === 'hue';
+    const animFx = S.steadyAnim && steadyAnimFlashing && s.flashOnChange ? fxClass(hue ? 'blink' : (s.flashEffect || 'blink')) : '';
+    if (hue) {
+      let bulbs = '';
+      if (s.mode === 'sectors' && s.sectors.length) {
+        const items = [];
+        s.sectors.forEach((sec) => {
+          (sec.lights || []).forEach((lid) => {
+            const hit = flash && (!flash.target || flash.target === sec.id);
+            const lit = hit ? { color: flash.color, opacity: 1, fx: fxClass(flash.effect) } : sectorColorForState(s, sec, st);
+            const fx = lit && (lit.fx || animFx) ? (lit.fx || animFx) : '';
+            const style = lit ? `background:${esc(lit.color)};opacity:${lit.opacity};box-shadow:0 0 14px ${esc(lit.color)}` : '';
+            items.push(`<div class="hue-bulb"><div class="hue-bulb-orb${fx}" style="${style}"></div><span class="hue-bulb-name" title="${esc(lampName(d, lid))}">${esc(lampName(d, lid))}</span><span class="caption muted">${esc(STEADY_ROLES.indexOf(sec.role) >= 0 ? t('st_role_' + sec.role) : sec.role)}</span></div>`);
+          });
+        });
+        bulbs = items.join('') || `<span class="small muted">${esc(t('st_e_none'))}</span>`;
+      } else {
+        const hit = !!flash;
+        const lit = hit ? { color: flash.color, opacity: 1, fx: fxClass(flash.effect) } : steadyColorForState(s, st);
+        const fx = lit && (lit.fx || animFx) ? (lit.fx || animFx) : '';
+        const roomObj = huRooms(d).find((x) => x.id === (d.steadyGroup || '0'));
+        const roomLabel = roomObj ? roomObj.name : t('hu_all');
+        const style = lit ? `background:${esc(lit.color)};opacity:${lit.opacity};box-shadow:0 0 16px ${esc(lit.color)}` : '';
+        bulbs = `<div class="hue-bulb"><div class="hue-bulb-orb${fx}" style="${style}"></div><span class="hue-bulb-name">${esc(roomLabel)}</span></div>`;
+      }
+      return `<div class="row-flex small" style="justify-content:space-between"><span class="muted">${esc(t('st_preview'))}</span><strong>${esc(label)}</strong></div><div class="hue-preview-row">${bulbs}</div>`;
+    }
+    const maxSecTo = Math.max(0, ...s.sectors.map((sec) => Number(sec.to) || 0));
+    const totalLeds = d.ledCount > 0 ? d.ledCount : Math.max(60, maxSecTo);
+    const dotCount = 48;
+    const dots = [];
+    for (let i = 0; i < dotCount; i++) {
+      const ledStart = Math.floor(i * totalLeds / dotCount) + 1;
+      const ledEnd = Math.max(ledStart, Math.floor((i + 1) * totalLeds / dotCount));
+      const ledMid = Math.round((ledStart + ledEnd) / 2);
+      let lit = null;
+      if (s.mode === 'sectors') {
+        const sec = s.sectors.find((x) => Number(x.from) >= 1 && Number(x.to) >= Number(x.from) && ledMid >= Number(x.from) && ledMid <= Number(x.to));
+        if (flash && (!flash.target || (sec && flash.target === sec.id)))
+          lit = { color: flash.color, opacity: 1, fx: fxClass(flash.effect) };
+        else if (sec)
+          lit = sectorColorForState(s, sec, st);
+      } else {
+        lit = flash ? { color: flash.color, opacity: 1, fx: fxClass(flash.effect) } : steadyColorForState(s, st);
+      }
+      const fx = lit && (lit.fx || animFx) ? (lit.fx || animFx) : '';
+      const style = lit ? `background:${esc(lit.color)};opacity:${lit.opacity};box-shadow:0 0 8px ${esc(lit.color)}` : '';
+      dots.push(`<span class="led-dot${fx}" style="${style}" title="LED ${ledStart}–${ledEnd}"></span>`);
+    }
+    let legend = '';
+    if (s.mode === 'sectors' && s.sectors.length) {
+      const sorted = s.sectors.filter((x) => Number(x.from) >= 1 && Number(x.to) >= Number(x.from)).sort((a, b) => Number(a.from) - Number(b.from));
+      const parts = [];
+      let cursor = 1;
+      sorted.forEach((sec) => {
+        const from = Math.min(totalLeds, Number(sec.from)), to = Math.min(totalLeds, Number(sec.to));
+        if (from > cursor) parts.push({ flex: from - cursor, text: t('st_gap') });
+        if (to >= from) {
+          parts.push({ flex: to - from + 1, text: (STEADY_ROLES.indexOf(sec.role) >= 0 ? t('st_role_' + sec.role) : sec.role) + ' ' + Number(sec.from) + '–' + Number(sec.to) });
+          cursor = to + 1;
+        }
+      });
+      if (cursor <= totalLeds) parts.push({ flex: totalLeds - cursor + 1, text: t('st_gap') });
+      legend = `<div class="led-bar-legend">${parts.map((pt) => `<span class="led-bar-seg" style="flex:${pt.flex} 1 0" title="${esc(pt.text)}">${esc(pt.text)}</span>`).join('')}</div>`;
+    }
+    return `<div class="row-flex small" style="justify-content:space-between"><span class="muted">${esc(t('st_preview'))}</span><strong>${esc(label)}</strong></div><div class="led-strip">${dots.join('')}</div>${legend}<div class="led-scale"><span>LED 1</span><span>${esc(totalLeds)} LEDs</span></div>`;
+  }
+  const updateVisualPreview = () => {
+    const box = document.querySelector('[data-steady-visual]');
+    if (!box || S.page !== 'plugins') return;
+    const p = curPlug();
+    if (!p || !p.devices) return;
+    const d = wlDev(p);
+    if (!d) return;
+    const s = steadyShown(p, d);
+    if (s.mode === 'off') return;
+    box.innerHTML = renderVisualPreviewHtml(p, d, s);
+  };
+  const showVisualFlash = (p, d, rule) => {
+    if (!p || !d || !rule || rule.action !== 'flash') return;
+    clearTimeout(visualFlashTimer);
+    S.visualFlash = {
+      plugin: p.id, device: d.id,
+      color: rule.color || '#FF0000', effect: rule.effect || 'solid',
+      target: rule.target || '', label: t('ev_' + rule.event) + ' · ' + t('wl_fx_' + (rule.effect || 'solid')),
+    };
+    updateVisualPreview();
+    const ms = Math.max(600, Math.min(30000, Math.round((Number(rule.durationSeconds) || 1.5) * 1000)));
+    visualFlashTimer = setTimeout(() => { S.visualFlash = null; updateVisualPreview(); }, ms);
   };
   // Changes the steady light of the selected device. A sectors mode that is not valid yet stays a draft outside
   // S.plugins, so it does not get in the way of other changes: savePlugin always sends the whole plugin.
@@ -468,7 +615,7 @@
 
   function steadySector(p, d, x, i, errors) {
     const hue = p.id === 'hue', known = d.lights || [], used = d.rules.filter((r) => r.target && r.target === x.id).length;
-    const led = (key) => `<input id="st-${key}-${i}" class="input num" type="number" min="1" step="1" style="width:90px" value="${esc(x[key])}" ${errors.length ? 'aria-invalid="true"' : ''} aria-describedby="st-err-${i}" data-change="stLed" data-key="${key}" data-idx="${i}">`;
+    const led = (key) => `<input id="st-${key}-${i}" class="input num" type="number" min="1" ${d.ledCount > 0 ? `max="${d.ledCount}"` : ''} step="1" style="width:90px" value="${esc(x[key])}" ${errors.length ? 'aria-invalid="true"' : ''} aria-describedby="st-err-${i}" data-change="stLed" data-key="${key}" data-idx="${i}">`;
     const lamps = known.concat(x.lights.filter((l) => !known.some((k) => k.id === l)).map((l) => ({ id: l, name: lampName(d, l) })));
     return `
       <div class="rule${errors.length ? ' bad' : ''}">
@@ -494,6 +641,20 @@
           <label class="field" style="flex:0 1 340px"><span>${esc(t('st_mode'))}</span><select id="st-mode" class="select" data-change="stMode">${STEADY_MODES.map((m) => `<option value="${m}" ${s.mode === m ? 'selected' : ''}>${esc(t('st_mode_' + m))}</option>`).join('')}</select></label>
           ${hue && on && !sectors ? `<label class="field" style="flex:0 1 240px"><span>${esc(t('st_group'))}</span>${huSelect('stGroup', { id: 'steady' }, d.steadyGroup || '0', huRooms(d), 'st_group')}</label>` : ''}
         </div>
+        ${on ? `<div class="stack-s" style="gap:8px">
+          <div class="row-flex" style="align-items:flex-end;gap:12px">
+            <label class="field" style="flex:0 1 240px"><span>${esc(t('st_behavior'))}</span><select id="st-behavior" class="select" data-change="stBehavior">
+              <option value="continuous" ${(s.behavior || 'continuous') === 'continuous' ? 'selected' : ''}>${esc(t('st_behavior_continuous'))}</option>
+              <option value="brief" ${s.behavior === 'brief' ? 'selected' : ''}>${esc(t('st_behavior_brief'))}</option>
+            </select></label>
+            ${s.behavior === 'brief' ? `<label class="row-flex small muted" style="gap:6px;min-height:38px">${esc(t('st_display_sec'))}<input id="st-display-sec" class="input num" type="number" min="0.5" max="30" step="0.5" style="width:74px" value="${esc(s.displaySeconds ?? 3)}" data-change="stDisplaySec">s</label>` : ''}
+          </div>
+          <div class="row-flex" style="gap:12px">
+            <label class="row-flex small" style="gap:8px;min-height:36px"><input id="st-flash-change" class="check" type="checkbox" ${s.flashOnChange ? 'checked' : ''} data-change="stFlashOnChange"><span>${esc(t('st_flash_on_change'))}</span></label>
+            ${s.flashOnChange && !hue ? `<select id="st-flash-fx" class="select" aria-label="${esc(t('wl_effect'))}" data-change="stFlashEffect"><option value="blink" ${(s.flashEffect || 'blink') === 'blink' ? 'selected' : ''}>${esc(t('wl_fx_blink'))}</option><option value="strobe" ${s.flashEffect === 'strobe' ? 'selected' : ''}>${esc(t('wl_fx_strobe'))}</option></select>` : ''}
+            ${s.flashOnChange ? `<label class="row-flex small muted" style="gap:6px">${esc(t('pl_for'))}<input id="st-flash-sec" class="input num" type="number" min="0.1" max="10" step="0.1" style="width:74px" value="${esc(s.flashSeconds ?? 1)}" data-change="stFlashSec">s</label>` : ''}
+          </div>
+        </div>` : ''}
         ${steadyUnsaved(p, d) ? `<div class="notice warn row-flex" role="status">${WARN_ICON}<span class="small" style="flex:1 1 260px">${esc(t('st_unsaved'))}</span>
           ${valid ? `<button type="button" class="btn s" data-act="stRetry">${esc(t('st_retry'))}</button>` : ''}<button type="button" class="btn s" data-act="stDiscard">${esc(t('st_discard'))}</button></div>` : ''}
         ${s.mode === 'spectrum' ? `<table class="steady-table">
@@ -507,10 +668,11 @@
         ${on ? `<div class="row-flex" style="gap:18px">${colorField('st-dead', t('st_dead_color'), s.deadColor, 'deadColor', '')}
           <label class="row-flex small" style="gap:10px"><span>${esc(t('st_dead_brightness'))}</span><input id="st-bright" class="range" type="range" min="1" max="255" step="1" value="${s.deadBrightness}" data-input="stBrightLive" data-change="stBright" style="width:180px"><span class="num" id="st-bright-val" style="width:32px;text-align:right;font-weight:600">${s.deadBrightness}</span></label></div>` : ''}
         ${sectors ? `<div class="stack-s">
-          <div class="row-flex"><span class="small muted grow">${esc(t('st_sectors'))}</span><button type="button" class="btn s" data-act="stAddSector">${esc(t('st_add_sector'))}</button></div>
+          <div class="row-flex"><span class="small muted grow">${esc(t('st_sectors'))}</span>${!hue ? `<span class="badge num" data-wled-leds="${esc(d.id)}" style="${d.ledCount > 0 ? '' : 'display:none'}">${esc(wledLimitsText(d))}</span>` : ''}<button type="button" class="btn s" data-act="stAddSector">${esc(t('st_add_sector'))}</button></div>
           ${hue && !(d.lights || []).length ? `<span class="small muted">${esc(t('st_no_lamps'))}</span>` : ''}
           ${s.sectors.map((x, i) => steadySector(p, d, x, i, errors[i])).join('') || `<span class="small err-text">${esc(t('st_e_none'))}</span>`}
         </div>` : ''}
+        ${on ? `<div class="led-preview-box" data-steady-visual>${renderVisualPreviewHtml(p, d, s)}</div>` : ''}
         ${on ? `<div class="rule">
           <span class="small muted">${esc(t('st_preview'))}</span>
           <select class="select" aria-label="${esc(t('st_preview'))}" data-change="stPrevStatus">
@@ -520,8 +682,9 @@
           ${(s.mode === 'spectrum' || s.mode === 'sectors') && !S.steadyPreview.dead ? `<select class="select" aria-label="${esc(t('st_plates_2'))}" data-change="stPrevPlates">
             ${[0, 1, 2].map((n) => `<option value="${n}" ${S.steadyPreview.plates === n ? 'selected' : ''}>${esc(t('st_plates_' + n))}</option>`).join('')}
           </select>` : ''}
+          <button type="button" class="btn s" data-act="toggleSteadyAnim">${esc(t(S.steadyAnim ? 'st_anim_stop' : 'st_anim_start'))}</button>
           <button type="button" class="btn s" data-act="testSteady" style="gap:6px;margin-left:auto" ${steadyUnsaved(p, d) || S.testingSteady === steadyKey(p, d) || !d.host || (hue && !d.paired) ? 'disabled' : ''}><svg width="11" height="11" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg><span>${esc(t(S.testingSteady === steadyKey(p, d) ? 'pl_testing' : 'st_test'))}</span></button>
-          <span class="small muted rule-note">${esc(t('st_test_hint'))}</span>
+          <span class="small muted rule-note">${esc(s.behavior === 'brief' ? t('st_test_hint_brief', { s: s.displaySeconds ?? 3 }) : t('st_test_hint'))}</span>
         </div>` : ''}
         <ul class="small muted" style="margin:0;padding-left:20px"><li>${esc(t('st_hint_multiplayer'))}</li><li>${esc(t('st_hint_english'))}</li></ul>
       </div>`;
@@ -534,7 +697,7 @@
     const actions = p.id === 'wled' ? ['flash', 'preset', 'color', 'on', 'off'] : p.id === 'hue' ? ['flash', 'scene', 'color', 'on', 'off'] : p.id === 'obs' ? ['start_recording', 'stop_recording', 'pause_recording', 'resume_recording', 'split_recording', 'record_chapter', 'start_replay_buffer', 'stop_replay_buffer', 'switch_scene', 'set_text', 'show_source', 'start_streaming', 'stop_streaming'] : ['duck', 'restore'];
     // The rules follow the saved steady light, not a draft: that is what the device does.
     const steady = p.devices && wlDev(p) ? steadySaved(wlDev(p)) : null;
-    const steadyOn = !!steady && steady.mode !== 'off';
+    const steadyOn = !!steady && steady.mode !== 'off' && (steady.behavior || 'continuous') === 'continuous';
     const targets = steady && steady.mode === 'sectors' ? steady.sectors : null;
     const paramPh = { switch_scene: 'a_scene_ph', set_text: 'ph_source', show_source: 'ph_source', record_chapter: 'ph_chapter' };
     return `
@@ -931,10 +1094,21 @@
   document.addEventListener('pointermove', (e) => { if (pointerHeld && !e.buttons) pointerReleased(); }, true);
   window.addEventListener('blur', pointerReleased);
 
+  let lastDrawnPage = null, lastDrawnPlug = null;
   function render() { whenReleased(draw); }
+  function drawToast() {
+    $('toast').innerHTML = S.toast ? `<div class="toast">${OK_ICON}<span>${esc(S.toast)}</span></div>` : '';
+  }
   function draw() {
     applyTheme();
     if (!S.loaded) return;
+    const samePage = lastDrawnPage === S.page;
+    const samePlug = samePage && (S.page !== 'plugins' || lastDrawnPlug === S.plugSel);
+    const winX = window.scrollX, winY = window.scrollY;
+    const oldPane = document.querySelector('.pane-sticky');
+    const paneTop = oldPane ? oldPane.scrollTop : 0;
+    const oldMatrix = document.querySelector('.obs-matrix-scroll');
+    const matrixLeft = oldMatrix ? oldMatrix.scrollLeft : 0;
     const focusId = document.activeElement && document.activeElement.id;
     const probs = problems();
     const plugErr = S.plugins.filter((p) => p.enabled && p.status === 'error').length;
@@ -948,13 +1122,23 @@
       ${S.update ? `<span class="caption muted" style="opacity:.7">MatchPulse ${esc(S.update.current)}</span>` : ''}
       ${S.settings.active === false ? `<span class="caption" style="color:var(--warn)">${esc(t('paused'))}</span>` : ''}
       <span class="caption muted">${esc(st === 'off' ? t('side_off') : st === 'game' || !S.match ? t('side_game', { r: S.settings.checksPerSecond }) : t('side_match', { t: hhmm(S.match.startedAt), k: roundKills().length }))}</span>`;
-    $('toast').innerHTML = S.toast ? `<div class="toast">${OK_ICON}<span>${esc(S.toast)}</span></div>` : '';
+    drawToast();
     $('main-content').innerHTML = PAGES[S.page]();
+    lastDrawnPage = S.page;
+    lastDrawnPlug = S.plugSel;
     document.title = 'MatchPulse – ' + t('nav_' + S.page);
-    if (focusId && $(focusId)) $(focusId).focus();
+    if (samePlug) {
+      const newPane = document.querySelector('.pane-sticky');
+      if (newPane) newPane.scrollTop = paneTop;
+      const newMatrix = document.querySelector('.obs-matrix-scroll');
+      if (newMatrix) newMatrix.scrollLeft = matrixLeft;
+    }
+    if (samePage) window.scrollTo(winX, winY);
+    else window.scrollTo(0, 0);
+    if (focusId && $(focusId)) $(focusId).focus({ preventScroll: true });
   }
   let toastTimer;
-  function toast(msg) { S.toast = msg; clearTimeout(toastTimer); toastTimer = setTimeout(() => { S.toast = ''; render(); }, 3500); }
+  function toast(msg) { S.toast = msg; drawToast(); clearTimeout(toastTimer); toastTimer = setTimeout(() => { S.toast = ''; drawToast(); }, 3500); }
 
   // ---------- Aktionen ----------
   const curPlug = () => S.plugins.find((x) => x.id === S.plugSel) || S.plugins[0];
@@ -1019,7 +1203,7 @@
   const setDraft = (k, v) => { S.draft = Object.assign({}, S.draft, { [k]: v }); S.justSaved = false; };
 
   const ACT = {
-    go: (p) => { S.page = p; S.confirmClear = false; checkFfmpeg(); },
+    go: (p) => { if (p !== 'plugins') stopSteadyAnim(); S.page = p; S.confirmClear = false; checkFfmpeg(); },
     openEvent: (k) => { S.page = 'events'; S.evFilter = 'all'; S.selEvent = k; S.copied = false; },
     selEvent: (k) => { S.selEvent = k; S.copied = false; },
     evFilter: (f) => { S.evFilter = f; },
@@ -1041,7 +1225,7 @@
       S.sinks = S.sinks.concat([{ id: uid('s'), kind: S.addKind, target: S.addTarget.trim(), lastSuccessAt: null, lastFailureAt: null, lastError: null }]);
       S.addTarget = ''; S.addError = ''; saveSinks();
     },
-    plugSel: (id) => { S.plugSel = id; },
+    plugSel: (id) => { stopSteadyAnim(); S.plugSel = id; },
     obsTab: (id) => { S.obsTab = id; S.obsShortcutCond = null; },
     // Keep/Delete choice for aborted matches (no_end) under a game's matrix: one patch for all three media.
     obsNoEnd: (action) => {
@@ -1066,14 +1250,17 @@
     plugOn: (id) => editPlug((p) => { p.enabled = true; }, id),
     testPlugin: (id) => B.send('testPlugin', id === 'wled' || id === 'hue' ? { id, device: wlDev(curPlug()).id } : { id }),
     pairHue: () => B.send('pairHue', { device: wlDev(curPlug()).id }),
-    wlDevSel: (id) => { S.devSel[curPlug().id] = id; },
+    wlDevSel: (id) => { stopSteadyAnim(); S.devSel[curPlug().id] = id; },
     addWlDev: () => { const id = uid('d'); editPlug((p) => { const dev = { id, name: t('pl_' + p.id) + ' ' + (p.devices.length + 1), host: '', status: 'disconnected', lastError: null, rules: [] }; if (p.id === 'wled') Object.assign(dev, { connection: null, protocol: null, lastContactAt: null, testProtocol: null, presets: null }); p.devices.push(dev); }); S.devSel[curPlug().id] = id; },
     removeWlDev: () => editPlug((p) => { const d = wlDev(p); delete S.steadyDraft[steadyKey(p, d)]; p.devices = p.devices.filter((x) => x.id !== d.id); S.devSel[p.id] = null; }),
     stAddSector: () => editSteady((s) => {
       const role = STEADY_ROLES.find((r) => !s.sectors.some((x) => x.role === r)) || 'health';
-      // The new range starts behind the last one; its end is only known to the user.
+      const d = wlDev(curPlug());
+      // The new range starts behind the last one; clamp to the known LED count if available.
       const next = Math.max(0, ...s.sectors.map((x) => Number(x.to) || 0)) + 1;
-      s.sectors.push(curPlug().id === 'hue' ? { id: uid('x'), role, from: 0, to: 0, lights: [] } : { id: uid('x'), role, from: next, to: '', lights: [] });
+      const from = d && d.ledCount > 0 ? Math.min(next, d.ledCount) : next;
+      const to = d && d.ledCount > 0 ? Math.min(from + 14, d.ledCount) : '';
+      s.sectors.push(curPlug().id === 'hue' ? { id: uid('x'), role, from: 0, to: 0, lights: [] } : { id: uid('x'), role, from, to, lights: [] });
     }),
     stRemoveSector: (i) => editSteady((s) => { s.sectors.splice(Number(i), 1); }),
     stRetry: () => editSteady(() => {}),
@@ -1084,7 +1271,39 @@
       : p.id === 'hue' ? { id: uid('r'), event: 'kill', action: 'flash', group: '0', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, scene: '' }
       : p.id === 'sound' ? { id: uid('r'), event: 'kill', sound: 'ding', volume: 80 }
       : { id: uid('r'), event: 'kill', action: p.id === 'obs' ? 'start_recording' : 'duck', param: '', text: '', delaySeconds: 0, durationSeconds: 0 }); }),
-    testRule: (id) => { S.testingRule = id; B.send('testRule', { id: curPlug().id, ruleId: id }); },
+    testRule: (id) => {
+      S.testingRule = id;
+      const p = curPlug(), d = p.devices ? wlDev(p) : null;
+      const r = rulesOf(p).find((x) => x.id === id);
+      if (d && r && r.action === 'flash') showVisualFlash(p, d, r);
+      B.send('testRule', { id: p.id, ruleId: id });
+    },
+    toggleSteadyAnim: () => {
+      if (S.steadyAnim) { stopSteadyAnim(); updateVisualPreview(); return; }
+      S.steadyAnim = true;
+      S.steadyAnimStep = 0;
+      const triggerAnimFlash = () => {
+        clearTimeout(steadyAnimFlashTimer);
+        const p = curPlug(), d = p && p.devices ? wlDev(p) : null;
+        const s = d ? steadyShown(p, d) : null;
+        if (s && s.flashOnChange) {
+          steadyAnimFlashing = true;
+          const ms = Math.max(250, Math.min(900, Math.round((Number(s.flashSeconds) || 1) * 1000)));
+          steadyAnimFlashTimer = setTimeout(() => { steadyAnimFlashing = false; updateVisualPreview(); }, ms);
+        } else {
+          steadyAnimFlashing = false;
+        }
+      };
+      clearInterval(steadyAnimTimer);
+      triggerAnimFlash();
+      steadyAnimTimer = setInterval(() => {
+        if (!S.steadyAnim || S.page !== 'plugins') { stopSteadyAnim(); return; }
+        S.steadyAnimStep = (S.steadyAnimStep + 1) % ANIM_STATES.length;
+        triggerAnimFlash();
+        updateVisualPreview();
+      }, 1500);
+      updateVisualPreview();
+    },
     testSteady: () => {
       const p = curPlug(), d = wlDev(p);
       if (!d) return;
@@ -1190,6 +1409,11 @@
     stLed: (v, el) => editSteady((s) => { s.sectors[Number(el.dataset.idx)][el.dataset.key] = v === '' ? '' : Number(v); }), // kept as typed; sectorErrors says what is wrong
     stLamp: (v, el) => editSteady((s) => { const x = s.sectors[Number(el.dataset.idx)], id = el.dataset.id; x.lights = x.lights.filter((l) => l !== id).concat(el.checked ? [id] : []); }),
     stGroup: (v) => editPlug((p) => { wlDev(p).steadyGroup = v; }, 'hue'),
+    stBehavior: (v) => editSteady((s) => { s.behavior = v; }),
+    stDisplaySec: (v) => editSteady((s) => { s.displaySeconds = Math.min(30, Math.max(0.5, Number(v) || 3)); }),
+    stFlashOnChange: (v, el) => editSteady((s) => { s.flashOnChange = el.checked; }),
+    stFlashEffect: (v) => editSteady((s) => { s.flashEffect = v; }),
+    stFlashSec: (v) => editSteady((s) => { s.flashSeconds = Math.min(10, Math.max(0.1, Number(v) || 1)); }),
     stPrevStatus: (v) => { S.steadyPreview.dead = v === 'dead'; if (!S.steadyPreview.dead) S.steadyPreview.health = v; },
     stPrevPlates: (v) => { S.steadyPreview.plates = Number(v); },
     ruleTarget: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).target = v; }),
@@ -1331,6 +1555,12 @@
       el.innerHTML = html;
       el.style.display = html ? '' : 'none';
     });
+    document.querySelectorAll('[data-wled-leds]').forEach((el) => {
+      if (el.dataset.wledLeds !== cur.id) return;
+      const txt = wledLimitsText(cur);
+      el.textContent = txt;
+      el.style.display = txt ? '' : 'none';
+    });
     if (Object.prototype.hasOwnProperty.call(devs[cur.id], 'presets')) {
       document.querySelectorAll('[data-wled-preset]').forEach((el) => {
         if (el.dataset.wledPreset !== cur.id) return;
@@ -1348,6 +1578,7 @@
       return;
     }
     if (m.type === 'wledConnection') { applyWledConnection(m.payload); return; }
+    if (m.type === 'log' && S.page !== 'log') { MSG.log(m.payload); return; }
     const fn = MSG[m.type]; if (!fn) return;
     // Tippen nicht unterbrechen: Log-Zeilen nur einreihen, solange ein Textfeld den Fokus hat
     fn(m.payload);

@@ -1,0 +1,4 @@
+- Fixed the settings and plugin panes jumping back to the top when editing settings or when status toasts or log lines appeared.
+- WLED sector settings now show the controller's maximum LED and segment count and validate ranges against it.
+- Added a live animated LED strip and Hue lamp preview inside Steady light so you can see sectors, colours and flash effects directly in the window.
+- WLED and Philips Hue Steady light modes (Spectrum, Health only, Sectors) now let you choose between staying lit for the whole match or showing each change briefly (0.5–30 s), with an optional brief flash on change.

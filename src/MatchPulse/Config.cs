@@ -129,7 +129,7 @@ public sealed record Config(
         foreach (var device in Wled.Devices)
         {
             if (device is null) continue;
-            if (SteadyProblem(device.Steady) is { } problem)
+            if (SteadyProblem(device.Steady, wled: true) is { } problem)
                 throw new InvalidDataException($"{path}: a WLED steady light needs {problem}.");
             if (SectorProblem(device.Steady, wled: true) is { } sectors)
                 throw new InvalidDataException($"{path}: the WLED device '{device.Name}' has steady light sectors that need {sectors}.");
@@ -142,7 +142,7 @@ public sealed record Config(
             if (bridge is null) continue;
             if (string.IsNullOrWhiteSpace(bridge.SteadyGroup))
                 throw new InvalidDataException($"{path}: a Hue Bridge's steady light needs a group, \"0\" for all lights.");
-            if (SteadyProblem(bridge.Steady) is { } problem)
+            if (SteadyProblem(bridge.Steady, wled: false) is { } problem)
                 throw new InvalidDataException($"{path}: a Hue Bridge's steady light needs {problem}.");
             if (SectorProblem(bridge.Steady, wled: false) is { } sectors)
                 throw new InvalidDataException($"{path}: the Hue Bridge '{bridge.Name}' has steady light sectors that need {sectors}.");
@@ -167,14 +167,18 @@ public sealed record Config(
     }
 
     /// <summary>What a steady light of a WLED device or a Hue Bridge has to hold to be usable, or null when it does.</summary>
-    static string? SteadyProblem(SteadyLightSettings steady) =>
+    static string? SteadyProblem(SteadyLightSettings steady, bool wled) =>
         !SteadyLightSettings.Modes.Contains(steady.Mode ?? "")
+        || !SteadyLightSettings.Behaviors.Contains(steady.Behavior ?? "")
+        || steady.DisplaySeconds is < 0.5 or > 30
+        || steady.FlashSeconds is < 0.1 or > 10
+        || !(wled ? SteadyLightSettings.WledFlashEffects : SteadyLightSettings.HueFlashEffects).Contains(steady.FlashEffect ?? "")
         || steady.Spectrum is null || steady.Spectrum.Count != 9
         || steady.Health is null || steady.Health.Count != 3
         || steady.DeadColor is null || steady.PlateColor is null
         || steady.DeadBrightness is < 1 or > 255
         || steady.Spectrum.Concat(steady.Health).Append(steady.DeadColor).Append(steady.PlateColor).Any(c => !Regex.IsMatch(c ?? "", "^#[0-9A-Fa-f]{6}$"))
-            ? $"one of the modes {string.Join(", ", SteadyLightSettings.Modes)}, nine spectrum colours, three health colours and a plate colour like #FF0000, and a brightness between 1 and 255"
+            ? $"one of the modes {string.Join(", ", SteadyLightSettings.Modes)}, behavior continuous or brief (0.5-30 s), flash effect {string.Join("/", wled ? SteadyLightSettings.WledFlashEffects : SteadyLightSettings.HueFlashEffects)} (0.1-10 s), nine spectrum colours, three health colours and a plate colour like #FF0000, and a brightness between 1 and 255"
             : null;
 
     /// <summary>What the sectors of a steady light in the <c>sectors</c> mode have to hold to be usable, or null when

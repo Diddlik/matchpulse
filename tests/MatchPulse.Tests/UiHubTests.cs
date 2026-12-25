@@ -1172,6 +1172,40 @@ public sealed class WledHubTests : IDisposable
         await WledTestHelpers.Until(() => conn.State == WledConnectionState.Disconnected);
         Assert.Equal(beforeOutageMeta, conn.LastContactAt!.Value);
     }
+
+    [Fact]
+    public async Task Snapshot_and_wledConnection_include_ledCount_and_maxSegments_and_clear_on_host_change()
+    {
+        using var fake = new FakeWled
+        {
+            WebSocketEnabled = false,
+            InfoJson = """{"name":"Strip","ver":"16.0.1","leds":{"count":240,"maxseg":16}}""",
+        };
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", fake.Host)) };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+
+        await WledTestHelpers.Until(() => connections.StateOf(fake.Host) == WledConnectionState.ConnectedHttp && connections.For(fake.Host)?.LedCount == 240);
+        var dev = WledDeviceJson(_hub, "d1");
+        Assert.Equal(240, (int?)dev["ledCount"]);
+        Assert.Equal(16, (int?)dev["maxSegments"]);
+
+        // Manual test also records LED limits when disabled.
+        _config = new Config([]) with { Wled = new WledSettings(false, [new WledDevice("d1", "Desk", fake.Host)]) };
+        connections.Configure(_config.Wled);
+        _hub.Receive("""{"type":"testPlugin","payload":{"id":"wled","device":"d1"}}""");
+        await WledTestHelpers.Until(() => (int?)WledDeviceJson(_hub, "d1")["ledCount"] == 240);
+        Assert.Equal(16, (int?)WledDeviceJson(_hub, "d1")["maxSegments"]);
+
+        // Changing host clears stale LED limits.
+        _config = new Config([]) with { Wled = new WledSettings(false, [new WledDevice("d1", "Desk", "192.0.2.1")]) };
+        connections.Configure(_config.Wled);
+        var changed = WledDeviceJson(_hub, "d1");
+        Assert.Null(changed["ledCount"]);
+        Assert.Null(changed["maxSegments"]);
+    }
 }
 
 // The main window's host side: messages in, state and messages out. No WebView2 involved.
@@ -2571,5 +2605,37 @@ public sealed class UiHubTests : IDisposable
         _hub.Receive("""{"type":"matchNoteDone","payload":null}""");
 
         Assert.Equal((0.25, 0.75), (_config.MatchNote.X, _config.MatchNote.Y));
+    }
+
+    [Fact]
+    public void Steady_behavior_and_flash_on_change_round_trip_for_wled_and_hue()
+    {
+        var wledSteady = new SteadyLightSettings
+        {
+            Mode = "spectrum", Behavior = "brief", DisplaySeconds = 4.5,
+            FlashOnChange = true, FlashEffect = "strobe", FlashSeconds = 0.8,
+        };
+        var hueSteady = new SteadyLightSettings
+        {
+            Mode = "health", Behavior = "continuous", DisplaySeconds = 2.0,
+            FlashOnChange = true, FlashEffect = "blink", FlashSeconds = 1.2,
+        };
+        _config = _config with
+        {
+            Wled = new WledSettings(true, [new WledDevice("d1", "Desk", "wled.lan", [], wledSteady)]),
+            Hue = new HueSettings(true, [new HueBridge("b1", "Bridge", "hue.lan", "key", [], hueSteady, "1")]),
+        };
+
+        var plugins = _hub.Snapshot()["plugins"]!.AsArray();
+        var wled = Assert.Single(plugins, p => (string?)p!["id"] == "wled")!;
+        var hue = Assert.Single(plugins, p => (string?)p!["id"] == "hue")!;
+
+        var parsedWled = Assert.Single(UiHub.WledFrom(wled.AsObject()).Devices).Steady;
+        Assert.Equal(("brief", 4.5, true, "strobe", 0.8),
+            (parsedWled.Behavior, parsedWled.DisplaySeconds, parsedWled.FlashOnChange, parsedWled.FlashEffect, parsedWled.FlashSeconds));
+
+        var parsedHue = Assert.Single(UiHub.HueFrom(hue.AsObject(), _config.Hue).Bridges).Steady;
+        Assert.Equal(("continuous", 2.0, true, "blink", 1.2),
+            (parsedHue.Behavior, parsedHue.DisplaySeconds, parsedHue.FlashOnChange, parsedHue.FlashEffect, parsedHue.FlashSeconds));
     }
 }

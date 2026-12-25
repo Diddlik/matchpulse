@@ -118,21 +118,54 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
 
     async Task ShowAsync(PlayerState player, CancellationToken cancellationToken)
     {
+        if (device.Steady.Mode == "off") return;
+        if (device.Steady.Behavior == "brief")
+        {
+            await PreviewSteadyAsync(player, device.Steady.DisplaySeconds, cancellationToken, withChangeFlash: device.Steady.FlashOnChange);
+            return;
+        }
         if (device.Steady.Mode == "sectors") { await ShowSectorsAsync(player, cancellationToken); return; }
         var steady = device.Steady.Show(player);
         if (steady is not { } colour) return;
         var (color, brightness) = colour;
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
-        await WithGateAsync(slot, cancellationToken, async () =>
+        var flash = 0;
+        var sent = 0;
+        var loss = 0;
+        var ended = DateTime.UtcNow;
+        var effect = device.Steady.FlashEffect;
+        try
         {
-            if (device.Steady.Mode == "off") return;
-            await SaveAsync(slot, cancellationToken);
-            slot.MatchActive = true;
-            slot.Steady = steady;
-            // A flash on screen must not be cut short: the colour is remembered and sent when the flash ends.
-            if (slot.FlashRunning) return;
-            await SendLightsAsync(Solid(color, "solid", brightness), () => TakeOver(slot), cancellationToken);
-        });
+            await WithGateAsync(slot, cancellationToken, async () =>
+            {
+                if (device.Steady.Mode == "off" || device.Steady.Behavior == "brief") return;
+                await SaveAsync(slot, cancellationToken);
+                var changed = slot.Steady != steady;
+                slot.MatchActive = true;
+                slot.Steady = steady;
+                // A flash on screen must not be cut short: the colour is remembered and sent when the flash ends.
+                if (slot.FlashRunning) return;
+                if (device.Steady.FlashOnChange && changed)
+                {
+                    loss = transport is WledConnection connection ? connection.ConnectionLossGeneration : 0;
+                    void Claim()
+                    {
+                        slot.FlashRunning = true;
+                        slot.TempRestoreSent = null;
+                        flash = ++slot.Flash;
+                        sent = ++slot.Sent;
+                    }
+                    try { await SendLightsAsync(Solid(color, effect, brightness), Claim, cancellationToken); }
+                    finally { ended = DateTime.UtcNow; }
+                }
+                else await SendLightsAsync(Solid(color, "solid", brightness), () => TakeOver(slot), cancellationToken);
+            });
+        }
+        finally
+        {
+            if (flash > 0)
+                _ = Task.Run(() => AfterFlashAsync(slot, ended, device.Steady.FlashSeconds, (color, effect, brightness), flash, sent, loss));
+        }
     }
 
     /// <summary>The steady light begins with the Match and saves the lights as they are for its end. A flash that is
@@ -141,7 +174,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     /// until the save could be read, which happens again with the next Player state.</summary>
     async Task StartMatchAsync(CancellationToken cancellationToken)
     {
-        if (device.Steady.Mode == "off") return;
+        if (device.Steady.Mode == "off" || device.Steady.Behavior == "brief") return;
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
         await WithGateAsync(slot, cancellationToken, async () =>
         {
@@ -164,16 +197,55 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     /// the flash ends. A state that changes the sectors rebuilds the layout without saving again.</summary>
     async Task ShowSectorsAsync(PlayerState player, CancellationToken cancellationToken)
     {
-        var slot = Controllers.GetOrAdd(slotKey, _ => new());
-        await WithGateAsync(slot, cancellationToken, async () =>
+        if (device.Steady.Behavior == "brief")
         {
-            await SaveFullAsync(slot, cancellationToken);
-            slot.MatchActive = true;
-            slot.Player = player;
-            slot.Settings = device.Steady;
-            await EnsureLayoutAsync(slot, cancellationToken);
-            await SendSteadyAsync(slot, cancellationToken);
-        });
+            await PreviewSteadySectorsAsync(player, device.Steady.DisplaySeconds, cancellationToken, withChangeFlash: device.Steady.FlashOnChange);
+            return;
+        }
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
+        var flash = -1;
+        var ended = DateTime.UtcNow;
+        try
+        {
+            await WithGateAsync(slot, cancellationToken, async () =>
+            {
+                var previousPlayer = slot.Player;
+                await SaveFullAsync(slot, cancellationToken);
+                slot.MatchActive = true;
+                slot.Player = player;
+                slot.Settings = device.Steady;
+                await EnsureLayoutAsync(slot, cancellationToken);
+                if (device.Steady.FlashOnChange)
+                {
+                    var changed = slot.LayoutSegs
+                        .Where(s => !Holds(slot, s.Id.ToString()) && s.Sector is not null)
+                        .Select(s => (s.Id, Next: device.Steady.ShowSector(s.Sector!, player), Prev: previousPlayer is { } p ? device.Steady.ShowSector(s.Sector!, p) : null))
+                        .Where(x => x.Next is not null && x.Next != x.Prev)
+                        .ToList();
+                    if (changed.Count > 0)
+                    {
+                        flash = ++slot.Flash;
+                        slot.Claims.Claim($"s{flash}", changed.Select(c => c.Id.ToString()));
+                        try
+                        {
+                            foreach (var (id, next, _) in changed)
+                            {
+                                var seg = SegmentFlash(id, next!.Value.Color, device.Steady.FlashEffect);
+                                seg["bri"] = next.Value.Brightness;
+                                await transport.SendAsync(WithSeg(seg), cancellationToken);
+                            }
+                        }
+                        finally { ended = DateTime.UtcNow; }
+                    }
+                }
+                await SendSteadyAsync(slot, cancellationToken);
+            });
+        }
+        finally
+        {
+            if (flash >= 0)
+                _ = AfterSectorFlashAsync(slot, ended, device.Steady.FlashSeconds, $"s{flash}", temp: false);
+        }
     }
 
     /// <summary>Saves the whole state before the Match for the sector layout, once; a save that failed is read again
@@ -318,7 +390,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     internal Task ReplacedAsync(IReadOnlyList<IEventSink> successors)
     {
         var keeps = successors.OfType<WledSink>()
-            .Where(s => s.slotKey.Equals(slotKey, StringComparison.OrdinalIgnoreCase) && s.Device.Steady.Mode != "off").ToList();
+            .Where(s => s.slotKey.Equals(slotKey, StringComparison.OrdinalIgnoreCase) && s.Device.Steady.Mode != "off" && s.Device.Steady.Behavior == "continuous").ToList();
         if (keeps.Count == 0) return RestoreAsync(CancellationToken.None);
         // A mode change away from or to the sectors rebuilds the way the light shows: the sector layout goes back to
         // what it was before the Match first, so the new mode starts from the lights of before.
@@ -334,11 +406,18 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     }
 
     /// <summary>Asks the controller for its name and version; throws when it cannot be reached.
-    /// <paramref name="onAnswer"/> runs once its answer is read, before the name and version in it are evaluated.</summary>
-    public static async Task<string> TestAsync(HttpClient http, string host, CancellationToken cancellationToken, Action? onAnswer = null)
+    /// <paramref name="onAnswer"/> runs once its answer is read, before the name and version in it are evaluated.
+    /// <paramref name="onLeds"/> receives the positive <c>leds.count</c> and <c>leds.maxseg</c> values if present.</summary>
+    public static async Task<string> TestAsync(HttpClient http, string host, CancellationToken cancellationToken, Action? onAnswer = null, Action<int?, int?>? onLeds = null)
     {
         var info = await new WledHttpClient(http, host).ReadInfoAsync(cancellationToken);
         onAnswer?.Invoke();
+        if (onLeds is not null && info?["leds"] is JsonObject leds)
+        {
+            int? count = leds["count"] is JsonValue cv && cv.TryGetValue<int>(out var c) && c > 0 ? c : null;
+            int? maxSeg = leds["maxseg"] is JsonValue mv && mv.TryGetValue<int>(out var m) && m > 0 ? m : null;
+            onLeds(count, maxSeg);
+        }
         return $"{(string?)info?["name"] ?? "WLED"} {(string?)info?["ver"]}".Trim();
     }
 
@@ -365,7 +444,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
         return WithGateAsync(slot, cancellationToken, async () =>
         {
-            if (slot.MatchActive && device.Steady.Mode != "off") return; // a preset, a colour, on or off would end the Match light for good
+            if (slot.MatchActive && device.Steady.Mode != "off" && device.Steady.Behavior == "continuous") return; // a preset, a colour, on or off would end the Match light for good
             await SendLightsAsync(state, () => TakeOver(slot), cancellationToken).ConfigureAwait(false);
         });
     }
@@ -416,15 +495,23 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     static bool IsRestoreValid(ControllerState slot, int flash, int sent) => flash == slot.Flash && slot.Sent == sent;
 
     /// <summary>Previews the steady light for <paramref name="player"/> for <paramref name="durationSeconds"/>,
-    /// restoring the previous lights (or live Match steady light) afterwards.</summary>
-    internal Task PreviewSteadyAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken)
+    /// restoring the previous lights (or live Match steady light) afterwards. When <paramref name="withChangeFlash"/>
+    /// is true, flashes briefly with <see cref="SteadyLightSettings.FlashEffect"/> before settling to solid for the
+    /// remainder of <paramref name="durationSeconds"/>.</summary>
+    internal Task PreviewSteadyAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false)
     {
         if (device.Steady.Mode == "off")
             throw new InvalidDataException("Steady light is turned off for this WLED device.");
         if (device.Steady.Mode == "sectors")
-            return PreviewSteadySectorsAsync(player, durationSeconds, cancellationToken);
+            return PreviewSteadySectorsAsync(player, durationSeconds, cancellationToken, withChangeFlash);
         var shown = device.Steady.Show(player);
         if (shown is not { } colour) return Task.CompletedTask;
+        if (withChangeFlash && device.Steady.FlashSeconds > 0)
+        {
+            var flashSec = Math.Min(device.Steady.FlashSeconds, durationSeconds);
+            var solidSec = Math.Max(0, durationSeconds - flashSec);
+            return FlashSolidAsync(colour.Color, device.Steady.FlashEffect, colour.Brightness, flashSec, cancellationToken, solidSec);
+        }
         return FlashSolidAsync(colour.Color, "solid", colour.Brightness, durationSeconds, cancellationToken);
     }
 
@@ -434,7 +521,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
         await FlashSolidAsync(rule.Color, rule.Effect, 255, rule.DurationSeconds, cancellationToken).ConfigureAwait(false);
     }
 
-    async Task FlashSolidAsync(string color, string effect, int brightness, double durationSeconds, CancellationToken cancellationToken)
+    async Task FlashSolidAsync(string color, string effect, int brightness, double durationSeconds, CancellationToken cancellationToken, double solidTailSeconds = 0)
     {
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
         var flash = 0; // stays 0 when the flash did not become the one to restore
@@ -471,16 +558,20 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
                 finally { ended = DateTime.UtcNow; }
             }).ConfigureAwait(false);
         }
-        finally { if (flash > 0) _ = Task.Run(() => AfterFlashAsync(slot, ended, durationSeconds, expected, flash, sent, loss)); }
+        finally { if (flash > 0) _ = Task.Run(() => AfterFlashAsync(slot, ended, durationSeconds, expected, flash, sent, loss, solidTailSeconds)); }
     }
 
-    async Task PreviewSteadySectorsAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken)
+    async Task PreviewSteadySectorsAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false)
     {
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
         var flash = -1;
         var temp = false;
         var owner = "";
         var ended = DateTime.UtcNow;
+        var flashSec = withChangeFlash && device.Steady.FlashSeconds > 0 ? Math.Min(device.Steady.FlashSeconds, durationSeconds) : 0;
+        var solidSec = Math.Max(0, durationSeconds - flashSec);
+        var phase1Effect = flashSec > 0 ? device.Steady.FlashEffect : "solid";
+        var solidTail = new List<(int Id, string Color, int Brightness)>();
         try
         {
             await WithGateAsync(slot, cancellationToken, async () =>
@@ -498,9 +589,14 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
                         foreach (var (id, sector) in slot.LayoutSegs)
                         {
                             var shown = sector is null ? null : device.Steady.ShowSector(sector, player);
-                            await transport.SendAsync(WithSeg(shown is { } colour
-                                ? SegmentColour(id, colour.Color, colour.Brightness)
-                                : SegmentColour(id, "#000000", 255)), cancellationToken);
+                            if (shown is { } colour)
+                            {
+                                var seg = SegmentFlash(id, colour.Color, phase1Effect);
+                                seg["bri"] = colour.Brightness;
+                                if (flashSec > 0 && solidSec > 0) solidTail.Add((id, colour.Color, colour.Brightness));
+                                await transport.SendAsync(WithSeg(seg), cancellationToken);
+                            }
+                            else await transport.SendAsync(WithSeg(SegmentColour(id, "#000000", 255)), cancellationToken);
                         }
                     }
                     finally { ended = DateTime.UtcNow; }
@@ -559,6 +655,8 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
                                 var c = Convert.FromHexString(colour.Color.TrimStart('#'));
                                 seg["col"] = new JsonArray(new JsonArray(c[0], c[1], c[2]));
                                 seg["bri"] = colour.Brightness;
+                                if (flashSec > 0) seg["fx"] = EffectIds.GetValueOrDefault(phase1Effect);
+                                if (flashSec > 0 && solidSec > 0) solidTail.Add((id, colour.Color, colour.Brightness));
                             }
                             segs.Add(seg);
                             slot.TempSegs[id] = (owner, start, stop);
@@ -574,7 +672,12 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
                 }
             });
         }
-        finally { if (flash >= 0 || temp) _ = AfterSectorFlashAsync(slot, ended, durationSeconds, temp ? owner : $"s{flash}", temp); }
+        finally
+        {
+            if (flash >= 0 || temp)
+                _ = AfterSectorFlashAsync(slot, ended, flashSec > 0 ? flashSec : durationSeconds, temp ? owner : $"s{flash}", temp,
+                    flashSec > 0 ? solidSec : 0, flashSec > 0 && solidSec > 0 ? solidTail : null);
+        }
     }
 
     /// <summary>A flash in the sectors mode: with a target on that sector's segment alone, without one on every segment
@@ -689,10 +792,41 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     /// <summary>When a sector flash is over: the temporary segments it still holds are removed, and in a Match the
     /// segments the flash still holds (a newer event took none of them over and the Match did not end) go back to the
     /// colour that is valid by now — dark when their sector shows nothing or no Player state is known yet.</summary>
-    async Task AfterSectorFlashAsync(ControllerState slot, DateTime ended, double seconds, string owner, bool temp)
+    async Task AfterSectorFlashAsync(ControllerState slot, DateTime ended, double seconds, string owner, bool temp,
+        double solidTailSeconds = 0, List<(int Id, string Color, int Brightness)>? solidTail = null)
     {
         var remaining = ended.AddSeconds(seconds) - DateTime.UtcNow;
         if (remaining > TimeSpan.Zero) await Task.Delay(remaining);
+        if (solidTailSeconds > 0 && solidTail is { Count: > 0 })
+        {
+            var settled = DateTime.UtcNow;
+            var keepWaiting = false;
+            await WithGateAsync(slot, CancellationToken.None, async () =>
+            {
+                try
+                {
+                    if (temp)
+                    {
+                        var ids = slot.TempSegs.Where(p => p.Value.Owner == owner).Select(p => p.Key).ToHashSet();
+                        if (ids.Count == 0) return;
+                        foreach (var (id, color, bri) in solidTail.Where(t => ids.Contains(t.Id)))
+                            await transport.SendAsync(WithSeg(SegmentColour(id, color, bri)), CancellationToken.None);
+                        keepWaiting = true;
+                    }
+                    else if (slot.MatchActive && slot.Claims.Has(owner))
+                    {
+                        foreach (var (id, color, bri) in solidTail)
+                            await transport.SendAsync(WithSeg(SegmentColour(id, color, bri)), CancellationToken.None);
+                        keepWaiting = true;
+                    }
+                }
+                catch (Exception e) { later?.Invoke(this, e); }
+                finally { settled = DateTime.UtcNow; }
+            });
+            if (!keepWaiting) return;
+            var tailRemaining = settled.AddSeconds(solidTailSeconds) - DateTime.UtcNow;
+            if (tailRemaining > TimeSpan.Zero) await Task.Delay(tailRemaining);
+        }
         await WithGateAsync(slot, CancellationToken.None, async () =>
         {
             try
@@ -743,11 +877,31 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     /// record of the lights from before the Match becomes that record either way, so a failed send does not lose it and
     /// the end of the Match or the switch-off can still bring the lights back once the controller answers again. When
     /// the connection was lost since the flash, the lights only come back through <see cref="RetryRestoreAsync"/>.</summary>
-    async Task AfterFlashAsync(ControllerState slot, DateTime ended, double durationSeconds, (string Color, string Effect, int Brightness) expected, int flash, int sent, int loss)
+    async Task AfterFlashAsync(ControllerState slot, DateTime ended, double durationSeconds, (string Color, string Effect, int Brightness) expected, int flash, int sent, int loss, double solidTailSeconds = 0)
     {
         var remaining = ended.AddSeconds(durationSeconds) - DateTime.UtcNow;
         if (remaining > TimeSpan.Zero) await Task.Delay(remaining).ConfigureAwait(false);
         var kept = transport as WledConnection;
+        if (solidTailSeconds > 0)
+        {
+            var settled = DateTime.UtcNow;
+            var keepWaiting = false;
+            await WithGateAsync(slot, CancellationToken.None, async () =>
+            {
+                if (!IsRestoreValid(slot, flash, sent)) return;
+                try
+                {
+                    await transport.SendAsync(Solid(expected.Color, "solid", expected.Brightness), CancellationToken.None).ConfigureAwait(false);
+                    expected = (expected.Color, "solid", expected.Brightness);
+                    keepWaiting = true;
+                }
+                catch (Exception e) { later?.Invoke(this, e); }
+                finally { settled = DateTime.UtcNow; }
+            }).ConfigureAwait(false);
+            if (!keepWaiting) return;
+            var tailRemaining = settled.AddSeconds(solidTailSeconds) - DateTime.UtcNow;
+            if (tailRemaining > TimeSpan.Zero) await Task.Delay(tailRemaining).ConfigureAwait(false);
+        }
         // The connection was lost since the flash (also a WebSocket drop with direct HTTP fallback): check that the
         // device still shows this flash instead of restoring blindly. The check does not wait for a command that runs.
         bool Lost() => kept is not null && kept.ConnectionLossGeneration != loss && kept.State != WledConnectionState.Disconnected;

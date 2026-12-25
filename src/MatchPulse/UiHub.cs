@@ -39,6 +39,7 @@ public sealed class UiHub : IEventSink
     readonly Dictionary<string, string> _wledHosts = []; // WLED device id -> last normalized address
     readonly Dictionary<string, string> _wledDeviceHosts = []; // WLED device id -> last normalized host (even while disabled)
     readonly Dictionary<string, (string Address, string? Protocol)> _wledTestProtocols = []; // WLED device id -> last test protocol for its address
+    readonly Dictionary<string, (string Address, int? LedCount, int? MaxSegments)> _wledDeviceLeds = []; // WLED device id -> last LED limits for its address
     long _nextWledTestSeq; // guarded by _lock
     readonly Dictionary<string, long> _wledTestSeq = []; // WLED device id -> latest started/invalidated test sequence, guarded by _lock
     readonly Lock _wledSendLock = new(); // serializes wledConnection builds and sends; lock order is always _wledSendLock -> _lock
@@ -111,6 +112,7 @@ public sealed class UiHub : IEventSink
                 _wled.StateChanged -= OnWledStateChanged;
                 _wled.ContactChanged -= OnWledContactChanged;
                 _wled.MetadataChanged -= OnWledMetadataChanged;
+                _wled.InfoChanged -= OnWledInfoChanged;
                 _wled.Configured -= OnWledConfigured;
             }
             ClearWledThrottles();
@@ -120,6 +122,7 @@ public sealed class UiHub : IEventSink
                 value.StateChanged += OnWledStateChanged;
                 value.ContactChanged += OnWledContactChanged;
                 value.MetadataChanged += OnWledMetadataChanged;
+                value.InfoChanged += OnWledInfoChanged;
                 value.Configured += OnWledConfigured;
                 OnWledConfigured();
             }
@@ -639,15 +642,17 @@ public sealed class UiHub : IEventSink
                 seq = ++_nextWledTestSeq;
                 _wledTestSeq[device.Id] = seq;
             }
+            int? ledCount = null, maxSegments = null;
             try
             {
                 // Any answer is a contact, also one whose name or version cannot be used and fails the test.
                 var name = await WledSink.TestAsync(PluginHttp, device.Host, CancellationToken.None,
-                    () => RecordWledContactIfCurrent(device.Id, testedAddress, seq, device.Host));
+                    () => RecordWledContactIfCurrent(device.Id, testedAddress, seq, device.Host),
+                    (c, m) => { ledCount = c; maxSegments = m; });
                 if (!IsWledTestCurrent(device.Id, testedAddress, seq)) continue;
                 var protocol = await ProbeWledProtocolAsync(device.Id, testedAddress, seq, device.Host);
                 var protocolLabel = protocol == "websocket" ? "WebSocket" : "HTTP";
-                CommitWledTestResult(device.Id, testedAddress, seq, protocol, null, LogLevel.Information, $"WLED {name} reached at {device.Host} ({protocolLabel})");
+                CommitWledTestResult(device.Id, testedAddress, seq, protocol, null, LogLevel.Information, $"WLED {name} reached at {device.Host} ({protocolLabel})", ledCount, maxSegments);
             }
             catch (Exception e)
             {
@@ -689,7 +694,7 @@ public sealed class UiHub : IEventSink
         return true;
     }
 
-    void CommitWledTestResult(string deviceId, string testedAddress, long seq, string? protocol, Exception? error, LogLevel logLevel, string logMessage)
+    void CommitWledTestResult(string deviceId, string testedAddress, long seq, string? protocol, Exception? error, LogLevel logLevel, string logMessage, int? ledCount = null, int? maxSegments = null)
     {
         bool newFailure;
         lock (_wledSendLock)
@@ -707,6 +712,14 @@ public sealed class UiHub : IEventSink
                 if (!TryGetCurrentWledTestDeviceLocked(deviceId, testedAddress, seq, out var current)) return;
                 if (protocol is null) _wledTestProtocols.Remove(deviceId);
                 else _wledTestProtocols[deviceId] = (testedAddress, protocol);
+                if (error is null && (ledCount is not null || maxSegments is not null))
+                {
+                    var prev = _wledDeviceLeds.TryGetValue(deviceId, out var existing)
+                        && string.Equals(existing.Address, testedAddress, StringComparison.OrdinalIgnoreCase)
+                        ? existing
+                        : (Address: testedAddress, LedCount: (int?)null, MaxSegments: (int?)null);
+                    _wledDeviceLeds[deviceId] = (testedAddress, ledCount ?? prev.LedCount, maxSegments ?? prev.MaxSegments);
+                }
                 RecordPluginResultLocked("wled", error, deviceId, out newFailure, out pluginState, out statusDevices);
                 wledPayload = new JsonObject
                 {
@@ -741,6 +754,9 @@ public sealed class UiHub : IEventSink
 
     void OnWledMetadataChanged(WledConnection connection, WledMetadata metadata) =>
         SendWledConnectionFor(connection, resetThrottle: true);
+
+    void OnWledInfoChanged(WledConnection connection) =>
+        SendWledConnectionFor(connection, resetThrottle: false);
 
     void OnWledConfigured()
     {
@@ -928,6 +944,7 @@ public sealed class UiHub : IEventSink
         var ids = settings.Devices.Select(d => d.Id).ToHashSet();
         foreach (var oldId in _wledDeviceHosts.Keys.Where(id => !ids.Contains(id)).ToList()) _wledDeviceHosts.Remove(oldId);
         foreach (var oldId in _wledTestProtocols.Keys.Where(id => !ids.Contains(id)).ToList()) _wledTestProtocols.Remove(oldId);
+        foreach (var oldId in _wledDeviceLeds.Keys.Where(id => !ids.Contains(id)).ToList()) _wledDeviceLeds.Remove(oldId);
         foreach (var oldId in _wledTestSeq.Keys.Where(id => !ids.Contains(id)).ToList()) _wledTestSeq.Remove(oldId);
 
         foreach (var device in settings.Devices)
@@ -937,11 +954,15 @@ public sealed class UiHub : IEventSink
             var hostChanged = hadHost && !string.Equals(prevHost, normalized, StringComparison.OrdinalIgnoreCase);
             var protocolHostMismatch = _wledTestProtocols.TryGetValue(device.Id, out var stored)
                 && !string.Equals(stored.Address, normalized, StringComparison.OrdinalIgnoreCase);
+            var ledsHostMismatch = _wledDeviceLeds.TryGetValue(device.Id, out var storedLeds)
+                && !string.Equals(storedLeds.Address, normalized, StringComparison.OrdinalIgnoreCase);
             if (hostChanged || protocolHostMismatch)
             {
                 _wledTestProtocols.Remove(device.Id);
                 _wledTestSeq[device.Id] = ++_nextWledTestSeq;
             }
+            if (hostChanged || ledsHostMismatch)
+                _wledDeviceLeds.Remove(device.Id);
             _wledDeviceHosts[device.Id] = normalized;
         }
     }
@@ -986,15 +1007,26 @@ public sealed class UiHub : IEventSink
     {
         var conn = settings.Enabled && device.Host.Trim() != "" ? _wled?.For(device.Host) : null;
         var (connectionName, protocol) = MapWledState(conn?.State);
+        string? storedTestProtocol;
+        int? storedLedCount = null, storedMaxSegments = null;
+        lock (_lock)
+        {
+            storedTestProtocol = GetStoredWledTestProtocolLocked(device);
+            if (_wledDeviceLeds.TryGetValue(device.Id, out var ledsEntry)
+                && string.Equals(ledsEntry.Address, NormalizeWledHost(device.Host), StringComparison.OrdinalIgnoreCase))
+            {
+                storedLedCount = ledsEntry.LedCount;
+                storedMaxSegments = ledsEntry.MaxSegments;
+            }
+        }
         var obj = new JsonObject
         {
             ["connection"] = connectionName,
             ["protocol"] = protocol,
             ["lastContactAt"] = conn?.LastContactAt,
+            ["ledCount"] = conn?.LedCount ?? storedLedCount,
+            ["maxSegments"] = conn?.MaxSegments ?? storedMaxSegments,
         };
-
-        string? storedTestProtocol;
-        lock (_lock) storedTestProtocol = GetStoredWledTestProtocolLocked(device);
 
         var presets = settings.Enabled && device.Host.Trim() != "" ? _wled?.MetadataFor(device.Host)?.Presets : null;
         if (includeAllFields)
@@ -1281,7 +1313,10 @@ public sealed class UiHub : IEventSink
                 var sink = connection is not null
                     ? new WledSink(connection, connection.BaseUrl, device, OnLater, PluginHttp)
                     : new WledSink(PluginHttp, device, OnLater);
-                await sink.PreviewSteadyAsync(state, SteadyPreviewDuration.TotalSeconds, CancellationToken.None);
+                var duration = device.Steady.Behavior == "brief" && SteadyPreviewDuration == TimeSpan.FromSeconds(3)
+                    ? device.Steady.DisplaySeconds
+                    : SteadyPreviewDuration.TotalSeconds;
+                await sink.PreviewSteadyAsync(state, duration, CancellationToken.None, withChangeFlash: device.Steady.FlashOnChange);
             }
             else if (plugin == "hue" && config.Hue.Bridges.FirstOrDefault(b => b.Id == deviceId) is { } bridge)
             {
@@ -1291,8 +1326,11 @@ public sealed class UiHub : IEventSink
                     throw new HueException(1, "Not paired yet: press the link button on the bridge, then Pair.");
                 if (bridge.Steady.Mode == "off")
                     throw new InvalidDataException("Steady light is turned off for this Hue Bridge.");
+                var duration = bridge.Steady.Behavior == "brief" && SteadyPreviewDuration == TimeSpan.FromSeconds(3)
+                    ? bridge.Steady.DisplaySeconds
+                    : SteadyPreviewDuration.TotalSeconds;
                 await new HueSink(PluginHttp, bridge, (_, e) => PluginResult("hue", e, bridge.Id))
-                    .PreviewSteadyAsync(state, SteadyPreviewDuration.TotalSeconds, CancellationToken.None);
+                    .PreviewSteadyAsync(state, duration, CancellationToken.None, withChangeFlash: bridge.Steady.FlashOnChange);
             }
             else
             {
@@ -1496,6 +1534,11 @@ public sealed class UiHub : IEventSink
     static JsonObject Steady(SteadyLightSettings s) => new()
     {
         ["mode"] = s.Mode,
+        ["behavior"] = s.Behavior,
+        ["displaySeconds"] = s.DisplaySeconds,
+        ["flashOnChange"] = s.FlashOnChange,
+        ["flashEffect"] = s.FlashEffect,
+        ["flashSeconds"] = s.FlashSeconds,
         ["spectrum"] = new JsonArray([.. s.Spectrum.Select(c => (JsonNode)c)]),
         ["health"] = new JsonArray([.. s.Health.Select(c => (JsonNode)c)]),
         ["plateColor"] = s.PlateColor,
@@ -1521,6 +1564,11 @@ public sealed class UiHub : IEventSink
         return new SteadyLightSettings
         {
             Mode = (string?)p["mode"] ?? "off",
+            Behavior = (string?)p["behavior"] ?? defaults.Behavior,
+            DisplaySeconds = (double?)p["displaySeconds"] ?? defaults.DisplaySeconds,
+            FlashOnChange = (bool?)p["flashOnChange"] ?? defaults.FlashOnChange,
+            FlashEffect = (string?)p["flashEffect"] ?? defaults.FlashEffect,
+            FlashSeconds = (double?)p["flashSeconds"] ?? defaults.FlashSeconds,
             Spectrum = Colours(p["spectrum"], defaults.Spectrum),
             Health = Colours(p["health"], defaults.Health),
             PlateColor = plate == "" ? defaults.PlateColor : plate.ToUpperInvariant(),

@@ -859,6 +859,37 @@ public sealed class WledConnectionTests
         await IsContact(() => Assert.ThrowsAsync<HttpRequestException>(() => connection.ReadInfoAsync(default)));
     }
 
+    [Fact]
+    public async Task Connection_learns_LedCount_and_MaxSegments_from_ws_info_and_http_probe()
+    {
+        using var wsFake = new FakeWled
+        {
+            InitialWsText = """{"state":{"on":true,"bri":100,"seg":[{"id":0,"col":[[255,0,0]],"fx":0,"sx":128,"pal":0}]},"info":{"leds":{"count":332,"maxseg":16}}}""",
+        };
+        using var http = new HttpClient();
+        var wsInfoEvents = 0;
+        await using (var conn = new WledConnection(http, wsFake.Host, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, Fast()))
+        {
+            conn.InfoChanged += () => Interlocked.Increment(ref wsInfoEvents);
+            await WledTestHelpers.Until(() => conn.State == WledConnectionState.ConnectedWebSocket && conn.LedCount == 332);
+            Assert.Equal(332, conn.LedCount);
+            Assert.Equal(16, conn.MaxSegments);
+            Assert.True(wsInfoEvents >= 1);
+        }
+
+        using var httpFake = new FakeWled
+        {
+            WebSocketEnabled = false,
+            InfoJson = """{"name":"HttpStrip","ver":"16.0.1","leds":{"count":144,"maxseg":12}}""",
+        };
+        await using (var conn = new WledConnection(http, httpFake.Host, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, Fast()))
+        {
+            await WledTestHelpers.Until(() => conn.State == WledConnectionState.ConnectedHttp && conn.LedCount == 144);
+            Assert.Equal(144, conn.LedCount);
+            Assert.Equal(12, conn.MaxSegments);
+        }
+    }
+
     /// <summary>Reads until one read is served from the cache (no HTTP read) with the pushed brightness.</summary>
     static Task UntilCacheServes(WledConnection connection, FakeWled fake, int brightness) =>
         WledTestHelpers.UntilCacheServes(connection, fake, brightness);

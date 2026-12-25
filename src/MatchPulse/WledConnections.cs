@@ -32,6 +32,9 @@ public sealed class WledConnections(ILogger log, HttpClient http, WledConnection
     /// <summary>Raised when cached metadata (effects, palettes or presets) of a connection updated.</summary>
     public event Action<WledConnection, WledMetadata>? MetadataChanged;
 
+    /// <summary>Raised when a connection learned or updated its LED count or segment limit.</summary>
+    public event Action<WledConnection>? InfoChanged;
+
     /// <summary>Raised after <see cref="Configure"/> finished updating the connections, outside the lock.</summary>
     public event Action? Configured;
 
@@ -84,6 +87,7 @@ public sealed class WledConnections(ILogger log, HttpClient http, WledConnection
         _metadata[address] = metadata;
         connection.StateChanged += state => StateChanged?.Invoke(connection, state);
         connection.ContactChanged += at => ContactChanged?.Invoke(connection, at);
+        connection.InfoChanged += () => InfoChanged?.Invoke(connection);
         metadata.Changed += () => MetadataChanged?.Invoke(connection, metadata);
         metadata.Start();
     }

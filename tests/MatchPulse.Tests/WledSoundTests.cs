@@ -1301,6 +1301,131 @@ public sealed class WledSoundTests
         Assert.Single(controller.Segments);
     }
 
+    [Fact]
+    public async Task Brief_steady_mode_shows_status_for_configured_duration_and_restores_without_blocking_other_rules()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var device = new WledDevice("d1", "Desk", host, [new WledRule("r1", "kill", "preset", Preset: 5)],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "brief", DisplaySeconds = 0.2 });
+        var sink = new WledSink(new HttpClient(controller), device, (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full"); // #22C55E
+        Assert.Equal(("[34,197,94]", 255, 0), Light(controller.Posted[0]));
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal(Warm, Light(controller.Posted.Last()));
+
+        // Brief mode does not block non-flash rules during a Match.
+        await sink.RunAsync(device.Rules[0], default);
+        Assert.Equal(5, (int)controller.Posted.Last()["ps"]!);
+    }
+
+    [Fact]
+    public async Task Continuous_steady_mode_with_flash_on_change_flashes_then_settles_solid()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var device = new WledDevice("d1", "Desk", host, [],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "continuous", FlashOnChange = true, FlashEffect = "strobe", FlashSeconds = 0.15 });
+        var sink = new WledSink(new HttpClient(controller), device, (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        Assert.Equal(("[34,197,94]", 255, 23), Light(controller.Posted[0])); // strobe fx = 23
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal(("[34,197,94]", 255, 0), Light(controller.Posted.Last())); // settled solid
+    }
+
+    [Fact]
+    public async Task Brief_steady_mode_with_flash_on_change_flashes_then_holds_solid_then_restores()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var device = new WledDevice("d1", "Desk", host, [],
+            new SteadyLightSettings { Mode = "health", Behavior = "brief", DisplaySeconds = 0.35, FlashOnChange = true, FlashEffect = "blink", FlashSeconds = 0.12 });
+        var sink = new WledSink(new HttpClient(controller), device, (_, e) => later.Add(e));
+
+        await Show(sink, 2, "middle"); // #EAB308
+        Assert.Equal(("[234,179,8]", 255, 1), Light(controller.Posted[0])); // blink fx = 1
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.True(controller.Posted.Count >= 3);
+        Assert.Equal(("[234,179,8]", 255, 0), Light(controller.Posted[1])); // phase 2 solid
+        Assert.Equal(Warm, Light(controller.Posted.Last())); // restored
+    }
+
+    [Fact]
+    public async Task Brief_sectors_mode_shows_temporarily_and_restores_original_state()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { On = false };
+        var later = new List<Exception?>();
+        var device = new WledDevice("d1", "Desk", host, [],
+            new SteadyLightSettings
+            {
+                Mode = "sectors", Behavior = "brief", DisplaySeconds = 0.15,
+                Sectors = [new("health", "health", 1, 10), new("p1", "plate1", 15, 20)],
+            });
+        var sink = new WledSink(new HttpClient(controller), device, (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        Assert.False(controller.On); // match_started does not lock strip in brief mode
+
+        await Show(sink, 1, "full");
+        Assert.True(controller.On);
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.False(controller.On);
+        Assert.Single(controller.Segments);
+    }
+
+    [Fact]
+    public async Task Switching_from_continuous_to_brief_during_match_restores_pre_match_lights()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var continuous = new WledSink(new HttpClient(controller), SteadyDevice(host, "spectrum"));
+        await continuous.SendAsync(Match("match_started", "redsec"), default);
+        await Show(continuous, 2, "full");
+        Assert.Equal(("[34,197,94]", 255, 0), Light(controller.Posted.Last()));
+
+        var brief = new WledSink(new HttpClient(controller), new WledDevice("d1", "Desk", host, [],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "brief", DisplaySeconds = 1.0 }));
+        await continuous.ReplacedAsync([brief]);
+        Assert.Equal(Warm, Light(controller.Posted.Last()));
+    }
+
+    [Theory]
+    [InlineData("invalid", 3.0, "blink", 1.0)]
+    [InlineData("brief", 0.2, "blink", 1.0)]
+    [InlineData("brief", 31.0, "blink", 1.0)]
+    [InlineData("continuous", 3.0, "rainbow", 1.0)]
+    [InlineData("continuous", 3.0, "blink", 0.05)]
+    [InlineData("continuous", 3.0, "blink", 11.0)]
+    public void Invalid_steady_behavior_or_flash_settings_are_rejected(string behavior, double displaySec, string flashEffect, double flashSec)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"mp-steady-{Guid.NewGuid():N}.json");
+        try
+        {
+            var cfg = new Config([]) with
+            {
+                Wled = new WledSettings(true, [new WledDevice("d1", "Desk", "wled.lan", [],
+                    new SteadyLightSettings { Mode = "spectrum", Behavior = behavior, DisplaySeconds = displaySec, FlashEffect = flashEffect, FlashSeconds = flashSec })]),
+            };
+            Assert.Throws<InvalidDataException>(() => cfg.Save(path));
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
     /// <summary>A WLED controller: GET /json/state returns a warm white state and GET /json/info its LED count, POSTs
     /// are recorded and carried out on the segments they carry, so the end state can be compared. Reads and writes can
     /// be told to fail, a write can be held back or slowed down, and the address is free, because the steady light of a

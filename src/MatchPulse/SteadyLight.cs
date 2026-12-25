@@ -11,6 +11,13 @@ public sealed record SteadyLightSettings
 {
     public static readonly string[] Modes = ["off", "spectrum", "health", "sectors"];
 
+    /// <summary>How long a status update stays on the lights: for the whole REDSEC Match or briefly on each change.</summary>
+    public static readonly string[] Behaviors = ["continuous", "brief"];
+
+    /// <summary>Flash effects available when <see cref="FlashOnChange"/> is enabled.</summary>
+    public static readonly string[] WledFlashEffects = ["blink", "strobe"];
+    public static readonly string[] HueFlashEffects = ["blink"];
+
     /// <summary>The health levels, in the order <see cref="Spectrum"/> and <see cref="Health"/> list their colours.</summary>
     public static readonly string[] HealthLevels = ["full", "middle", "critical"];
 
@@ -18,6 +25,23 @@ public sealed record SteadyLightSettings
     public static readonly SteadyLightSettings Default = new();
 
     public string Mode { get; init; } = "off";
+
+    /// <summary><c>continuous</c> (default): stays lit for the whole REDSEC Match. <c>brief</c>: shows each state
+    /// change for <see cref="DisplaySeconds"/> and restores the previous lights afterwards.</summary>
+    public string Behavior { get; init; } = "continuous";
+
+    /// <summary>Duration in seconds (0.5–30) used when <see cref="Behavior"/> is <c>brief</c>.</summary>
+    public double DisplaySeconds { get; init; } = 3.0;
+
+    /// <summary>When true, flashes briefly (<see cref="FlashEffect"/> for <see cref="FlashSeconds"/>) whenever the
+    /// status colour changes before settling to solid.</summary>
+    public bool FlashOnChange { get; init; } = false;
+
+    /// <summary>Effect used for <see cref="FlashOnChange"/> (<c>blink</c> or <c>strobe</c> on WLED; <c>blink</c> on Hue).</summary>
+    public string FlashEffect { get; init; } = "blink";
+
+    /// <summary>Duration in seconds (0.1–10) of the brief flash when <see cref="FlashOnChange"/> is enabled.</summary>
+    public double FlashSeconds { get; init; } = 1.0;
 
     /// <summary>Nine colours, one per health level and plate count: full with no plate, full with one, full with two,
     /// then middle and critical. The fewer the plates, the warmer and darker the colour.</summary>
