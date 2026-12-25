@@ -16,9 +16,9 @@ Kein Framework, kein Build-Schritt, keine Netzwerkzugriffe.
 | `js/bridge.js` | Verbindung zum Host über `chrome.webview`, sonst Mock | sich das Nachrichtenformat ändert |
 | `js/app.js` | Zustand, Seiten, Aktionen | Funktionen dazukommen |
 
-Seiten: Übersicht, Ereignisse, Live-Monitor, Ziele, Plugins (OBS-Steuerung, Audio-Steuerung), Einstellungen, Diagnose, Protokoll.
+Seiten: Übersicht, Ereignisse, Live-Monitor, Ziele, Plugins (OBS-Steuerung, MQTT, Home Assistant, WLED, Philips Hue, Sound, Stream-Overlay, Match-Notiz), Einstellungen, Diagnose, Protokoll.
 
-Die Plugin-Seite zeigt OBS in drei Tabs: *REDSEC* und *Multiplayer* (Aufnahme pro Spiel, Outcomes des Spiels mit Priorität und Aktionsauswahl je Medium, Behalten/Löschen-Wahl für abgebrochene Matches, ⚙-Popover je Zeile für das Tastenkürzel) und *Verbindung & Erweitert* (Host, Port, Passwort, Test; einklappbarer Erweitert-Bereich mit Replay-Trigger, Highlight-Video und „Replays nach erfolgreichem Export löschen“; Matrix mit Niederlage und Ganzem Match); Tabs mit Problemen tragen einen Warmpunkt. Bilder kommen von `https://matchpulse.local/diagnostics/…` und `https://matchpulse.local/kills/…` (Ordner `%APPDATA%\MatchPulse`).
+Die Plugin-Seite zeigt OBS in drei Tabs: *Verbindung* (Host, Port, Passwort, Test) sowie *REDSEC* und *Multiplayer* (Aufnahme pro Spiel, Nachlaufzeit nach Sieg, Outcomes-Matrix mit Aktionsauswahl je Medium, Behalten/Löschen-Wahl für abgebrochene Matches, ⚙-Popover je Zeile für das Tastenkürzel und einklappbarer Bereich *Replays & Highlights* mit Replay-Triggern, Highlight-Video und „Replays nach erfolgreichem Export löschen“). Unter den Tabs steht die globale Option „Direkt löschen, ohne Papierkorb“; Tabs mit Problemen tragen einen Warmpunkt. Bilder kommen von `https://matchpulse.local/diagnostics/…` und `https://matchpulse.local/kills/…` (Ordner `%APPDATA%\MatchPulse`).
 
 ## Einbinden in WinForms (WebView2)
 

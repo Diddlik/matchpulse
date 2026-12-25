@@ -18,13 +18,15 @@
     hostProblems: [],
     events: [
       { type: 'kill', matchId: null, sequence: 1, occurredAt: ago(58, 18), data: {} },
-      { type: 'match_started', matchId: A, sequence: 1, occurredAt: ago(47, 20), data: {} },
-      { type: 'kill', matchId: A, sequence: 2, occurredAt: ago(40, 57), data: {} },
-      { type: 'match_ended', matchId: A, sequence: 3, occurredAt: ago(30, 28), data: { result: 'defeat', reason: 'end_screen' } },
-      { type: 'match_started', matchId: B, sequence: 1, occurredAt: ago(13, 28), data: {} },
-      { type: 'kill', matchId: B, sequence: 2, occurredAt: ago(9, 50), data: {} },
-      { type: 'kill', matchId: B, sequence: 3, occurredAt: ago(7, 23), data: {} },
-      { type: 'kill', matchId: B, sequence: 4, occurredAt: ago(1, 35), data: {} }
+      { type: 'match_started', matchId: A, sequence: 1, occurredAt: ago(47, 20), data: { mode: 'RAPID ROYALE – TRIOS', map: 'MIRAK-TAL: FLUSSUFER', game: 'redsec' } },
+      { type: 'kill', matchId: A, sequence: 2, occurredAt: ago(40, 57), data: { kills: '1' } },
+      { type: 'match_ended', matchId: A, sequence: 3, occurredAt: ago(30, 28), data: { result: 'defeat', reason: 'end_screen', kills: '1', game: 'redsec' } },
+      { type: 'match_started', matchId: B, sequence: 1, occurredAt: ago(13, 28), data: { mode: 'RAPID ROYALE – TRIOS', map: 'MIRAK-TAL: FLUSSUFER', game: 'redsec' } },
+      { type: 'kill', matchId: B, sequence: 2, occurredAt: ago(9, 50), data: { kills: '1' } },
+      { type: 'plates_one', matchId: B, sequence: 3, occurredAt: ago(8, 12), data: { plates: '1' } },
+      { type: 'kill', matchId: B, sequence: 4, occurredAt: ago(7, 23), data: { kills: '2' } },
+      { type: 'knockdown', matchId: B, sequence: 5, occurredAt: ago(1, 35), data: {} },
+      { type: 'kill', matchId: B, sequence: 6, occurredAt: ago(1, 35), data: { kills: '3' } }
     ],
     sinks: [
       { id: 's1', kind: 'webhook', target: 'http://localhost:8080/matchpulse', lastSuccessAt: ago(1, 35), lastFailureAt: null, lastError: null },
@@ -33,7 +35,7 @@
     ],
     plugins: [
       { id: 'obs', enabled: true, status: 'connected',
-        config: { host: 'localhost', port: 4455, password: 'matchpulse', highlightReel: false, clipSeconds: 10, reelFolder: '', deleteReplaysAfterExport: false, deletePermanently: false,
+        config: { host: 'localhost', port: 4455, password: 'matchpulse', highlightReel: true, clipSeconds: 10, reelFolder: 'Highlights/{date}', deleteReplaysAfterExport: false, deletePermanently: false,
           recordMatches: true, recordGames: 'both', killThreshold: 5, killThresholdRedsec: 5, killThresholdMultiplayer: 8, victorySeconds: 15, victorySecondsRedsec: 15, victorySecondsMultiplayer: 15,
           modeOutcomes: [
             { condition: 'victory', game: 'redsec', recording: { action: 'move', folder: 'Victory' } },
@@ -69,10 +71,10 @@
       { id: 'hue', enabled: true, status: 'connected', lastError: null, config: {}, rules: [],
         devices: [
           { id: 'h1', name: 'Hue Bridge', host: '192.168.1.60', paired: true, status: 'connected', lastError: null,
-            rooms: [{ id: '0', name: '*' }, { id: '1', name: 'Arbeitszimmer' }, { id: '2', name: 'Wohnzimmer' }],
-            lights: [{ id: '1', name: 'Schreibtisch links' }, { id: '2', name: 'Schreibtisch rechts' }, { id: '3', name: 'Stehlampe' }, { id: '4', name: 'Deckenlampe' }],
+            rooms: [{ id: '0', name: '*' }, { id: '1', name: 'Office' }, { id: '2', name: 'Living room' }],
+            lights: [{ id: '1', name: 'Desk left' }, { id: '2', name: 'Desk right' }, { id: '3', name: 'Floor lamp' }, { id: '4', name: 'Ceiling light' }],
             steady: steady({ mode: 'spectrum' }), steadyGroup: '1',
-            scenes: [{ id: 'abc', name: 'Arbeitszimmer · Konzentrieren' }, { id: 'def', name: 'Wohnzimmer · Entspannen' }],
+            scenes: [{ id: 'abc', name: 'Office · Concentrate' }, { id: 'def', name: 'Living room · Relax' }],
             rules: [ { id: 'h1r', event: 'kill', action: 'flash', group: '1', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, scene: '', target: '' },
                      { id: 'h2r', event: 'match_ended', action: 'scene', group: '0', color: '#FF0000', effect: 'solid', durationSeconds: 1.5, scene: 'abc', target: '' } ] } ] },
       { id: 'sound', enabled: true, status: 'ready', lastError: null, config: {},
@@ -85,6 +87,7 @@
     settings: {
       gameLanguage: 'de', uiLanguage: 'de', theme: 'system', killMarkerColor: '#FF3030',
       checksPerSecond: 10, captureSource: 'windows', autoSwitchToObsCamera: false, matchEndWithoutHudSeconds: 120, active: true, toggleHotkey: 'Ctrl+Alt+M', diagnosticMode: true, notifyOnProblems: true, liveMonitor: false,
+      checkForUpdates: true, autoInstallUpdates: false,
       matchNames: ['RAPID ROYALE – TRIOS', 'MIRAK-TAL: FLUSSUFER']
     },
     // Kill-Highlights für den Live-Monitor. imageUrl = null zeigt den Platzhalter.

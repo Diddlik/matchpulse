@@ -28,10 +28,12 @@ MatchPulse runs quietly in the tray while you play. It watches the game on scree
 - **OBS plugin**: start and stop recording, save the replay buffer, chapter markers, scenes, texts, overlays, streaming
 - **Match recording**: set separate outcomes for REDSEC and multiplayer. Each outcome keeps, moves or deletes the recording, replays and highlight video, or hands the recording to OBS with a shortcut
 - **Highlight video** of every match, cut from the saved replays, and a **stream overlay** (match timer, kill counter, kill animation) as an OBS browser source
+- **Match Note**: a click-through floating card on a second monitor showing mode, map, kills, live duration and the match result
 - **MQTT** and **Home Assistant** (auto-discovered device with sensors and triggers), Node-RED and other automation tools
-- **WLED** and **Philips Hue lights** that flash on a kill, and **sounds** for every event
+- **WLED** and **Philips Hue lights** with flashes, presets, scenes and a steady light for your health and armour plates, plus **sounds** for every event
 - **Webhooks and scripts** for anything else
 - **Live monitor**: a picture of every kill, also in a window of its own for a second screen
+- **OBS Virtual Camera** as an alternative capture source, with optional automatic fallback
 - **Auto-update**, German and English, light and dark
 
 ## How it works
@@ -54,9 +56,11 @@ The hit marker X appears on every hit that downs or kills, and the game shows th
 
 | Events with their JSON | Targets: webhooks and scripts |
 |---|---|
-| <img src="docs/images/screen-events.png" alt="Events page: list of kills and match events with the selected event's JSON"> | <img src="docs/images/screen-sinks.png" alt="Targets page: webhooks and scripts with their last success, last failure and a test button"> |
-| **OBS plugin rules** | **Settings** |
-| <img src="docs/images/screen-plugins.png" alt="Plugins page: OBS control in tabs (Connection, Recording & Media, Rules) with rules such as kill → save replay buffer"> | <img src="docs/images/screen-setup.png" alt="Settings page: game language, interface language, theme and kill marker colour with preview"> |
+| <img src="docs/images/screen-events.png" alt="Events page: list of kills, knockdowns, plates and match events with the selected event's JSON"> | <img src="docs/images/screen-sinks.png" alt="Targets page: webhooks and scripts with their last success, last failure and a test button"> |
+| **OBS control: Match recording & outcomes** | **WLED: live status, steady light & rules** |
+| <img src="docs/images/screen-plugins.png" alt="Plugins page: OBS control with Connection, REDSEC and Multiplayer tabs, match recording toggle, outcomes matrix and aborted match setting"> | <img src="docs/images/screen-wled.png" alt="Plugins page: WLED controller showing live WebSocket status, last contact, steady light sectors and rules with preset names"> |
+| **Philips Hue: steady light & rules** | **Settings** |
+| <img src="docs/images/screen-hue.png" alt="Plugins page: Philips Hue bridge showing paired status, steady light spectrum colours and rules"> | <img src="docs/images/screen-setup.png" alt="Settings page: active toggle, hotkey, game language, interface language, theme and kill marker colour preview"> |
 
 ## Install
 
@@ -131,7 +135,7 @@ So an automation like *"when MatchPulse kill → flash the desk light red"* or *
 
 ## OBS plugin
 
-MatchPulse controls OBS directly over **OBS WebSocket** (built into OBS 28 and later). In OBS, turn on *Tools → WebSocket Server Settings*, then enter address, port and password under **Plugins** in MatchPulse and add rules *"when event → action"*:
+MatchPulse controls OBS directly over **OBS WebSocket** (built into OBS 28 and later). In OBS, turn on *Tools → WebSocket Server Settings*, then enter address, port and password under **Plugins → OBS control** in MatchPulse. The UI organises OBS into three tabs: **Connection**, **REDSEC**, and **Multiplayer** (each mode has its own Match Recording, Outcomes, and *Replays & highlights* triggers). Additional OBS actions such as scenes, texts, overlays, chapter markers, and streaming are configured via OBS rules in `config.json`:
 
 | Action | Typical use |
 |---|---|
@@ -146,7 +150,7 @@ Every rule can wait a few seconds first — for example, save the replay buffer 
 
 **Match names.** Before a match, MatchPulse reads the mode and map from the lobby (top left) with the OCR built into Windows, in the game language. New names appear under Settings → Match names, one per line; correct a misreading there, and later reads that are nearly the same are replaced by your spelling.
 
-**Highlight video**: turn on *Create a highlight video after each match* under *Replays & Highlights* in either OBS game tab. With a rule like *kill → save replay buffer*, MatchPulse takes the last N seconds (default 10) of every replay saved in the match and joins them into `Highlights <date> <time>` in the replay folder, or in the *Subfolder* you set (for example `Highlights/{date}`; `{date}`, `{result}` and `{match}` are filled in, and an absolute path works too). Replays that overlap are used once. With *Delete replays after a successful export*, the source replays are deleted once the highlight is in its destination. This setting is separate for each mode and overrides the replay action in the outcome table. When export fails, the replays stay available for a retry. It needs [ffmpeg](https://ffmpeg.org) and OBS on the same PC; if ffmpeg is missing, the plugin offers to install it (`winget install Gyan.FFmpeg`, no restart needed); if winget is missing or fails, it downloads the same build from gyan.dev instead, checks its SHA-256 and keeps it in `%LOCALAPPDATA%\MatchPulse\ffmpeg`. MatchPulse re-encodes each cut, aligns the audio tracks to the video, and writes the joined reel with continuous frame timing.
+**Highlight video**: turn on *Create a highlight video after each match* under *Replays & highlights* in either OBS game tab. With a rule like *kill → save replay buffer*, MatchPulse takes the last N seconds (default 10) of every replay saved in the match and joins them into `Highlights <date> <time>` in the replay folder, or in the *Subfolder* you set (for example `Highlights/{date}`; `{date}`, `{result}` and `{match}` are filled in, and an absolute path works too). Replays that overlap are used once. With *Delete replays after a successful export*, the source replays are deleted once the highlight is in its destination. This setting is separate for each mode and overrides the replay action in the outcome table. When export fails, the replays stay available for a retry. It needs [ffmpeg](https://ffmpeg.org) and OBS on the same PC; if ffmpeg is missing, the plugin offers to install it (`winget install Gyan.FFmpeg`, no restart needed); if winget is missing or fails, it downloads the same build from gyan.dev instead, checks its SHA-256 and keeps it in `%LOCALAPPDATA%\MatchPulse\ffmpeg`. MatchPulse re-encodes each cut, aligns the audio tracks to the video, and writes the joined reel with continuous frame timing.
 
 **Match Recording**: enable *Record match* in either OBS game tab. At match start, MatchPulse takes the recording and outcome settings for that mode. At a regular end REDSEC checks *Victory REDSEC*, then *Kills ≥ N*, then *Otherwise*. Multiplayer checks *Kills ≥ N*, then *Otherwise*. The first matching row selects all three media actions. A match interrupted before a confirmed end uses the mode's separate *Keep* or *Delete* setting for an aborted match. The kill threshold defaults to 5 and can be set for each mode.
 
@@ -157,6 +161,14 @@ After a victory, the recording can continue for 0 to 120 seconds to capture the 
 ## Stream overlay
 
 Turn on **Plugins → Stream overlay** and add `http://localhost:4466/` in OBS as a *Browser* source (for example 1920 × 1080). The page has a transparent background and shows the match timer, the kill count and a big *KILL* pop on every kill. Add `?color=00ff88` to change the accent colour. The port can be changed in the plugin.
+
+## Match Note
+
+Turn on **Plugins → Match Note** to show a click-through floating card with the current Match Name (mode and map), kill count and live match duration. When the match ends it shows the result (victory or defeat) and stays on screen until the next match starts or the game closes.
+
+- **Monitor**: *Automatic* places it on another monitor and never on the game monitor. With only one monitor it appears over the game (BF6 must run in borderless fullscreen for Windows to show it on top).
+- **Appearance**: adjust width (200–600 px), font size (10–32 pt) and opacity (30–100 %).
+- **Position**: click *Set position* to drag a preview onto the spot you want, then click *Done* to save it.
 
 ## WLED, Hue and sound
 
@@ -198,6 +210,7 @@ Every rule reacts to exactly one event, and a flash is a moment, not a permanent
 ## More
 
 - **On/off with a hotkey** — **Ctrl+Alt+M** (changeable in Settings) pauses MatchPulse and turns it back on from anywhere, also in the game; a short notice shows above all windows. The same switch is in Settings and the tray menu. Paused means no capture and no events.
+- **Capture source** — choose between Windows screen capture and the **OBS Virtual Camera** under *Settings → Detection* or in the tray menu. You can also let MatchPulse switch to the OBS Virtual Camera automatically if Windows capture receives no picture. When Windows Multi-Plane Overlay (MPO) interferes with capture, MatchPulse offers a one-click helper to disable it.
 - **Live monitor** — with it turned on, MatchPulse saves a picture of the screen at every kill and shows it at once, also in a window of its own that never takes the focus from the game.
 - **Diagnostic mode** — when a kill seems missing, MatchPulse saves a picture of every unclear moment (a skull without an X, an X without a skull) with the kill feed, so the cause can be found.
 - **Updates** — With **Check for updates automatically** enabled, MatchPulse checks at startup and every 24 hours. By default, an installed copy shows the release notes from the installed version to the new version and offers **Install** or **Later**. Turn on **Install updates in the background** to install automatically after SHA-256 verification. Installation waits until the game closes. Windows asks for administrator approval when updating an installation for all users, including when background installation is enabled. A portable copy only reports the update. Both switches are in Settings → Updates and take effect without restarting MatchPulse.
@@ -212,7 +225,7 @@ Every rule reacts to exactly one event, and a flash is a moment, not a permanent
 
 ## Build from source
 
-.NET SDK 11, Windows.
+.NET 10 SDK, Windows.
 
 ```powershell
 dotnet test
