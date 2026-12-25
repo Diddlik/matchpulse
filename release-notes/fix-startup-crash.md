@@ -1,0 +1,1 @@
+- Fixed: MatchPulse crashed on startup in 0.10.10 before the tray icon appeared.

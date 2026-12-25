@@ -750,8 +750,7 @@ public sealed class UiHub : IEventSink
 
     void OnWledContactChanged(WledConnection connection, DateTimeOffset at)
     {
-        var config = _config();
-        if (!config.Wled.Enabled || !config.Wled.Devices.Any(d => d.Host.Trim() != "" && _wled?.For(d.Host) == connection))
+        if (_config() is not { } config || !config.Wled.Enabled || !config.Wled.Devices.Any(d => d.Host.Trim() != "" && _wled?.For(d.Host) == connection))
             return;
 
         var now = DateTimeOffset.UtcNow;
@@ -828,7 +827,7 @@ public sealed class UiHub : IEventSink
 
     void CleanupWledConnectionState()
     {
-        var config = _config();
+        if (_config() is not { } config) return;
         var activeIds = config.Wled.Devices.Select(d => d.Id).ToHashSet();
         var activeAddresses = config.Wled.Enabled
             ? config.Wled.Devices
@@ -861,7 +860,7 @@ public sealed class UiHub : IEventSink
         if (resetThrottle) MarkWledThrottleSent(connection.BaseUrl);
         lock (_wledSendLock)
         {
-            var config = _config();
+            if (_config() is not { } config) return;
             var devices = new JsonObject();
             foreach (var device in config.Wled.Devices)
             {
@@ -877,8 +876,7 @@ public sealed class UiHub : IEventSink
     {
         lock (_wledSendLock)
         {
-            var config = _config();
-            if (config.Wled.Devices.Count == 0) return;
+            if (_config() is not { } config || config.Wled.Devices.Count == 0) return;
             var devices = new JsonObject();
             foreach (var device in config.Wled.Devices)
             {

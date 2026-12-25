@@ -52,7 +52,7 @@ sealed class TrayApp : ApplicationContext
         _log = log;
         _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         _wled = new WledConnections(log, _http);
-        _hub = new UiHub(() => Config, Apply, c => Program.Sinks(c, _http, wled: _wled), Path.GetDirectoryName(configPath)!) { Wled = _wled };
+        _hub = new UiHub(() => Config, Apply, c => Program.Sinks(c, _http, wled: _wled), Path.GetDirectoryName(configPath)!);
         _hub.WindowRequested += page => _ui.Post(_ => ShowLiveWindow(), null);
         _hub.Monitors = Monitors;
         _hub.MatchNotePreview += open => _ui.Post(_ => ShowNotePreview(open), null);
@@ -73,6 +73,7 @@ sealed class TrayApp : ApplicationContext
         }
         _overlay.Started += _hub.OverlayResult;
         _overlay.Configure(Config.Overlay);
+        _hub.Wled = _wled;
         _wled.Configure(Config.Wled); // the status messages of the connections reach the hub from here on
         Dispatcher = new EventDispatcher(Sinks(), log);
         Dispatcher.Delivered += _hub.Delivered;

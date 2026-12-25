@@ -44,6 +44,23 @@ public sealed class WledHubTests : IDisposable
     };
 
     [Fact]
+    public async Task Attaching_Wled_before_config_is_loaded_does_not_throw()
+    {
+        Config? config = null;
+        var hub = new UiHub(() => config!, c => config = c, c => [], _data);
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+
+        hub.Wled = connections;
+
+        config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", fake.Host)) };
+        connections.Configure(config.Wled);
+
+        await WledTestHelpers.Until(() => DeviceStatus(hub, "d1") == "connected");
+    }
+
+    [Fact]
     public async Task The_connection_state_reports_connected_and_error_and_only_real_changes()
     {
         using var fake = new FakeWled();
