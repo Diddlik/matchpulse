@@ -42,6 +42,14 @@ public sealed class WledConnectionTests
         Assert.Equal(expected, WledConnection.WebSocketUrl(host));
 
     [Fact]
+    public void Default_keep_alive_options_tolerate_slow_controllers()
+    {
+        var options = new WledConnectionOptions();
+        Assert.Equal(TimeSpan.FromSeconds(30), options.KeepAliveInterval);
+        Assert.Equal(TimeSpan.FromSeconds(20), options.KeepAliveTimeout);
+    }
+
+    [Fact]
     public async Task Commands_run_over_the_WebSocket_fall_back_to_HTTP_and_return_to_the_socket()
     {
         using var fake = new FakeWled();

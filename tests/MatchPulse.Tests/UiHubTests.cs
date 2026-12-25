@@ -235,6 +235,65 @@ public sealed class WledHubTests : IDisposable
     }
 
     [Fact]
+    public async Task Background_WLED_disconnect_flapping_does_not_raise_a_tray_problem()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        var device = new WledDevice("d1", "Desk", fake.Host);
+        _config = new Config([]) with { Wled = Settings(device) };
+        _hub.Wled = connections;
+
+        var problems = new List<string>();
+        _hub.Problem += (key, _) => problems.Add(key);
+
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected");
+
+        fake.Outage = true;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "error");
+
+        fake.Outage = false;
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "connected");
+
+        fake.Outage = true;
+        fake.DropConnections();
+        await WledTestHelpers.Until(() => DeviceStatus(_hub, "d1") == "error");
+
+        Assert.Empty(problems);
+    }
+
+    [Fact]
+    public void Repeated_rule_failure_raises_a_problem_only_once_until_recovery()
+    {
+        var problems = new List<string>();
+        _hub.Problem += (key, _) => problems.Add(key);
+        _config = new Config([]) with { Wled = Settings(new WledDevice("d1", "Desk", "wled.local")) };
+        var sink = Device();
+
+        _hub.Delivered(sink, new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
+        _hub.Delivered(sink, new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
+        Assert.Equal(["WledFailed"], problems);
+
+        _hub.Delivered(sink, null);
+        _hub.Delivered(sink, new HttpRequestException("WLED answered 400 Bad Request.", null, System.Net.HttpStatusCode.BadRequest));
+        Assert.Equal(["WledFailed", "WledFailed"], problems);
+    }
+
+    [Fact]
+    public void Problem_notify_throttle_rate_limits_per_key()
+    {
+        var throttle = new ProblemNotifyThrottle(TimeSpan.FromMinutes(5));
+        var t0 = new DateTimeOffset(2026, 12, 25, 20, 0, 0, TimeSpan.Zero);
+
+        Assert.True(throttle.TryAllow("WledFailed", t0));
+        Assert.False(throttle.TryAllow("WledFailed", t0.AddMinutes(4).AddSeconds(59)));
+        Assert.True(throttle.TryAllow("HueFailed", t0.AddMinutes(1)));
+        Assert.True(throttle.TryAllow("WledFailed", t0.AddMinutes(5)));
+    }
+
+    [Fact]
     public async Task Play_button_uses_WebSocket_when_enabled_and_HTTP_when_disabled()
     {
         using var fake = new FakeWled();

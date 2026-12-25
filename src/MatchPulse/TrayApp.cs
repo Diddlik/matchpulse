@@ -45,6 +45,7 @@ sealed class TrayApp : ApplicationContext
     UpdateService? _updates;
     Hotkey? _hotkey;
     string _balloonPage = "status";
+    readonly ProblemNotifyThrottle _notifyThrottle = new(TimeSpan.FromMinutes(5));
 
     public TrayApp(string configPath, FileLog file, ILogger log, bool showWindow = false, WaitHandle? showRequested = null)
     {
@@ -477,6 +478,7 @@ sealed class TrayApp : ApplicationContext
     void Notify(string key, string page)
     {
         if (!Config.NotifyOnProblems) return;
+        if (key != "UpdateAvailable" && !_notifyThrottle.TryAllow(key, DateTimeOffset.UtcNow)) return;
         _balloonPage = page;
         _tray.ShowBalloonTip(5000, "MatchPulse", Ui.T(Config.UiLanguage, key), ToolTipIcon.Warning);
         // Over the game, where the tray notice is not seen while playing.
@@ -615,5 +617,18 @@ internal sealed class NoteMonitorTracker(Func<IReadOnlyList<NoteMonitor>> monito
         if (game is not null) _lastGameMonitor = game;
         else if (!isGameRunning()) _lastGameMonitor = null;
         return (MatchNote.Choose(monitors(), setting, _lastGameMonitor).Bounds, _lastGameMonitor is null);
+    }
+}
+
+/// <summary>Rate-limits tray problem notifications per key so rapid reconnects or repeated failures cannot spam Windows alerts.</summary>
+internal sealed class ProblemNotifyThrottle(TimeSpan cooldown)
+{
+    readonly Dictionary<string, DateTimeOffset> _lastSent = new(StringComparer.Ordinal);
+
+    public bool TryAllow(string key, DateTimeOffset now)
+    {
+        if (_lastSent.TryGetValue(key, out var last) && now - last < cooldown) return false;
+        _lastSent[key] = now;
+        return true;
     }
 }

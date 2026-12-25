@@ -51,10 +51,10 @@ public sealed record WledConnectionOptions
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>WebSocket keep-alive probes; null leaves the platform default.</summary>
-    public TimeSpan? KeepAliveInterval { get; init; } = TimeSpan.FromSeconds(10);
+    public TimeSpan? KeepAliveInterval { get; init; } = TimeSpan.FromSeconds(30);
 
     /// <summary>How long a keep-alive probe may take before the socket counts as lost.</summary>
-    public TimeSpan? KeepAliveTimeout { get; init; } = TimeSpan.FromSeconds(10);
+    public TimeSpan? KeepAliveTimeout { get; init; } = TimeSpan.FromSeconds(20);
 
     /// <summary>After a command went over the WebSocket, an answer must arrive within this time,
     /// or the socket is aborted and the connection rebuilt.</summary>

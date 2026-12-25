@@ -1103,7 +1103,6 @@ public sealed class UiHub : IEventSink
         if (status is null) return;
         List<(LogLevel Level, string Message)> logs = [];
         bool changed = false;
-        bool newError = false;
         (string Status, string? Error) pluginState = default;
         JsonObject? devices = null;
         lock (_lock)
@@ -1127,7 +1126,6 @@ public sealed class UiHub : IEventSink
                     map[device.Id] = ("error", err);
                     logs.Add((LogLevel.Warning, $"WLED {device.Name} at {device.Host} not reachable"));
                     changed = true;
-                    newError = true;
                 }
             }
             if (changed)
@@ -1137,7 +1135,6 @@ public sealed class UiHub : IEventSink
         }
         foreach (var (level, message) in logs) Logged(DateTimeOffset.Now, level, message);
         if (changed) Send("pluginStatus", new JsonObject { ["id"] = "wled", ["status"] = pluginState.Status, ["lastError"] = pluginState.Error, ["devices"] = devices });
-        if (newError) Problem?.Invoke("WledFailed", "plugins");
     }
 
     /// <summary>Reconciles WLED device statuses after <see cref="WledConnections.Configure"/> so newly added,
@@ -1147,7 +1144,6 @@ public sealed class UiHub : IEventSink
         if (_config() is not { } config || _wled is not { } connections) return;
         List<(LogLevel Level, string Message)> logs = [];
         bool changed = false;
-        bool newError = false;
         (string Status, string? Error) pluginState = default;
         JsonObject? devices = null;
         lock (_lock)
@@ -1203,7 +1199,6 @@ public sealed class UiHub : IEventSink
                         map[device.Id] = ("error", err);
                         logs.Add((LogLevel.Warning, $"WLED {device.Name} at {device.Host} not reachable"));
                         changed = true;
-                        if (before.Status != "error") newError = true;
                     }
                     else if (hostChanged && map.Remove(device.Id))
                     {
@@ -1216,7 +1211,6 @@ public sealed class UiHub : IEventSink
         }
         foreach (var (level, message) in logs) Logged(DateTimeOffset.Now, level, message);
         if (changed) Send("pluginStatus", new JsonObject { ["id"] = "wled", ["status"] = pluginState.Status, ["lastError"] = pluginState.Error, ["devices"] = devices });
-        if (newError) Problem?.Invoke("WledFailed", "plugins");
     }
 
     (string Status, string? Error) RecomputeWledPluginLocked(WledSettings wled, out JsonObject devices)
@@ -1614,7 +1608,8 @@ public sealed class UiHub : IEventSink
     void RecordPluginResultLocked(string id, Exception? error, string? device, out bool newFailure, out (string Status, string? Error) state, out JsonObject? devices)
     {
         devices = null;
-        newFailure = error is not null && (device is null ? _plugins[id].Status : _devices[id].GetValueOrDefault(device).Status) != "error";
+        var previousStatus = device is null ? _plugins[id].Status : _devices[id].GetValueOrDefault(device).Status;
+        newFailure = error is not null && previousStatus is not ("error" or "ruleFailed");
         // Reached, but a rule failed (OBS answered with an error code, WLED with an HTTP status, Hue with an error other
         // than "not paired"): not a connection problem.
         // OBS: also a file that could not be moved or deleted, or ffmpeg failing.

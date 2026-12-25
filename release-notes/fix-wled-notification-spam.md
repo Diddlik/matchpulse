@@ -1,0 +1,3 @@
+- Fixed repeated "WLED did not run a rule" tray notifications when a WLED controller loses and regains its connection in the background or when a rule fails more than once.
+- Tray problem notifications of the same kind are now rate-limited so temporary connection hiccups cannot queue up back-to-back Windows alerts.
+- WLED WebSocket keep-alive timing is now more tolerant of ESP8266 controllers using Wi-Fi power saving, reducing unnecessary reconnects.
