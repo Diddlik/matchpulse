@@ -1,7 +1,9 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using Vortice.DXGI;
 
 namespace MatchPulse;
 
@@ -13,6 +15,68 @@ namespace MatchPulse;
 public static class HighlightReel
 {
     public sealed record Replay(string Path, DateTimeOffset SavedAt);
+
+    public sealed record BuildResult(
+        string Path,
+        string Encoder,
+        bool UsedCpuFallback = false,
+        string? FallbackFrom = null,
+        string? FallbackReason = null);
+
+    internal sealed record EncoderProfile(string Name, string[] VideoArgs, bool IsHardware);
+    internal sealed record GpuAdapter(uint VendorId, ulong DedicatedVideoMemory, bool IsSoftware, string Description = "");
+    internal sealed record FfmpegRunResult(int ExitCode, string StdErr, bool TimedOut = false);
+    internal delegate Task<FfmpegRunResult> FfmpegRunner(string ffmpegPath, IReadOnlyList<string> args, TimeSpan? timeout);
+
+    internal static readonly TimeSpan DefaultProbeTimeout = TimeSpan.FromSeconds(5);
+    const string NoHardwareEncoderReason = "no supported hardware encoder available";
+    const string FfmpegNotFoundMessage = "Highlight video: ffmpeg was not found. Install it in the OBS plugin's settings (Install ffmpeg).";
+    const int MaxFallbackReasonLength = 240;
+
+    internal static readonly EncoderProfile Nvenc = new(
+        "h264_nvenc",
+        ["-pix_fmt", "yuv420p", "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-bf", "0"],
+        IsHardware: true);
+
+    internal static readonly EncoderProfile Amf = new(
+        "h264_amf",
+        ["-pix_fmt", "yuv420p", "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p", "18", "-bf", "0"],
+        IsHardware: true);
+
+    internal static readonly EncoderProfile Qsv = new(
+        "h264_qsv",
+        ["-pix_fmt", "nv12", "-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "19", "-bf", "0"],
+        IsHardware: true);
+
+    internal static readonly EncoderProfile Cpu = new(
+        "libx264",
+        ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads:v", "4", "-preset", "veryfast", "-crf", "18", "-bf", "0"],
+        IsHardware: false);
+
+    internal sealed class EncoderCache
+    {
+        readonly SemaphoreSlim _gate = new(1, 1);
+        (string FfmpegPath, EncoderProfile Profile)? _cached;
+
+        public async Task<EncoderProfile> GetOrSelectAsync(string ffmpegPath, Func<Task<EncoderProfile>> probe)
+        {
+            await _gate.WaitAsync();
+            try
+            {
+                if (_cached is { } cached && string.Equals(cached.FfmpegPath, ffmpegPath, StringComparison.OrdinalIgnoreCase))
+                    return cached.Profile;
+                var selected = await probe();
+                _cached = (ffmpegPath, selected);
+                return selected;
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+    }
+
+    static readonly EncoderCache DefaultEncoderCache = new();
 
     /// <summary>The cuts: which file, and how many seconds before its end to start.</summary>
     public static List<(string Path, double Seconds)> Cuts(IEnumerable<Replay> replays, double clipSeconds)
@@ -40,36 +104,96 @@ public static class HighlightReel
     /// <summary>Writes the highlight video into <paramref name="folder"/> (relative to the first replay's folder, or absolute;
     /// "" for that folder itself) and returns its path; its name ends with the first 8 characters of the
     /// <paramref name="matchId"/>, like <c>{match}</c> in OBS rules.</summary>
-    public static async Task<string> BuildAsync(IReadOnlyList<Replay> replays, double clipSeconds, DateTimeOffset matchEnded, string matchId, string folder = "")
+    public static async Task<string> BuildAsync(IReadOnlyList<Replay> replays, double clipSeconds, DateTimeOffset matchEnded, string matchId, string folder = "") =>
+        (await BuildWithResultAsync(replays, clipSeconds, matchEnded, matchId, folder)).Path;
+
+    /// <summary>Writes the highlight video into <paramref name="folder"/> and reports the encoder that produced it
+    /// (including any automatic CPU fallback and its reason).</summary>
+    public static Task<BuildResult> BuildWithResultAsync(IReadOnlyList<Replay> replays, double clipSeconds, DateTimeOffset matchEnded, string matchId, string folder = "") =>
+        BuildWithResultAsync(replays, clipSeconds, matchEnded, matchId, folder, findFfmpeg: null, enumerateAdapters: null, runner: null, cache: null, probeTimeout: null);
+
+    internal static async Task<BuildResult> BuildWithResultAsync(
+        IReadOnlyList<Replay> replays, double clipSeconds, DateTimeOffset matchEnded, string matchId, string folder = "",
+        Func<string?>? findFfmpeg = null,
+        Func<IReadOnlyList<GpuAdapter>>? enumerateAdapters = null,
+        FfmpegRunner? runner = null,
+        EncoderCache? cache = null,
+        TimeSpan? probeTimeout = null)
     {
         var existing = replays.Where(r => File.Exists(r.Path)).ToList();
         if (existing.Count == 0) throw new ObsException("Highlight video: the saved replays are not on this PC.");
         var ext = System.IO.Path.GetExtension(existing[0].Path);
         var directory = Directory.CreateDirectory(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(existing[0].Path)!, folder)).FullName;
         var name = $"Highlights {matchEnded.ToLocalTime().ToString("yyyy-MM-dd HH-mm", CultureInfo.InvariantCulture)} {matchId[..Math.Min(8, matchId.Length)]}{ext}";
+        var cuts = Cuts(existing, clipSeconds);
+        var ffmpegPath = (findFfmpeg ?? FindFfmpeg)() ?? "ffmpeg";
+        var run = runner ?? RunFfmpegProcessAsync;
+        var encoderCache = cache ?? DefaultEncoderCache;
+        var adapters = enumerateAdapters ?? EnumerateGpuAdapters;
+        var timeout = probeTimeout ?? DefaultProbeTimeout;
+
+        try
+        {
+            var selected = await encoderCache.GetOrSelectAsync(ffmpegPath,
+                () => ProbeCandidatesAsync(ffmpegPath, adapters(), run, timeout));
+            if (!selected.IsHardware)
+            {
+                var cpuOutput = await EncodeAttemptAsync(cuts, Cpu, directory, name, ext, ffmpegPath, run);
+                return new BuildResult(cpuOutput, Cpu.Name, UsedCpuFallback: true, FallbackFrom: null, FallbackReason: NoHardwareEncoderReason);
+            }
+
+            try
+            {
+                var hwOutput = await EncodeAttemptAsync(cuts, selected, directory, name, ext, ffmpegPath, run);
+                return new BuildResult(hwOutput, selected.Name);
+            }
+            catch (ObsException hwError)
+            {
+                // EncodeAttemptAsync has already removed all partial hardware parts, list.txt and staged file in its finally block.
+                var cpuOutput = await EncodeAttemptAsync(cuts, Cpu, directory, name, ext, ffmpegPath, run);
+                return new BuildResult(cpuOutput, Cpu.Name, UsedCpuFallback: true, FallbackFrom: selected.Name, FallbackReason: FormatFallbackReason(hwError.Message));
+            }
+        }
+        catch (Win32Exception)
+        {
+            throw new ObsException(FfmpegNotFoundMessage);
+        }
+    }
+
+    static async Task<string> EncodeAttemptAsync(IReadOnlyList<(string Path, double Seconds)> cuts, EncoderProfile encoder,
+        string directory, string name, string ext, string ffmpegPath, FfmpegRunner runner)
+    {
         // Stage in the destination directory so publishing can use a rename that never overwrites an existing video.
         var staged = System.IO.Path.Combine(directory, $".matchpulse-{Guid.NewGuid():N}{ext}");
         var temp = Directory.CreateTempSubdirectory("MatchPulse-reel-").FullName;
         try
         {
             var parts = new List<string>();
-            foreach (var (path, seconds) in Cuts(existing, clipSeconds))
+            foreach (var (path, seconds) in cuts)
             {
                 var part = System.IO.Path.Combine(temp, $"part{parts.Count}.mkv");
                 // Use the video as the duration of a part. Small PCM packets keep an audio tail from
                 // adding a pause before the next video frame. Pad short tracks up to the video end.
-                await FfmpegAsync("-sseof", "-" + seconds.ToString("0.###", CultureInfo.InvariantCulture), "-i", path,
-                    "-map", "0:v:0", "-map", "0:a?", "-fps_mode", "cfr", "-pix_fmt", "yuv420p",
-                    "-c:v", "libx264", "-threads:v", "4", "-preset", "veryfast", "-crf", "18", "-bf", "0",
+                string[] args =
+                [
+                    "-y", "-hide_banner", "-loglevel", "error",
+                    "-sseof", "-" + seconds.ToString("0.###", CultureInfo.InvariantCulture), "-i", path,
+                    "-map", "0:v:0", "-map", "0:a?", "-fps_mode", "cfr",
+                    .. encoder.VideoArgs,
                     "-af", "aresample=48000:async=1:first_pts=0,asetnsamples=n=240:p=0,apad=packet_size=240",
-                    "-shortest", "-c:a", "pcm_s16le", part);
+                    "-shortest", "-c:a", "pcm_s16le", part,
+                ];
+                var res = await runner(ffmpegPath, args, null);
+                EnsureSuccess(res);
                 parts.Add(part);
             }
             var list = System.IO.Path.Combine(temp, "list.txt");
             await File.WriteAllLinesAsync(list, parts.Select(p => $"file '{p.Replace("'", @"'\''")}'"));
             // Encode audio once for the whole reel, so AAC encoder padding stays off the cuts.
-            await FfmpegAsync("-f", "concat", "-safe", "0", "-i", list, "-map", "0:v:0", "-map", "0:a?",
-                "-c:v", "copy", "-c:a", "aac", staged);
+            var concatRes = await runner(ffmpegPath,
+                ["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", list, "-map", "0:v:0", "-map", "0:a?", "-c:v", "copy", "-c:a", "aac", staged],
+                null);
+            EnsureSuccess(concatRes);
             if (!File.Exists(staged) || new FileInfo(staged).Length == 0) throw new ObsException("Highlight video: ffmpeg wrote no video.");
             var output = FreePath(System.IO.Path.Combine(directory, name));
             File.Move(staged, output);
@@ -77,9 +201,87 @@ public static class HighlightReel
         }
         finally
         {
-            try { File.Delete(staged); } catch (IOException) { }
-            try { Directory.Delete(temp, true); } catch (IOException) { }
+            try { if (File.Exists(staged)) File.Delete(staged); } catch (IOException) { }
+            try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch (IOException) { }
         }
+    }
+
+    static void EnsureSuccess(FfmpegRunResult result)
+    {
+        if (result.ExitCode == 0 && !result.TimedOut) return;
+        throw new ObsException(string.IsNullOrWhiteSpace(result.StdErr)
+            ? $"Highlight video: ffmpeg failed (exit code {result.ExitCode})."
+            : $"Highlight video: ffmpeg failed: {result.StdErr.Trim()}");
+    }
+
+    static string FormatFallbackReason(string message)
+    {
+        const string prefix = "Highlight video: ";
+        var trimmed = message.StartsWith(prefix, StringComparison.Ordinal) ? message[prefix.Length..] : message;
+        var singleLine = string.Join(' ', trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        if (singleLine.Length == 0) return "unknown error";
+        return singleLine.Length <= MaxFallbackReasonLength ? singleLine : singleLine[..(MaxFallbackReasonLength - 3)] + "...";
+    }
+
+    internal static IReadOnlyList<EncoderProfile> CandidateEncoders(IEnumerable<GpuAdapter> adapters) =>
+        adapters
+            .Where(a => !a.IsSoftware)
+            .Select(a => a.VendorId switch
+            {
+                0x10DE => (Profile: (EncoderProfile?)Nvenc, Priority: 0, a.DedicatedVideoMemory),
+                0x1002 => (Profile: (EncoderProfile?)Amf, Priority: 1, a.DedicatedVideoMemory),
+                0x8086 => (Profile: (EncoderProfile?)Qsv, Priority: 2, a.DedicatedVideoMemory),
+                _ => (Profile: (EncoderProfile?)null, Priority: int.MaxValue, a.DedicatedVideoMemory),
+            })
+            .Where(c => c.Profile is not null)
+            .OrderByDescending(c => c.DedicatedVideoMemory)
+            .ThenBy(c => c.Priority)
+            .Select(c => c.Profile!)
+            .DistinctBy(p => p.Name)
+            .ToList();
+
+    static IReadOnlyList<GpuAdapter> EnumerateGpuAdapters()
+    {
+        var adapters = new List<GpuAdapter>();
+        try
+        {
+            using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+            for (uint a = 0; factory.EnumAdapters1(a, out var adapter).Success; a++)
+            {
+                using (adapter)
+                {
+                    var desc = adapter.Description1;
+                    adapters.Add(new GpuAdapter(
+                        unchecked((uint)desc.VendorId),
+                        (ulong)desc.DedicatedVideoMemory,
+                        (desc.Flags & AdapterFlags.Software) != 0,
+                        desc.Description));
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Degrade cleanly to CPU encoding if DXGI cannot be initialized.
+        }
+        return adapters;
+    }
+
+    static async Task<EncoderProfile> ProbeCandidatesAsync(string ffmpegPath, IReadOnlyList<GpuAdapter> adapters, FfmpegRunner runner, TimeSpan probeTimeout)
+    {
+        foreach (var candidate in CandidateEncoders(adapters))
+        {
+            string[] args =
+            [
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.1",
+                "-frames:v", "1",
+                .. candidate.VideoArgs,
+                "-f", "null", "-",
+            ];
+            var result = await runner(ffmpegPath, args, probeTimeout);
+            if (!result.TimedOut && result.ExitCode == 0) return candidate;
+        }
+        return Cpu;
     }
 
     /// <summary><paramref name="path"/> when no file is there, else the first free "name (2).ext", "name (3).ext", ... next to it,
@@ -196,22 +398,47 @@ public static class HighlightReel
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool GetVolumeNameForVolumeMountPoint(string volumeMountPoint, StringBuilder volumeName, int bufferLength);
 
-    static async Task FfmpegAsync(params string[] args)
+    static async Task<FfmpegRunResult> RunFfmpegProcessAsync(string ffmpegPath, IReadOnlyList<string> args, TimeSpan? timeout)
     {
-        var start = new ProcessStartInfo(FindFfmpeg() ?? "ffmpeg") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
-        foreach (var a in (string[])["-y", "-hide_banner", "-loglevel", "error", .. args]) start.ArgumentList.Add(a);
-        Process process;
-        try { process = Process.Start(start)!; }
-        catch (System.ComponentModel.Win32Exception)
+        var start = new ProcessStartInfo(ffmpegPath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+        foreach (var a in args) start.ArgumentList.Add(a);
+        // Let Win32Exception propagate unhandled so missing ffmpeg fails immediately without probing other encoders or retrying CPU.
+        using var process = Process.Start(start)!;
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        if (timeout is { } limit)
         {
-            throw new ObsException("Highlight video: ffmpeg was not found. Install it in the OBS plugin's settings (Install ffmpeg).");
+            using var cts = new CancellationTokenSource(limit);
+            try
+            {
+                await process.WaitForExitAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch (Exception) { }
+                try
+                {
+                    using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    await process.WaitForExitAsync(drainCts.Token);
+                }
+                catch (Exception) { }
+                string stderr = "";
+                if (await Task.WhenAny(stderrTask, Task.Delay(TimeSpan.FromSeconds(1))) == stderrTask)
+                {
+                    try { stderr = (await stderrTask).Trim(); } catch (Exception) { }
+                }
+                else
+                {
+                    _ = stderrTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                }
+                return new FfmpegRunResult(-1, stderr, TimedOut: true);
+            }
         }
-        using (process)
+        else
         {
-            var error = await process.StandardError.ReadToEndAsync();
             await process.WaitForExitAsync();
-            if (process.ExitCode != 0) throw new ObsException($"Highlight video: ffmpeg failed: {error.Trim()}");
         }
+        var error = await stderrTask;
+        return new FfmpegRunResult(process.ExitCode, error.Trim(), TimedOut: false);
     }
 }
 

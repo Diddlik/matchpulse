@@ -896,11 +896,31 @@ public sealed class ObsSinkTests : IDisposable
             await sink.DisposeAsync();
 
             var highlight = Assert.Single(Directory.GetFiles(Path.Combine(folder.FullName, "Reels")));
-            Assert.Equal(["press Ctrl+Alt+F9", $"Highlight video {highlight}", "delete a.mkv"], steps);
+            var logLines = steps.ToArray();
+            Assert.Equal(3, logLines.Length);
+            Assert.Equal("press Ctrl+Alt+F9", logLines[0]);
+            Assert.StartsWith($"Highlight video {highlight} (encoder: ", logLines[1]);
+            Assert.EndsWith(")", logLines[1]);
+            Assert.Equal("delete a.mkv", logLines[2]);
             Assert.Equal("rec.mkv", Assert.Single(folder.GetFiles()).Name);
             Assert.Equal(["StartRecord", "SaveReplayBuffer"], _obs.Requests.Select(r => r.Type));
         }
         finally { folder.Delete(true); }
+    }
+
+    [Fact]
+    public async Task Highlight_video_logs_encoder_and_any_cpu_fallback_reason()
+    {
+        var log = new List<string>();
+        var (error, files) = await HighlightVideoAsync(deleteReplays: false, validReplays: true, includeMissing: false, log: log);
+
+        Assert.Null(error);
+        var highlight = Assert.Single(files, f => f.StartsWith("Highlights"));
+        var line = Assert.Single(log, l => l.StartsWith("Highlight video "));
+        Assert.Contains(highlight, line);
+        Assert.Matches(@"\(encoder: (h264_nvenc|h264_amf|h264_qsv|libx264)(, CPU fallback.+)?\)$", line);
+        if (line.Contains("(encoder: libx264"))
+            Assert.Contains("CPU fallback", line);
     }
 
     [Theory]

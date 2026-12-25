@@ -595,10 +595,19 @@ public sealed class ObsSink(ObsSettings settings, Action<IEventSink, Exception?>
                 folder = MoveFolder(outcome.Highlight, ended, replayFolder, DefaultFolder(outcome, settings), "Highlight video");
             }
             catch (ObsException e) { errors.Add(e); atTarget = false; }
-        var reel = await HighlightReel.BuildAsync(replays, settings.ClipSeconds, ended.OccurredAt, ended.MatchId!, folder);
-        log?.Invoke($"Highlight video {reel}");
+        var result = await HighlightReel.BuildWithResultAsync(replays, settings.ClipSeconds, ended.OccurredAt, ended.MatchId!, folder);
+        log?.Invoke(FormatHighlightLog(result));
         return atTarget;
     }
+
+    internal static string FormatHighlightLog(HighlightReel.BuildResult result) => result switch
+    {
+        { UsedCpuFallback: true, FallbackFrom: { } from } =>
+            $"Highlight video {result.Path} (encoder: {result.Encoder}, CPU fallback after {from} failed: {result.FallbackReason})",
+        { UsedCpuFallback: true } =>
+            $"Highlight video {result.Path} (encoder: {result.Encoder}, CPU fallback: {result.FallbackReason ?? "no supported hardware encoder available"})",
+        _ => $"Highlight video {result.Path} (encoder: {result.Encoder})",
+    };
 
     /// <summary>The stop of a Match Recording failed and the next Match retries it (<see cref="MatchRecording.FailedStop"/>):
     /// the media lifecycle of its Match waits for that retry instead of running now.</summary>
