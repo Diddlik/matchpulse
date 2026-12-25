@@ -1,0 +1,2 @@
+- Added a visible **Test** button with status feedback to every WLED, Philips Hue and Sound rule.
+- Added a **Test steady light** preview for WLED and Philips Hue so you can try any health, armour plate or dead state on your lights for 3 seconds before restoring them automatically.

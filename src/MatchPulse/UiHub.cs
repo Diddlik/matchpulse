@@ -452,6 +452,7 @@ public sealed class UiHub : IEventSink
                 break;
             case "savePlugin" when (string?)payload!["id"] == "sound": Apply(_config() with { Sound = SoundFrom(payload!.AsObject()) }); break;
             case "testRule": _ = TestRuleAsync((string?)payload!["id"], (string?)payload["ruleId"]); break;
+            case "testSteady": _ = TestSteadyAsync((string?)payload!["id"], (string?)payload["device"], (string?)payload["health"], (int?)payload["plates"], (bool?)payload["dead"] ?? false); break;
             case "setActive": Apply(_config() with { Active = (bool?)payload!["active"] ?? true }); break;
             case "setLiveMonitor": Apply(_config() with { LiveMonitor = (bool?)payload!["enabled"] ?? false }); break;
             case "openLiveWindow": WindowRequested?.Invoke("live"); break;
@@ -1201,7 +1202,9 @@ public sealed class UiHub : IEventSink
         return pluginState;
     }
 
-    /// <summary>The plugin page's play button: runs one rule now, whatever its event.</summary>
+    internal TimeSpan SteadyPreviewDuration { get; set; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>The plugin page's Test button: runs one rule now, whatever its event.</summary>
     async Task TestRuleAsync(string? plugin, string? ruleId)
     {
         var config = _config();
@@ -1213,6 +1216,8 @@ public sealed class UiHub : IEventSink
             else if (plugin == "wled" && config.Wled.Devices.FirstOrDefault(d => d.Rules.Any(r => r.Id == ruleId)) is { } device)
             {
                 deviceId = device.Id;
+                if (string.IsNullOrWhiteSpace(device.Host))
+                    throw new InvalidDataException("No WLED address configured.");
                 // Over the kept connection when there is one, otherwise over plain HTTP like the Test button.
                 var connection = _wled?.For(device.Host);
                 void OnLater(IEventSink _, Exception? e)
@@ -1228,18 +1233,82 @@ public sealed class UiHub : IEventSink
             else if (plugin == "hue" && config.Hue.Bridges.FirstOrDefault(b => b.Rules.Any(r => r.Id == ruleId)) is { } bridge)
             {
                 deviceId = bridge.Id;
+                if (string.IsNullOrWhiteSpace(bridge.Host))
+                    throw new InvalidDataException("No Hue Bridge address configured.");
+                if (bridge.AppKey == "")
+                    throw new HueException(1, "Not paired yet: press the link button on the bridge, then Pair.");
                 await new HueSink(PluginHttp, bridge, (_, e) => PluginResult("hue", e, bridge.Id)).RunAsync(bridge.Rules.First(r => r.Id == ruleId), CancellationToken.None);
             }
-            else return;
+            else
+            {
+                Send("testResult", new JsonObject { ["id"] = plugin, ["ruleId"] = ruleId, ["kind"] = "rule", ["ok"] = false, ["error"] = "Rule not found." });
+                return;
+            }
             PluginResult(plugin, null, deviceId);
+            Send("testResult", new JsonObject { ["id"] = plugin, ["ruleId"] = ruleId, ["kind"] = "rule", ["ok"] = true, ["error"] = null });
         }
         catch (Exception e)
         {
             Logged(DateTimeOffset.Now, LogLevel.Warning, $"{plugin} rule test failed: {e.Message}");
-            if (plugin == "wled" && e is WledUnavailableException && deviceId is not null
-                && config.Wled.Devices.FirstOrDefault(d => d.Id == deviceId) is { } dev && _wled?.For(dev.Host) is not null)
+            if (!(plugin == "wled" && e is WledUnavailableException && deviceId is not null
+                && config.Wled.Devices.FirstOrDefault(d => d.Id == deviceId) is { } dev && _wled?.For(dev.Host) is not null))
+                PluginResult(plugin, e, deviceId);
+            Send("testResult", new JsonObject { ["id"] = plugin, ["ruleId"] = ruleId, ["kind"] = "rule", ["ok"] = false, ["error"] = e.Message });
+        }
+    }
+
+    /// <summary>The plugin page's steady light preview button: shows one Player state briefly, then restores.</summary>
+    async Task TestSteadyAsync(string? plugin, string? deviceId, string? health, int? plates, bool dead)
+    {
+        var config = _config();
+        var level = SteadyLightSettings.HealthLevels.Contains(health) ? health : "full";
+        var clampedPlates = plates is { } p ? Math.Clamp(p, 0, 2) : (int?)null;
+        var state = dead ? new PlayerState("preview", null, null, true) : new PlayerState("preview", clampedPlates, level, false);
+        try
+        {
+            if (plugin == "wled" && config.Wled.Devices.FirstOrDefault(d => d.Id == deviceId) is { } device)
+            {
+                if (string.IsNullOrWhiteSpace(device.Host))
+                    throw new InvalidDataException("No WLED address configured.");
+                if (device.Steady.Mode == "off")
+                    throw new InvalidDataException("Steady light is turned off for this WLED device.");
+                var connection = _wled?.For(device.Host);
+                void OnLater(IEventSink _, Exception? e)
+                {
+                    if (e is WledUnavailableException && connection is not null) return;
+                    PluginResult("wled", e, device.Id);
+                }
+                var sink = connection is not null
+                    ? new WledSink(connection, connection.BaseUrl, device, OnLater, PluginHttp)
+                    : new WledSink(PluginHttp, device, OnLater);
+                await sink.PreviewSteadyAsync(state, SteadyPreviewDuration.TotalSeconds, CancellationToken.None);
+            }
+            else if (plugin == "hue" && config.Hue.Bridges.FirstOrDefault(b => b.Id == deviceId) is { } bridge)
+            {
+                if (string.IsNullOrWhiteSpace(bridge.Host))
+                    throw new InvalidDataException("No Hue Bridge address configured.");
+                if (bridge.AppKey == "")
+                    throw new HueException(1, "Not paired yet: press the link button on the bridge, then Pair.");
+                if (bridge.Steady.Mode == "off")
+                    throw new InvalidDataException("Steady light is turned off for this Hue Bridge.");
+                await new HueSink(PluginHttp, bridge, (_, e) => PluginResult("hue", e, bridge.Id))
+                    .PreviewSteadyAsync(state, SteadyPreviewDuration.TotalSeconds, CancellationToken.None);
+            }
+            else
+            {
+                Send("testResult", new JsonObject { ["id"] = plugin, ["device"] = deviceId, ["kind"] = "steady", ["ok"] = false, ["error"] = "Device not found." });
                 return;
-            PluginResult(plugin, e, deviceId);
+            }
+            PluginResult(plugin, null, deviceId);
+            Send("testResult", new JsonObject { ["id"] = plugin, ["device"] = deviceId, ["kind"] = "steady", ["ok"] = true, ["error"] = null });
+        }
+        catch (Exception e)
+        {
+            Logged(DateTimeOffset.Now, LogLevel.Warning, $"{plugin} steady light preview failed: {e.Message}");
+            if (!(plugin == "wled" && e is WledUnavailableException && deviceId is not null
+                && config.Wled.Devices.FirstOrDefault(d => d.Id == deviceId) is { } dev && _wled?.For(dev.Host) is not null))
+                PluginResult(plugin, e, deviceId);
+            Send("testResult", new JsonObject { ["id"] = plugin, ["device"] = deviceId, ["kind"] = "steady", ["ok"] = false, ["error"] = e.Message });
         }
     }
 

@@ -258,6 +258,103 @@ public sealed class WledHubTests : IDisposable
         Assert.Equal("http", fake.Commands[1].Via);
     }
 
+    [Fact]
+    public async Task TestRule_sends_testResult_for_sound_wled_and_hue_and_reports_errors()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        _config = new Config([]) with
+        {
+            Wled = new WledSettings(true, [new WledDevice("d1", "Desk", fake.Host, [new WledRule("w1", "kill", "on")])]),
+            Hue = new HueSettings(true, [new HueBridge("b1", "Bridge", "hue.local", "", [new HueRule("h1", "kill", "on", "1")])]),
+            Sound = new SoundSettings(true, [new SoundRule("s1", "kill", Path.Combine(_data, "missing.wav"), 50)]),
+        };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() => connections.StateOf(fake.Host) == WledConnectionState.ConnectedWebSocket);
+
+        // WLED success
+        _hub.Receive("""{"type":"testRule","payload":{"id":"wled","ruleId":"w1"}}""");
+        await WledTestHelpers.Until(() => { lock (_posted) return _posted.Any(p => p.Type == "testResult" && (string?)p.Payload!["ruleId"] == "w1"); });
+        lock (_posted)
+        {
+            var r = _posted.Last(p => p.Type == "testResult" && (string?)p.Payload!["ruleId"] == "w1").Payload!;
+            Assert.True((bool)r["ok"]!);
+            Assert.Equal("rule", (string?)r["kind"]);
+        }
+
+        // Hue unpaired error
+        _hub.Receive("""{"type":"testRule","payload":{"id":"hue","ruleId":"h1"}}""");
+        await WledTestHelpers.Until(() => { lock (_posted) return _posted.Any(p => p.Type == "testResult" && (string?)p.Payload!["ruleId"] == "h1"); });
+        lock (_posted)
+        {
+            var r = _posted.Last(p => p.Type == "testResult" && (string?)p.Payload!["ruleId"] == "h1").Payload!;
+            Assert.False((bool)r["ok"]!);
+            Assert.Contains("Not paired", (string?)r["error"]);
+        }
+
+        // Sound missing file error
+        _hub.Receive("""{"type":"testRule","payload":{"id":"sound","ruleId":"s1"}}""");
+        await WledTestHelpers.Until(() => { lock (_posted) return _posted.Any(p => p.Type == "testResult" && (string?)p.Payload!["ruleId"] == "s1"); });
+        lock (_posted)
+        {
+            var r = _posted.Last(p => p.Type == "testResult" && (string?)p.Payload!["ruleId"] == "s1").Payload!;
+            Assert.False((bool)r["ok"]!);
+        }
+    }
+
+    [Fact]
+    public async Task TestSteady_previews_on_wled_and_hue_and_reports_errors_when_off_or_unpaired()
+    {
+        using var fake = new FakeWled();
+        using var http = new HttpClient();
+        await using var connections = new WledConnections(NullLogger.Instance, http, Fast());
+        _hub.SteadyPreviewDuration = TimeSpan.FromMilliseconds(150);
+        _config = new Config([]) with
+        {
+            Wled = new WledSettings(true,
+            [
+                new WledDevice("d1", "Desk", fake.Host, [], new SteadyLightSettings { Mode = "spectrum" }),
+                new WledDevice("d2", "Off", fake.Host, [], new SteadyLightSettings { Mode = "off" }),
+            ]),
+            Hue = new HueSettings(true, [new HueBridge("b1", "Bridge", "hue.local", "", [], new SteadyLightSettings { Mode = "spectrum" })]),
+        };
+        _hub.Wled = connections;
+        connections.Configure(_config.Wled);
+        await WledTestHelpers.Until(() => connections.StateOf(fake.Host) == WledConnectionState.ConnectedWebSocket);
+
+        // WLED steady preview success
+        _hub.Receive("""{"type":"testSteady","payload":{"id":"wled","device":"d1","health":"critical","plates":0,"dead":false}}""");
+        await WledTestHelpers.Until(() => { lock (_posted) return _posted.Any(p => p.Type == "testResult" && (string?)p.Payload!["device"] == "d1"); });
+        lock (_posted)
+        {
+            var r = _posted.Last(p => p.Type == "testResult" && (string?)p.Payload!["device"] == "d1").Payload!;
+            Assert.True((bool)r["ok"]!);
+            Assert.Equal("steady", (string?)r["kind"]);
+        }
+
+        // WLED steady off error
+        _hub.Receive("""{"type":"testSteady","payload":{"id":"wled","device":"d2","health":"full","plates":2,"dead":false}}""");
+        await WledTestHelpers.Until(() => { lock (_posted) return _posted.Any(p => p.Type == "testResult" && (string?)p.Payload!["device"] == "d2"); });
+        lock (_posted)
+        {
+            var r = _posted.Last(p => p.Type == "testResult" && (string?)p.Payload!["device"] == "d2").Payload!;
+            Assert.False((bool)r["ok"]!);
+            Assert.Contains("turned off", (string?)r["error"]);
+        }
+
+        // Hue unpaired error
+        _hub.Receive("""{"type":"testSteady","payload":{"id":"hue","device":"b1","health":"full","plates":2,"dead":false}}""");
+        await WledTestHelpers.Until(() => { lock (_posted) return _posted.Any(p => p.Type == "testResult" && (string?)p.Payload!["device"] == "b1"); });
+        lock (_posted)
+        {
+            var r = _posted.Last(p => p.Type == "testResult" && (string?)p.Payload!["device"] == "b1").Payload!;
+            Assert.False((bool)r["ok"]!);
+            Assert.Contains("Not paired", (string?)r["error"]);
+        }
+    }
+
     static JsonObject WledDeviceJson(UiHub hub, string id) =>
         hub.Snapshot()["plugins"]!.AsArray()
             .First(p => (string?)p!["id"] == "wled")!["devices"]!.AsArray()

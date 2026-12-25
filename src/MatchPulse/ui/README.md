@@ -72,6 +72,7 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `livePreview` | `{ capturedAt, imageUrl }` (JPEG-Data-URL) | etwa jede Sekunde, solange `askLivePreview` kommt |
 | `sinks` | Liste der Ziele | nach jedem Senden (Erfolg/Fehler) |
 | `pluginStatus` | `{ id, status }` | Verbindungsänderung eines Plugins |
+| `testResult` | `{ id, ruleId?, device?, kind: "rule" \| "steady", ok, error }` | Ergebnis eines Regel- oder Dauerlicht-Tests (`testRule` / `testSteady`) |
 | `plugin` | ein Plugin wie gespeichert; bei WLED und Hue zusätzlich `error` (Text) | OBS: nach jedem `savePlugin`; WLED und Hue: nur wenn das Speichern abgelehnt wurde |
 | `wledConnection` | `{ devices: { <id>: { connection, protocol, lastContactAt, presets?, testProtocol? } } }` | Live-Verbindungsdaten von WLED ohne Toast und ohne Neuaufbau (`connection`: `connecting`, `websocket`, `http`, `reconnecting`, `disconnected` oder `null`; `protocol`: `websocket`, `http` oder `null`; `presets` nur bei Änderung; `testProtocol` nach Test und als `null` beim Zurücksetzen nach Adresswechsel: Der Host setzt es nur bei einer tatsächlich anderen Adresse zurück, nicht bei einer anderen Schreibweise wie `http://wled.local/` statt `wled.local`; die UI löscht den Wert nicht selbst) |
 | `settings` | Einstellungen | wenn sie sich außerhalb der UI ändern |
@@ -91,6 +92,8 @@ Jede Nachricht ist `{ "type": "…", "payload": … }`. Zeiten sind ISO 8601 mit
 | `sendTestEvent` | `{ sinkIds: [...] }` |
 | `savePlugin` | ein Plugin (gilt sofort) |
 | `testPlugin` | `{ id }` (WLED und Hue: `{ id, device }`; WLED prüft zusätzlich WebSocket und sendet `testProtocol` über `wledConnection`) |
+| `testRule` | `{ id, ruleId }`: führt eine WLED-, Hue- oder Sound-Regel sofort aus und meldet das Ergebnis per `testResult` |
+| `testSteady` | `{ id, device, health, plates, dead }`: zeigt den gewählten Dauerlicht-Zustand 3 s lang auf WLED oder Hue an und stellt die Lichter danach wieder her; Ergebnis per `testResult` |
 | `pairHue` | `{ device }`: koppelt die Hue Bridge, deren Knopf gerade gedrückt wurde |
 | `setLiveMonitor` | `{ enabled }` |
 | `matchNotePreview` | – (zeigt die Match-Notiz als verschiebbare Vorschau auf dem gewählten Monitor) |

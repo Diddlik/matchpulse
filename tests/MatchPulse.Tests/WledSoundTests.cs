@@ -1196,6 +1196,111 @@ public sealed class WledSoundTests
         Assert.Equal(1, controller.Segments.Count); // nothing was changed
     }
 
+    [Fact]
+    public async Task Steady_preview_shows_spectrum_colour_and_dead_brightness_and_restores_lights()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var device = SteadyDevice(host, "spectrum");
+        var sink = new WledSink(new HttpClient(controller), device, (_, e) => later.Add(e));
+
+        await sink.PreviewSteadyAsync(new PlayerState("m1", 2, "full", false), 0.15, default);
+        Assert.Equal(("[34,197,94]", 255, 0), Light(controller.Posted[0])); // #22C55E
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal(Warm, Light(controller.Posted.Last()));
+
+        await sink.PreviewSteadyAsync(new PlayerState("m1", null, null, Dead: true), 0.15, default);
+        Assert.Equal(("[255,255,255]", 40, 0), Light(controller.Posted[2])); // dead colour & brightness
+        await Until(() => later.Count >= 2);
+        Assert.Null(later[1]);
+        Assert.Equal(Warm, Light(controller.Posted.Last()));
+    }
+
+    [Fact]
+    public async Task Back_to_back_steady_previews_restore_the_state_from_before_the_first()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host, "spectrum"), (_, e) => later.Add(e));
+
+        await sink.PreviewSteadyAsync(new PlayerState("m1", 2, "full", false), 0.3, default);
+        await sink.PreviewSteadyAsync(new PlayerState("m1", 0, "critical", false), 0.15, default);
+        await Until(() => later.Count >= 1);
+        await Task.Delay(250);
+
+        Assert.Single(later);
+        Assert.Null(later[0]);
+        Assert.Equal(("[122,16,16]", 255, 0), Light(controller.Posted[1])); // #7A1010
+        Assert.Equal(Warm, Light(controller.Posted.Last()));
+    }
+
+    [Fact]
+    public async Task Steady_preview_in_sectors_mode_shows_sectors_and_restores_power_and_segments()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { On = false };
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host), (_, e) => later.Add(e));
+
+        await sink.PreviewSteadyAsync(new PlayerState("m1", 1, "middle", false), 0.15, default);
+        Assert.True(controller.On);
+        var previewSegs = controller.Segments.Where(s => (int?)s["id"] != 0).ToList();
+        Assert.Equal(4, previewSegs.Count); // health, gap, p1, p2
+        Assert.Contains(previewSegs, s => s["col"]?[0]?.ToJsonString() == "[234,179,8]"); // middle #EAB308
+        Assert.Contains(previewSegs, s => s["col"]?[0]?.ToJsonString() == "[160,32,240]"); // plate1 #A020F0
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.False(controller.On); // power restored
+        Assert.Single(controller.Segments); // only original segment 0 remains
+        Assert.Equal(0, (int)controller.Segments[0]["id"]!);
+    }
+
+    [Fact]
+    public async Task Steady_preview_in_sectors_mode_during_a_match_returns_to_live_match_state()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full"); // health green, p1 & p2 purple
+
+        await sink.PreviewSteadyAsync(new PlayerState("m1", 0, "critical", false), 0.15, default);
+        var during = controller.Segments;
+        Assert.Contains(during, s => s["col"]?[0]?.ToJsonString() == "[255,48,48]"); // critical #FF3030
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        var after = controller.Segments;
+        Assert.Contains(after, s => s["col"]?[0]?.ToJsonString() == "[34,197,94]"); // back to full #22C55E
+        Assert.Equal(2, after.Count(s => s["col"]?[0]?.ToJsonString() == "[160,32,240]")); // both plates purple again
+    }
+
+    [Fact]
+    public async Task Command_during_steady_sector_preview_is_not_overwritten_when_preview_ends()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { On = false };
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller), SectorDevice(host), (_, e) => later.Add(e));
+
+        await sink.PreviewSteadyAsync(new PlayerState("m1", 1, "full", false), 0.25, default);
+        var writesAfterPreview = controller.Writes;
+        await sink.RunAsync(new WledRule("r1", "kill", "color", Color: "#0000FF"), default);
+        Assert.True(controller.On);
+        Assert.Equal(writesAfterPreview + 1, controller.Writes);
+
+        await Until(() => later.Count >= 1);
+        await Task.Delay(50);
+        Assert.True(controller.On); // preview restore did NOT turn it back off over the newer command
+        Assert.Single(controller.Segments);
+    }
+
     /// <summary>A WLED controller: GET /json/state returns a warm white state and GET /json/info its LED count, POSTs
     /// are recorded and carried out on the segments they carry, so the end state can be compared. Reads and writes can
     /// be told to fail, a write can be held back or slowed down, and the address is free, because the steady light of a

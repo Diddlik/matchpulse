@@ -408,9 +408,27 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         });
     }
 
+    /// <summary>Previews the steady light for <paramref name="player"/> for <paramref name="durationSeconds"/>,
+    /// restoring the previous lights (or live Match steady light) afterwards.</summary>
+    internal Task PreviewSteadyAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken)
+    {
+        if (bridge.Steady.Mode == "off")
+            throw new InvalidDataException("Steady light is turned off for this Hue Bridge.");
+        if (bridge.Steady.Mode == "sectors")
+            return PreviewSteadySectorsAsync(player, durationSeconds, cancellationToken);
+        var shown = bridge.Steady.Show(player);
+        if (shown is not { } colour) return Task.CompletedTask;
+        return FlashGroupAsync(bridge.SteadyGroup, Colour(colour.Color, "solid", colour.Brightness), durationSeconds, cancellationToken);
+    }
+
     async Task FlashAsync(HueRule rule, CancellationToken cancellationToken)
     {
         if (bridge.Steady.Mode == "sectors") { await FlashSectorsAsync(rule, cancellationToken); return; }
+        await FlashGroupAsync(rule.Group, Colour(rule.Color, rule.Effect), rule.DurationSeconds, cancellationToken);
+    }
+
+    async Task FlashGroupAsync(string group, JsonObject command, double durationSeconds, CancellationToken cancellationToken)
+    {
         var slot = State;
         var flash = -1; // stays -1 when nothing is sent, so no restore takes it for the running one
         var ended = DateTime.UtcNow; // used when the gate could not even be reached: the flash is over from now
@@ -418,7 +436,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         {
             await WithGateAsync(slot, cancellationToken, async () =>
             {
-                var ids = await LightIdsAsync(rule.Group, cancellationToken);
+                var ids = await LightIdsAsync(group, cancellationToken);
                 if (ids is null) return; // the room or zone was deleted: there is nothing to flash
                 // Read before anything is taken over: when this fails nothing was sent, and the flash that is still
                 // running keeps its lamps and ends on its own time.
@@ -430,13 +448,47 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 if (slot.Claims.Any) slot.Claims.Claim(Owner(flash), ids);
                 // Keep the state from before the first of back-to-back flashes.
                 foreach (var id in ids) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
-                try { await PutAsync($"groups/{rule.Group}/action", Colour(rule.Color, rule.Effect), cancellationToken); }
+                try { await PutAsync($"groups/{group}/action", command, cancellationToken); }
                 // The flash counts from the end of the send attempt, so a slow bridge does not shorten it.
                 finally { ended = DateTime.UtcNow; }
             });
         }
         // Scheduled even when reading or sending failed, so the flash is always taken over by its end.
-        finally { _ = AfterFlashAsync(slot, ended, rule.DurationSeconds, flash); }
+        finally { _ = AfterFlashAsync(slot, ended, durationSeconds, flash); }
+    }
+
+    async Task PreviewSteadySectorsAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken)
+    {
+        var slot = State;
+        var flash = -1;
+        var ended = DateTime.UtcNow;
+        try
+        {
+            await WithGateAsync(slot, cancellationToken, async () =>
+            {
+                var pairs = SectorLamps().OrderBy(p => p.Lamp, StringComparer.Ordinal).ToList();
+                if (pairs.Count == 0) return;
+                var areas = pairs.Select(p => p.Lamp).ToList();
+                var lights = (await GetAsync("lights", cancellationToken)).AsObject();
+                HoldRoomFlash(slot);
+                flash = ++slot.Flash;
+                slot.FlashRunning = true;
+                slot.Sent.Clear();
+                foreach (var id in areas) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
+                try
+                {
+                    slot.Claims.Claim(Owner(flash), areas);
+                    foreach (var (id, sector) in pairs)
+                    {
+                        var shown = bridge.Steady.ShowSector(sector, player);
+                        var body = shown is { } colour ? Colour(colour.Color, "solid", colour.Brightness) : Off();
+                        await PutAsync($"lights/{id}/state", body, cancellationToken);
+                    }
+                }
+                finally { ended = DateTime.UtcNow; }
+            });
+        }
+        finally { if (flash >= 0) _ = AfterSectorFlashAsync(slot, ended, durationSeconds, flash); }
     }
 
     /// <summary>A flash in the sectors mode: with a target on the sector's lamps alone, without one on the rule's room

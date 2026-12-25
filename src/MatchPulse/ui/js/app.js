@@ -130,7 +130,8 @@
     hexDraft: '', justSaved: false, diagIdx: 0, confirmClear: false,
     autoRefresh: true, logFilter: 'all', plugSel: 'obs', obsTab: 'conn', devSel: {}, newApp: '', liveIdx: -1, toast: '',
     livePreview: false, preview: null, ffmpeg: null, obsShortcutCond: null, obsReplayOpen: null,
-    steadyDraft: {}, plugError: {} // steady lights not saved yet (by plugin|device), refused saves (by plugin)
+    steadyDraft: {}, plugError: {}, // steady lights not saved yet (by plugin|device), refused saves (by plugin)
+    testingRule: null, testingSteady: null, steadyPreview: { health: 'full', plates: 2, dead: false }
   };
 
   // ---------- Abgeleitete Werte ----------
@@ -510,6 +511,18 @@
           ${hue && !(d.lights || []).length ? `<span class="small muted">${esc(t('st_no_lamps'))}</span>` : ''}
           ${s.sectors.map((x, i) => steadySector(p, d, x, i, errors[i])).join('') || `<span class="small err-text">${esc(t('st_e_none'))}</span>`}
         </div>` : ''}
+        ${on ? `<div class="rule">
+          <span class="small muted">${esc(t('st_preview'))}</span>
+          <select class="select" aria-label="${esc(t('st_preview'))}" data-change="stPrevStatus">
+            ${STEADY_LEVELS.map((level) => `<option value="${level}" ${!S.steadyPreview.dead && S.steadyPreview.health === level ? 'selected' : ''}>${esc(t('st_health_' + level))}</option>`).join('')}
+            <option value="dead" ${S.steadyPreview.dead ? 'selected' : ''}>${esc(t('st_prev_dead'))}</option>
+          </select>
+          ${(s.mode === 'spectrum' || s.mode === 'sectors') && !S.steadyPreview.dead ? `<select class="select" aria-label="${esc(t('st_plates_2'))}" data-change="stPrevPlates">
+            ${[0, 1, 2].map((n) => `<option value="${n}" ${S.steadyPreview.plates === n ? 'selected' : ''}>${esc(t('st_plates_' + n))}</option>`).join('')}
+          </select>` : ''}
+          <button type="button" class="btn s" data-act="testSteady" style="gap:6px;margin-left:auto" ${steadyUnsaved(p, d) || S.testingSteady === steadyKey(p, d) || !d.host || (hue && !d.paired) ? 'disabled' : ''}><svg width="11" height="11" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg><span>${esc(t(S.testingSteady === steadyKey(p, d) ? 'pl_testing' : 'st_test'))}</span></button>
+          <span class="small muted rule-note">${esc(t('st_test_hint'))}</span>
+        </div>` : ''}
         <ul class="small muted" style="margin:0;padding-left:20px"><li>${esc(t('st_hint_multiplayer'))}</li><li>${esc(t('st_hint_english'))}</li></ul>
       </div>`;
   }
@@ -736,7 +749,7 @@
                 <select class="select" aria-label="${esc(t('so_sound'))}" data-change="soSound" data-id="${esc(r.id)}">${['ding', 'double', 'low', 'fanfare', 'file'].map((x) => `<option value="${x}" ${(x === 'file' ? soIsFile(r.sound) : r.sound === x) ? 'selected' : ''}>${esc(t('so_' + x))}</option>`).join('')}</select>
                 ${soIsFile(r.sound) ? `<input class="input mono" type="text" style="flex:1 1 200px" placeholder="C:\\Sounds\\kill.wav" aria-label="${esc(t('so_file'))}" value="${esc(r.sound === 'file' ? '' : r.sound)}" data-change="soFile" data-id="${esc(r.id)}">` : ''}
                 <label class="row-flex small muted" style="gap:8px">${esc(t('au_vol'))}<input class="range" type="range" min="0" max="100" step="5" value="${r.volume}" data-change="soVolume" data-id="${esc(r.id)}" style="width:120px"><span class="num">${r.volume} %</span></label>
-                <span class="row-flex" style="gap:6px;flex-wrap:nowrap;margin-left:auto"><button type="button" class="icon-btn" aria-label="${esc(t('pl_try'))}" title="${esc(t('pl_try'))}" data-act="testRule" data-arg="${esc(r.id)}"><svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg></button>
+                <span class="row-flex" style="gap:6px;flex-wrap:nowrap;margin-left:auto"><button type="button" class="btn s" title="${esc(t('pl_try'))}" data-act="testRule" data-arg="${esc(r.id)}" ${S.testingRule === r.id ? 'disabled' : ''} style="gap:6px"><svg width="11" height="11" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg><span>${esc(t(S.testingRule === r.id ? 'pl_testing' : 'pl_test_rule'))}</span></button>
                   <button type="button" class="icon-btn" aria-label="${esc(t('pl_remove_rule'))}" data-act="removeRule" data-arg="${esc(r.id)}">${X_ICON}</button></span>
               </div>` : ''}${p.id === 'sound' ? '' : `
                 <select class="select" aria-label="${esc(t('pl_action'))}" data-change="ruleAction" data-id="${esc(r.id)}">${actions.filter((a) => !steadyOn || a === 'flash' || a === r.action).map((a) => `<option value="${a}" ${r.action === a ? 'selected' : ''}>${esc(t('a_' + a))}</option>`).join('')}</select>
@@ -748,7 +761,7 @@
                 ${p.devices && r.action === 'flash' ? `<select class="select" aria-label="${esc(t('wl_effect'))}" data-change="wlEffect" data-id="${esc(r.id)}">${(p.id === 'hue' ? ['solid', 'blink'] : ['solid', 'blink', 'strobe']).map((x) => `<option value="${x}" ${r.effect === x ? 'selected' : ''}>${esc(t('wl_fx_' + x))}</option>`).join('')}</select>
                   <label class="row-flex small muted" style="gap:6px">${esc(t('pl_for'))}<input class="input num" type="number" min="0.1" max="30" step="0.5" style="width:70px" value="${r.durationSeconds}" data-change="wlDuration" data-id="${esc(r.id)}">s</label>` : ''}
                 ${p.id === 'wled' && r.action === 'preset' ? (() => { const wd = wlDev(p); const pn = wlPresetName(wd, r.preset); return `<label class="row-flex small muted" style="gap:6px">${esc(t('wl_preset'))}<input class="input num" type="number" min="1" max="250" style="width:70px" value="${r.preset}" data-change="wlPreset" data-id="${esc(r.id)}"></label><span class="small muted ellipsis" style="max-width:220px${pn ? '' : ';display:none'}" data-wled-preset="${esc(wd.id)}" data-preset-num="${esc(r.preset)}">${esc(pn)}</span>`; })() : ''}
-                ${p.devices ? `<span class="row-flex" style="gap:6px;flex-wrap:nowrap;margin-left:auto"><button type="button" class="icon-btn" aria-label="${esc(t('pl_try'))}" title="${esc(t('pl_try'))}" data-act="testRule" data-arg="${esc(r.id)}"><svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg></button>
+                ${p.devices ? `<span class="row-flex" style="gap:6px;flex-wrap:nowrap;margin-left:auto"><button type="button" class="btn s" title="${esc(t('pl_try'))}" data-act="testRule" data-arg="${esc(r.id)}" ${S.testingRule === r.id ? 'disabled' : ''} style="gap:6px"><svg width="11" height="11" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg><span>${esc(t(S.testingRule === r.id ? 'pl_testing' : 'pl_test_rule'))}</span></button>
                   <button type="button" class="icon-btn" aria-label="${esc(t('pl_remove_rule'))}" data-act="removeRule" data-arg="${esc(r.id)}">${X_ICON}</button></span>
               </div>` : ''}${p.devices ? '' : `
                 ${paramPh[r.action] ? `<input class="input" type="text" style="flex:1 1 140px" placeholder="${esc(t(paramPh[r.action]))}" aria-label="${esc(t(paramPh[r.action]))}" value="${esc(r.param)}" data-change="ruleParam" data-id="${esc(r.id)}">` : ''}
@@ -1071,7 +1084,13 @@
       : p.id === 'hue' ? { id: uid('r'), event: 'kill', action: 'flash', group: '0', color: '#FF0000', effect: 'blink', durationSeconds: 1.5, scene: '' }
       : p.id === 'sound' ? { id: uid('r'), event: 'kill', sound: 'ding', volume: 80 }
       : { id: uid('r'), event: 'kill', action: p.id === 'obs' ? 'start_recording' : 'duck', param: '', text: '', delaySeconds: 0, durationSeconds: 0 }); }),
-    testRule: (id) => B.send('testRule', { id: curPlug().id, ruleId: id }),
+    testRule: (id) => { S.testingRule = id; B.send('testRule', { id: curPlug().id, ruleId: id }); },
+    testSteady: () => {
+      const p = curPlug(), d = wlDev(p);
+      if (!d) return;
+      S.testingSteady = steadyKey(p, d);
+      B.send('testSteady', { id: p.id, device: d.id, health: S.steadyPreview.dead ? null : S.steadyPreview.health, plates: S.steadyPreview.dead ? null : S.steadyPreview.plates, dead: S.steadyPreview.dead });
+    },
     removeRule: (id) => editPlug((p) => { const rules = rulesOf(p); rules.splice(rules.findIndex((r) => r.id === id), 1); }),
     liveOn: () => { S.settings.liveMonitor = true; S.draft.liveMonitor = true; S.liveIdx = -1; B.send('setLiveMonitor', { enabled: true }); },
     liveStep: (d) => { const n = liveHighlights().length; if (!n) return; const cur = S.liveIdx < 0 ? n - 1 : S.liveIdx; S.liveIdx = (cur + Number(d) + n) % n; },
@@ -1171,6 +1190,8 @@
     stLed: (v, el) => editSteady((s) => { s.sectors[Number(el.dataset.idx)][el.dataset.key] = v === '' ? '' : Number(v); }), // kept as typed; sectorErrors says what is wrong
     stLamp: (v, el) => editSteady((s) => { const x = s.sectors[Number(el.dataset.idx)], id = el.dataset.id; x.lights = x.lights.filter((l) => l !== id).concat(el.checked ? [id] : []); }),
     stGroup: (v) => editPlug((p) => { wlDev(p).steadyGroup = v; }, 'hue'),
+    stPrevStatus: (v) => { S.steadyPreview.dead = v === 'dead'; if (!S.steadyPreview.dead) S.steadyPreview.health = v; },
+    stPrevPlates: (v) => { S.steadyPreview.plates = Number(v); },
     ruleTarget: (v, el) => editPlug((p) => { rulesOf(p).find((r) => r.id === el.dataset.id).target = v; }),
     soSound: (v, el) => editPlug((p) => { p.rules.find((r) => r.id === el.dataset.id).sound = v; }, 'sound'),
     soFile: (v, el) => editPlug((p) => { p.rules.find((r) => r.id === el.dataset.id).sound = v.trim().replace(/^"|"$/g, '') || 'file'; }, 'sound'),
@@ -1282,6 +1303,11 @@
     },
     pluginStatus: ({ id, status, lastError, devices }) => { S.plugins = S.plugins.map((p) => (p.id === id ? Object.assign({}, p, { status, lastError: lastError || null },
       devices && p.devices ? { devices: p.devices.map((d) => Object.assign({}, d, devices[d.id] || {})) } : {}) : p)); if (status !== 'error' && id !== 'sound') toast(t(id === 'obs' ? 'obs_ok' : id === 'homeassistant' ? 'ha_ok' : id === 'wled' ? 'wl_ok' : id === 'hue' ? 'hu_ok' : 'mq_ok')); },
+    testResult: (r) => {
+      if (r.kind === 'rule' && S.testingRule === r.ruleId) S.testingRule = null;
+      if (r.kind === 'steady') S.testingSteady = null;
+      toast(r.ok ? t(r.kind === 'steady' ? 'st_test_ok' : 'pl_test_ok') : (r.error || t('pl_test_err')));
+    },
     settings: applyHostSettings,
     diagnostics: (list) => { S.diagnostics = list; },
     hostProblems: (list) => { S.hostProblems = list; },

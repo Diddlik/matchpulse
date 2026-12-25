@@ -139,6 +139,8 @@
       log(ok ? 'INFO' : 'WARN', id === 'obs' ? 'OBS WebSocket ' + (ok ? 'connected' : 'connection failed') + ' (' + p.config.host + ':' + p.config.port + ')' : 'Audio control ready');
       emitCopy({ type: 'pluginStatus', payload: { id, status: p.status } });
     }, 500); },
+    testRule: ({ id, ruleId }) => later(() => emitCopy({ type: 'testResult', payload: { id, ruleId, kind: 'rule', ok: true, error: null } }), 300),
+    testSteady: ({ id, device }) => later(() => emitCopy({ type: 'testResult', payload: { id, device, kind: 'steady', ok: true, error: null } }), 300),
     setLiveMonitor: ({ enabled }) => { db.settings.liveMonitor = enabled; log('INFO', enabled ? 'Live monitor on: kill images are captured' : 'Live monitor off'); },
     openLiveWindow: () => log('INFO', 'Live monitor window requested'),
     askLivePreview: () => {},
