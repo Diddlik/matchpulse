@@ -201,7 +201,7 @@ Eight REDSEC recordings (2560×1440, German, about 41,500 checks at 10 per secon
 
 ## Addendum: Plates and health re-evaluated, native layout (ticket MP-462240FCC5A5, 2026-12-26)
 
-**The newly added recordings were not evaluated.** `samples/` is not under version control and was missing in the worktree of this job, so none of the new recordings could be opened. This addendum covers the 17 REDSEC clips in `fixtures/clips` only (12 German at 2560×1440, 5 English at 1920×1080; 113.6 s, 1,136 checks at 10 per second; the German ones again scaled to 1920×1080, 776 checks). For every check the evaluation logged the fill, the plate shares of both layouts, the Game Events and the Player State. The new recordings still have to be run the same way.
+**The newly added recordings were not evaluated.** `samples/` is not under version control and was missing in the worktree of this job, so none of the new recordings could be opened. This addendum covers the 17 REDSEC clips in `fixtures/clips` only (12 German at 2560×1440, 5 English at 1920×1080; 113.6 s, 1,136 checks at 10 per second; the German ones again scaled to 1920×1080, 776 checks). For every check the evaluation logged the fill, the plate shares of both layouts, the Game Events and the Player State. The new recordings still have to be run the same way; see "Evaluating recordings" below.
 
 **Usual layout:** no wrong, missed or stuck value on the German clips, and the same readings at both sizes (fill within 2 points). All failures were in the reading of the native 1920×1080 layout, which also runs on German recordings until the usual bar has been read for 3 checks.
 
@@ -223,3 +223,18 @@ Rules of the native layout now:
 - **Plates.** A block counts by its filled columns (most core rows purple) instead of its share of purple pixels: 0.70-1.0 for filled blocks, at most 0.034, for single checks, under the critical frame.
 
 Remaining limits: healing and a damaged plate are not on any clip of the native layout; the English clips have no spectate label (see above); in `en_squad-credit_redsec-en2` about half of the checks have no clean fill, because camera movement and compression smear the bar.
+
+### Evaluating recordings
+
+`SampleRecordingTests` runs whole recordings through the Match Detector at 10 checks per second. It does nothing unless `MATCHPULSE_SAMPLES` names their folder, and it contacts no Event Sink. In PowerShell, after a build:
+
+```
+$env:MATCHPULSE_SAMPLES = "<folder with the .mkv and .mp4 files>"
+$env:MATCHPULSE_SAMPLES_FILES = "2026-12-*"    # optional, default: all
+$env:MATCHPULSE_SAMPLES_LANGUAGE = "de"        # optional, default: de
+dotnet test MatchPulse.slnx --no-build --filter "FullyQualifiedName~SampleRecordingTests" --logger "console;verbosity=detailed"
+```
+
+It prints per recording the size, the Game Events, the Player States and every stretch of 1 s or more without a health reading. A CSV per recording in `TestResults/samples` under the test's output folder holds every check: plates and health as read from that frame alone, the Game Events and the Player State. The test does not judge the values: a jump in the CSV, an event without a change on screen or a long unread stretch has to be looked up in the video at that second. Unread also covers no Match, a hidden panel, death and spectating.
+
+Checked on the 5 English clips: it shows the limits above, for example 20 of 45 checks with a health reading in `en_squad-credit_redsec-en2`, and nothing read in `en_defeat_redsec-en2` on its own, because it starts at critical health without plates.

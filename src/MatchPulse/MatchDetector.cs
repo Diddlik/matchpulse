@@ -151,6 +151,10 @@ public sealed class MatchDetector
     /// before the first value is known; while the spectate label shows the last state stands. Internal: it is not part of
     /// the public JSON contract.</summary>
     internal event Action<PlayerState>? StateChanged;
+
+    /// <summary>What the last frame alone showed, before any confirmation: the plate count and the health percent, each null
+    /// while it was not read (no Match, no bar, dead, spectating or unreadable). For evaluating recordings.</summary>
+    internal (int? Plates, int? Percent) LastReading { get; private set; }
     PlayerState? _state; // the last reported state of the running Match, null outside a Match
 
     /// <param name="killCounterFlash">Use the REDSEC kill counter flash as a fallback; off where there is no counter bar.</param>
@@ -171,6 +175,7 @@ public sealed class MatchDetector
     public IReadOnlyList<GameEvent> Process(Frame frame)
     {
         if (frame.Image.Size() != _frameSize) LoadTemplates(frame.Image.Size());
+        LastReading = default;
         var events = new List<GameEvent>();
         var hud = GrayScore(frame.Image, Cue.InMatchHud, _inMatchHud) >= Cue.InMatchHud.Threshold;
         var mpHud = (ColourShare(frame.Image, Cue.MpScoreBlue, TeamBlue) >= Cue.MpScoreBlue.Threshold
@@ -250,7 +255,8 @@ public sealed class MatchDetector
         if (!native) _nativeBar.Reset();
         _nativeRead |= nativePlates is not null || nativePercent is not null;
         var percent = native ? nativePercent : usual;
-        if ((native ? nativePlates : usual is null ? null : UsualPlates(frame.Image)) is { } plates)
+        LastReading = (native ? nativePlates : usual is null ? null : UsualPlates(frame.Image), percent);
+        if (LastReading.Plates is { } plates)
         {
             if (_plates.Update(plates, frame.Timestamp) is { } change)
             {

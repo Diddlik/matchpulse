@@ -377,6 +377,18 @@ public class HealthDetectionTests
         Assert.Equal([(0, "full"), ((int?)null, (string?)null), (0, "middle")], states.Select(s => (s.Plates, s.Health)).ToList());
     }
 
+    [Fact]
+    public void LastReading_holds_the_single_check_and_is_empty_without_a_bar()
+    {
+        var detector = new MatchDetector();
+        RunWith(detector, Plate("plates-one.png", 1));
+        Assert.Equal(1, detector.LastReading.Plates);
+        Assert.Equal(100, detector.LastReading.Percent);
+
+        detector.Process(new Frame(Start.AddSeconds(0.1), BlankFrame()));
+        Assert.Equal((null, null), detector.LastReading);
+    }
+
     static Mat[] At(int width, int height, Mat[] frames)
     {
         var frame = frames[0].Width == width ? frames[0] : frames[0].Resize(new Size(width, height), 0, 0, frames[0].Width > width ? InterpolationFlags.Area : InterpolationFlags.Linear);
