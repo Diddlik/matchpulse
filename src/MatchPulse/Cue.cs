@@ -89,6 +89,30 @@ public sealed record Cue(string Name, string Template, Rect2d SearchRegion, doub
     /// bar's colour along the fill, there is no bar but a scene of that colour.</summary>
     public static readonly Cue HealthGap = new("health_gap", "", new Rect2d(672 / 2560.0, 1326.5 / 1440.0, 240 / 2560.0, 4.5 / 1440.0), 0.5, 1);
 
+    /// <summary>REDSEC: the strip just left of the health bar. A bar begins at its own left edge: when this has the bar's
+    /// colour too, the region shows the end of a bar that begins further left (<see cref="HealthLevelShifted"/>).</summary>
+    public static readonly Cue HealthBefore = new("health_before", "", new Rect2d(652 / 2560.0, 1332 / 1440.0, 16 / 2560.0, 10 / 1440.0), 0.5, 1);
+
+    // The shifted layout: the same panel in the same size, height and colours, 213 px (of 2560) further left, beside a smaller
+    // minimap. Health bar x 459-698, plate blocks x 459-576 and 580-699, measured on three uploads (docs/poc/01-report.md).
+    const double Shift = 213 / 2560.0;
+    static Cue Shifted(Cue cue) => cue with { Name = cue.Name + "_shifted", SearchRegion = cue.SearchRegion with { X = cue.SearchRegion.X - Shift } };
+
+    /// <summary><see cref="PlatesLeft"/> in the shifted layout.</summary>
+    public static readonly Cue PlatesLeftShifted = Shifted(PlatesLeft);
+
+    /// <summary><see cref="PlatesRight"/> in the shifted layout.</summary>
+    public static readonly Cue PlatesRightShifted = Shifted(PlatesRight);
+
+    /// <summary><see cref="HealthLevel"/> in the shifted layout.</summary>
+    public static readonly Cue HealthLevelShifted = Shifted(HealthLevel);
+
+    /// <summary><see cref="HealthGap"/> in the shifted layout.</summary>
+    public static readonly Cue HealthGapShifted = Shifted(HealthGap);
+
+    /// <summary><see cref="HealthBefore"/> in the shifted layout.</summary>
+    public static readonly Cue HealthBeforeShifted = Shifted(HealthBefore);
+
     /// <inheritdoc cref="HealthLevel"/> In the native 1920x1080 layout, x 304-486, y 998-1008, the paler green band and near-white.</summary>
     public static readonly Cue HealthLevelNative = new("health_level_native", "", new Rect2d(304 / 1920.0, 998 / 1080.0, 182 / 1920.0, 10 / 1080.0), 0, 3);
 

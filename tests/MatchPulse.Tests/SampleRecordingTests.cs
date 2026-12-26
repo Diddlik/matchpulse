@@ -16,7 +16,7 @@ public class SampleRecordingTests(ITestOutputHelper output)
         if (Environment.GetEnvironmentVariable("MATCHPULSE_SAMPLES") is not { Length: > 0 } folder) return;
         var language = Environment.GetEnvironmentVariable("MATCHPULSE_SAMPLES_LANGUAGE") is { Length: > 0 } set ? set : "de";
         var pattern = Environment.GetEnvironmentVariable("MATCHPULSE_SAMPLES_FILES") is { Length: > 0 } files ? files : "*";
-        var videos = Directory.GetFiles(folder, pattern).Where(f => Path.GetExtension(f).ToLowerInvariant() is ".mkv" or ".mp4").Order().ToList();
+        var videos = Directory.GetFiles(folder, pattern).Where(f => Path.GetExtension(f).ToLowerInvariant() is ".mkv" or ".mp4" or ".webm").Order().ToList();
         Assert.NotEmpty(videos);
         var results = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "TestResults", "samples")).FullName;
 

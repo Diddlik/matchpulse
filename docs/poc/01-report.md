@@ -201,7 +201,34 @@ Eight REDSEC recordings (2560×1440, German, about 41,500 checks at 10 per secon
 
 ## Addendum: Plates and health re-evaluated, native layout (ticket MP-462240FCC5A5, 2026-12-26)
 
-**The newly added recordings were not evaluated.** `samples/` is not under version control and was missing in the worktree of this job, so none of the new recordings could be opened. This addendum covers the 17 REDSEC clips in `fixtures/clips` only (12 German at 2560×1440, 5 English at 1920×1080; 113.6 s, 1,136 checks at 10 per second; the German ones again scaled to 1920×1080, 776 checks). For every check the evaluation logged the fill, the plate shares of both layouts, the Game Events and the Player State. The new recordings still have to be run the same way; see "Evaluating recordings" below.
+This addendum has two parts: the recordings in `samples/` (not under version control) and, below, the 17 clips in `fixtures/clips`.
+
+### The recordings in `samples/`
+
+All 28 recordings were run through the Match Detector at 10 checks per second (see "Evaluating recordings" below): 11 new ones of 2026-12-25 and 26, the 8 of 2026-12-22 and 23, the 6 of 2026-11-26 and the 3 uploads in `samples/peter`. All are 16:9 with the German HUD at 60 fps, 2560×1440 except one upload at 1920×1080. For the December recordings and the uploads every plate and health change was compared with the picture 0.3 s before to 0.2 s after it, as were the unread and jumping checks.
+
+| Recordings | Wrong before | Cause | Now |
+|---|---|---|---|
+| all of 2026-12-25 and 26 with a redeploy (`2026-12-25 21-53-16` at 50.6 s, `22-15-51` at 355 s, `2026-12-26 00-15-48` at 91 s) | `plates_zero` followed by `plates_one` 0.5 s later, or 0 plates learned after a death and then `plates_one` | when the panel comes back, the health bar is full at once, but the plate row is missing or empty and fills 0.3-0.6 s later | no plates beside a bar of at least 95 % count only once the panel has been back for 1 s after an absence of 1 s or more; plates that are there, and none at half health after a revive, count at once. No event sent for these redeploys |
+| 7 checks in the December recordings (`2026-12-25 22-15-51` at 294.5 s) | 1-6 % for a bar of 15-32 % | for about 0.1 s the fill turns from green to white as a bright grey (S 39-61, V 177-191), and only the salmon alarm frame at the bar's left edge matched | the grey fill is read when it follows such an edge. A real last sliver has a dark bar beside it (V up to 145) and still reads 1-2 % |
+| the 3 uploads in `samples/peter` | health "critical" at 10-14 % and at most one plate for the whole Match | the shifted layout: the same panel 213 px (of 2560) further left, bar x 459-698. The usual regions saw only its right end | read in regions of its own, see below |
+| the same | about half of each pulse at critical health unread | with these colour settings the bar is a saturated red (H 0-5, S 225-255, V 226-255) instead of salmon | read as a last resort, up to 35 % (the bar turns red at about a third). On the other 19 December recordings it matches 4 single checks |
+
+**Finding the layout.** A bar counts only where it begins: until the layout is settled, nothing is read when the strip left of the region (`HealthBefore`, 16 px) has the bar's colour. The shifted layout is used after 3 consecutive checks with a bar of at least 25 % or a plate block of at least 40 %, and only while the usual bar is not on screen. If the usual bar shows for 3 checks after all, the shifted one was the minimap, and what was read there is withdrawn as for the native layout.
+
+@@RESULT@@
+
+**What unread stretches are.** The panel is really hidden in the inventory, on the scoreboard, while knocked down, dead or spectating and during a redeploy. On the 19 December recordings of 2560×1440 the longest unread run with the bar on screen is a single check in a colour change.
+
+Remaining limits:
+
+- A value shown for fewer than 3 checks is not confirmed. When the Player is knocked down within 0.3 s, the last level before the panel disappears may be missing (`2026-12-25 21-53-16` at 42.3 s: 52 % for one check), and the Player State keeps the value before it until the panel is back.
+- As the white of healing fades to green, a bar can read too low for one check (100 % as 7 %, `2026-12-25 22-15-51` at 194.3 s).
+- Other panel positions, as a different HUD or minimap size may give, are not known and not read. In the shifted layout no English recording was available.
+
+### The clips in `fixtures/clips`
+
+These are 12 German clips at 2560×1440 and 5 English ones at 1920×1080 (113.6 s, 1,136 checks at 10 per second; the German ones again scaled to 1920×1080, 776 checks). For every check the evaluation logged the fill, the plate shares of both layouts, the Game Events and the Player State.
 
 **Usual layout:** no wrong, missed or stuck value on the German clips, and the same readings at both sizes (fill within 2 points). All failures were in the reading of the native 1920×1080 layout, which also runs on German recordings until the usual bar has been read for 3 checks.
 
@@ -229,8 +256,8 @@ Remaining limits: healing and a damaged plate are not on any clip of the native 
 `SampleRecordingTests` runs whole recordings through the Match Detector at 10 checks per second. It does nothing unless `MATCHPULSE_SAMPLES` names their folder, and it contacts no Event Sink. In PowerShell, after a build:
 
 ```
-$env:MATCHPULSE_SAMPLES = "<folder with the .mkv and .mp4 files>"
-$env:MATCHPULSE_SAMPLES_FILES = "2026-12-*"    # optional, default: all
+$env:MATCHPULSE_SAMPLES = "<folder with the .mkv, .mp4 and .webm files>"
+$env:MATCHPULSE_SAMPLES_FILES = "2026-12-*"    # optional, default: all; subfolders are not searched
 $env:MATCHPULSE_SAMPLES_LANGUAGE = "de"        # optional, default: de
 dotnet test MatchPulse.slnx --no-build --filter "FullyQualifiedName~SampleRecordingTests" --logger "console;verbosity=detailed"
 ```

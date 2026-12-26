@@ -377,6 +377,146 @@ public class HealthDetectionTests
         Assert.Equal([(0, "full"), ((int?)null, (string?)null), (0, "middle")], states.Select(s => (s.Plates, s.Health)).ToList());
     }
 
+    // After a redeploy the panel is back with a full health bar and an empty plate row, which fills 0.3-0.5 s later (2026-12-25 21-53-16 at 50.6 s, and at
+    // every redeploy of the recordings of 2026-12-25 and 26).
+    [Theory]
+    [InlineData(2560, 1440)]
+    [InlineData(1920, 1080)]
+    public void A_redeploy_that_fills_the_plate_row_late_yields_no_plates_zero(int width, int height)
+    {
+        var (events, states) = EventsAndStates(At(width, height, Plate("plates-one.png", 10)), At(width, height, Blank(50)),
+            At(width, height, Plate("redeploy-plates-empty.png", 5)), At(width, height, Plate("plates-one.png", 10)));
+
+        Assert.Empty(events);
+        Assert.Equal([(1, "full")], states.Select(s => (s.Plates, s.Health)).ToList());
+    }
+
+    [Theory]
+    [InlineData(2560, 1440)]
+    [InlineData(1920, 1080)]
+    public void After_a_death_the_late_plate_row_is_not_learned_as_no_plates(int width, int height)
+    {
+        var (events, states) = EventsAndStates(At(width, height, Plate("plates-one.png", 10)), At(width, height, Spectating(100, 6)), At(width, height, Blank(60)),
+            At(width, height, Plate("redeploy-plates-empty.png", 5)), At(width, height, Plate("plates-one.png", 10)));
+
+        Assert.Equal(["death"], events.Select(e => e.Type));
+        Assert.DoesNotContain(states, s => s.Plates == 0);
+        Assert.Equal((1, "full", false), (states[^1].Plates, states[^1].Health, states[^1].Dead));
+    }
+
+    [Fact]
+    public void Plates_really_gone_beside_a_full_bar_still_count_after_the_panel_comes_back()
+    {
+        // Held for a second after every return, not only the first; while the bar stays on screen nothing is held.
+        var gone = Run(Plate("plates-one.png", 10), Blank(50), Plate("redeploy-plates-empty.png", 20), Plate("plates-one.png", 10), Blank(50), Plate("redeploy-plates-empty.png", 20));
+        Assert.Equal(["plates_zero", "plates_one", "plates_zero"], gone.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(7), Start.AddSeconds(8), Start.AddSeconds(15)], gone.Select(e => e.OccurredAt));
+
+        var direct = Run(Plate("plates-one.png", 10), Plate("redeploy-plates-empty.png", 10));
+        Assert.Equal(Start.AddSeconds(1), Assert.Single(direct).OccurredAt);
+    }
+
+    [Fact]
+    public void A_revive_at_half_health_reports_missing_plates_at_once()
+    {
+        var events = Run(Plate("plates-one.png", 10), Blank(50), Plate("plates-zero.png", 10)); // 48 %
+
+        Assert.Equal(["plates_zero", "health_middle"], events.Select(e => e.Type));
+        Assert.All(events, e => Assert.Equal(Start.AddSeconds(6), e.OccurredAt));
+    }
+
+    [Theory]
+    [InlineData(2560, 1440)]
+    [InlineData(1920, 1080)]
+    public void The_edge_of_the_alarm_frame_is_not_read_as_one_percent(int width, int height)
+    {
+        // 2026-12-25 22-15-51 at 294.5 s: the fill turns from green to white and only the frame's salmon edge matched.
+        var events = Run(At(width, height, Health(100, 10)), At(width, height, Plate("critical-turning.png", 3)));
+
+        var critical = Assert.Single(events, e => e.Type.StartsWith("health_"));
+        Assert.Equal("health_critical", critical.Type);
+        Assert.InRange(int.Parse(critical.Data["health"]), 17, 21);
+    }
+
+    [Theory]
+    [InlineData(2560, 1440)]
+    [InlineData(1920, 1080)]
+    public void A_real_last_sliver_of_health_is_read_as_such(int width, int height)
+    {
+        // 2026-12-25 22-15-51 at 330.9 s.
+        var events = Run(At(width, height, Health(100, 10)), At(width, height, Plate("critical-sliver.png", 3)));
+
+        Assert.InRange(int.Parse(Assert.Single(events, e => e.Type.StartsWith("health_")).Data["health"]), 1, 3);
+    }
+
+    // The shifted layout: the same panel 213 px (of 2560) further left (three uploads of 2026-11-29 to 2026-12-10). The usual
+    // regions saw only the end of its bar: about 12 % and one plate for the whole Match.
+    [Theory]
+    [InlineData(2560, 1440)]
+    [InlineData(1920, 1080)]
+    public void The_panel_further_left_is_read_with_both_plates_and_its_whole_bar(int width, int height)
+    {
+        var (events, states) = EventsAndStates(At(width, height, ShiftedSnippet("shifted-plates-two.png", 10)),
+            At(width, height, ShiftedSnippet("shifted-middle.png", 10)), At(width, height, ShiftedSnippet("shifted-critical-red.png", 10)));
+
+        Assert.Equal(["plates_zero", "health_middle", "health_critical"], events.Select(e => e.Type));
+        Assert.Equal([Start.AddSeconds(1), Start.AddSeconds(1), Start.AddSeconds(2)], events.Select(e => e.OccurredAt));
+        Assert.InRange(int.Parse(events[1].Data["health"]), 53, 55);
+        Assert.InRange(int.Parse(events[2].Data["health"]), 13, 15); // drawn in a saturated red with these colour settings
+        Assert.Equal([(2, "full"), (0, "middle"), (0, "critical")], states.Select(s => (s.Plates, s.Health)).ToList());
+    }
+
+    [Fact]
+    public void The_layout_is_found_again_in_the_next_Match()
+    {
+        var detector = new MatchDetector();
+        var states = new List<PlayerState>();
+        detector.StateChanged += states.Add;
+        RunWith(detector, ShiftedSnippet("shifted-plates-two.png", 10));
+        detector.GameExited(Start.AddSeconds(1.1));
+        RunWith(detector, Plate("plates-one.png", 10));
+        detector.GameExited(Start.AddSeconds(1.1));
+        RunWith(detector, ShiftedSnippet("shifted-middle.png", 10));
+
+        Assert.Equal([(2, "full"), (1, "full"), (0, "middle")], states.Select(s => (s.Plates, s.Health)).ToList());
+    }
+
+    [Fact]
+    public void A_bar_like_shape_where_the_shifted_panel_lies_gives_way_to_the_usual_bar()
+    {
+        // The minimap of the usual layout lies there.
+        var minimap = BlankFrame();
+        Cv2.Rectangle(minimap, Cue.HealthLevelShifted.Region(minimap.Size()), new Scalar(0, 200, 0), -1);
+        var (events, states) = EventsAndStates(Enumerable.Repeat(minimap, 10).ToArray(), Health(50, 10), Health(10, 10));
+
+        Assert.Equal(["health_critical"], events.Select(e => e.Type));
+        Assert.Equal([(0, "full"), ((int?)null, (string?)null), (0, "middle"), (0, "critical")], states.Select(s => (s.Plates, s.Health)).ToList());
+    }
+
+    [Theory]
+    [InlineData(10, "critical")]
+    [InlineData(100, "full")]
+    public void A_usual_bar_is_read_from_the_first_check_of_a_Match(int percent, string level)
+    {
+        var (events, states) = EventsAndStates(Health(percent, 3));
+
+        Assert.Empty(events);
+        Assert.Equal(level, Assert.Single(states).Health);
+    }
+
+    [Fact]
+    public void A_long_red_run_is_a_scene_and_no_health()
+    {
+        // The bar turns red at about a third; fire has the same colour.
+        var fire = BlankFrame();
+        var region = Cue.HealthLevel.Region(fire.Size());
+        Cv2.Rectangle(fire, new Rect(region.X, region.Y, region.Width / 2, region.Height), new Scalar(0, 0, 255), -1);
+
+        Assert.Empty(Run(Health(100, 10), Enumerable.Repeat(fire, 10).ToArray()));
+    }
+
+    static Mat[] ShiftedSnippet(string file, int checks) => Snippet(BlankFrame(), file, new Point(452, 1311), checks);
+
     [Fact]
     public void LastReading_holds_the_single_check_and_is_empty_without_a_bar()
     {

@@ -42,6 +42,16 @@ public sealed class MatchDetector
     static readonly (Scalar, Scalar)[] HealthGreen = [(new(40, 85, 140), new(78, 255, 255))];
     static readonly (Scalar, Scalar)[] HealthWhite = [(new(0, 0, 235), new(180, 60, 255))];
     static readonly (Scalar, Scalar)[] HealthSalmon = [(new(0, 60, 225), new(10, 175, 255)), (new(172, 60, 225), new(180, 175, 255))];
+    // With other colour settings the critical bar is a saturated red (hue 0-5, saturation 225-255, value 226-255; the health
+    // just lost beside it at most 122). Fire has that colour too, so it is looked for last and only as a critical bar's length:
+    // the bar turns red at about a third.
+    static readonly (Scalar, Scalar)[] HealthRed = [(new(0, 60, 225), new(10, 255, 255)), (new(172, 60, 225), new(180, 255, 255))];
+    const int RedPercent = 35;
+    // For about 0.1 s, as the bar turns critical, its fill is a bright grey between green and white (saturation 39-61, value
+    // 177-191), while the alarm frame around it is salmon at the bar's left edge and reads as 1-6 %. Beside a real last
+    // sliver the bar is dark (value up to 145). Looked for only beside such an edge.
+    static readonly (Scalar, Scalar)[] HealthTurning = [(new(0, 0, 165), new(180, 100, 255))];
+    const int SliverPercent = 6;
     // The health bar of the native 1920x1080 HUD layout (the en_* uploads) is a pale green, its saturation far below
     // the vivid green of the own recordings; the purple blocks match the same band in both layouts.
     static readonly (Scalar, Scalar)[] HealthGreenPale = [(new(40, 25, 150), new(100, 90, 255))];
@@ -108,14 +118,29 @@ public sealed class MatchDetector
     // (>= 80 %, 25-79 %, < 25 %) with the measured health as a whole percent.
     readonly LevelTally<int> _plates = new(Cue.PlatesLeft.K);
     readonly LevelTally<string> _health = new(Cue.HealthLevel.K);
+    // When the panel comes back after a redeploy, the health bar is full at once, but the plate row is missing or empty
+    // and fills 0.3-0.6 s later (2026-12-25 21-53-16 at 50.6 s). So no plates beside a full bar only count once the panel
+    // has been back for a while. At the start of a Match both appear together.
+    static readonly TimeSpan PanelGone = TimeSpan.FromSeconds(1), PlatesFill = TimeSpan.FromSeconds(1);
+    const int FreshFillPercent = 95;
+    DateTimeOffset? _panelSeenAt;
+    DateTimeOffset? _panelBackAt;
+    // The usual layout and the shifted one, the same panel further left. Where the usual bar begins, the shifted one ends, so
+    // until the layout is settled a bar only counts at the place where it begins.
+    sealed record Panel(Cue PlatesLeft, Cue PlatesRight, Cue Level, Cue Gap, Cue Before);
+    static readonly Panel Usual = new(Cue.PlatesLeft, Cue.PlatesRight, Cue.HealthLevel, Cue.HealthGap, Cue.HealthBefore);
+    static readonly Panel Shifted = new(Cue.PlatesLeftShifted, Cue.PlatesRightShifted, Cue.HealthLevelShifted, Cue.HealthGapShifted, Cue.HealthBeforeShifted);
+    // The shifted layout must show itself first, like the native one below: the minimap of the usual layout lies there.
+    readonly Hysteresis _shiftedBar = new(Cue.HealthLevelShifted.K);
+    bool _shiftedLayout;
     // The native 1920x1080 layout has its bars where the usual one has the minimap, whose colours can pass for a bar.
     // So once the usual layout's bar was read for K consecutive checks, the native one is ignored for the rest of the Match.
     readonly Hysteresis _usualBar = new(Cue.HealthLevel.K);
-    bool _usualLayout, _nativeRead;
-    // Until then the native layout must show itself first, for K consecutive checks: by a filled plate block or by a bar
+    bool _usualLayout, _otherRead; // _otherRead: something was read in the native or the shifted layout
+    // Until then these layouts must show themselves first, for K consecutive checks: by a filled plate block or by a bar
     // of some length. A speck of the minimap at the bar's left edge (2 %, 2026-11-06 22-53-38) is neither.
-    const double NativePlateShown = 0.4;
-    const int NativeFillShown = 25;
+    const double PlateShown = 0.4;
+    const int FillShown = 25;
     readonly Hysteresis _nativeBar = new(Cue.HealthLevelNative.K);
     bool _nativeLayout;
 
@@ -210,9 +235,8 @@ public sealed class MatchDetector
         return events;
     }
 
-    // REDSEC: the Player's armour plates and the level of their health bar, both read in both HUD layouts (the own
-    // recordings and the native 1920x1080 uploads, which place the panel further left and draw a paler green health
-    // bar): each share is taken from the layout that shows it.
+    // REDSEC: the Player's armour plates and the level of their health bar, read in the HUD layout that shows them: the usual
+    // one, the same panel further left (shifted), or that of the native 1920x1080 uploads, further left with a paler green bar.
     void PlatesAndHealth(Frame frame, List<GameEvent> events)
     {
         // Dead until a value is read again: both values are unknown then, and Dead outlasts DeathRearm, which ends
@@ -237,25 +261,69 @@ public sealed class MatchDetector
             _health.Reset();
             return;
         }
-        // No health bar in either layout means no plate bar on screen (knocked down, menus, redeploy): the running
+        // No health bar in any layout means no plate bar on screen (knocked down, menus, redeploy): the running
         // confirmations are dropped and the last confirmed values stay, so checks across the gap never add up to a change.
-        var usual = HealthFill(frame.Image);
+        var usual = HealthFill(frame.Image, Usual, atItsStart: !_usualLayout);
         if (_usualBar.Update(usual is not null, frame.Timestamp) is not null && !_usualLayout)
         {
             _usualLayout = true;
-            if (_nativeRead) // what was learned came from the minimap, and so did the state reported from it
+            _shiftedLayout = false;
+            if (_otherRead) // what was learned came from the minimap, and so did the state reported from it
             {
                 _plates.Reset();
                 _health.Reset();
                 if (_state is { Dead: false }) ReportState(null, null, dead: false);
             }
         }
+        if (ShiftedPanel(frame, usual) is { } shifted)
+        {
+            _otherRead = true;
+            Read(frame, PlateCount(frame.Image, Shifted), shifted, events);
+            return;
+        }
+        if (_shiftedLayout)
+        {
+            Read(frame, null, null, events);
+            return;
+        }
         var native = usual is null && !_usualLayout;
         var (nativePlates, nativePercent) = native ? NativePanel(frame) : (null, null);
         if (!native) _nativeBar.Reset();
-        _nativeRead |= nativePlates is not null || nativePercent is not null;
-        var percent = native ? nativePercent : usual;
-        LastReading = (native ? nativePlates : usual is null ? null : UsualPlates(frame.Image), percent);
+        _otherRead |= nativePlates is not null || nativePercent is not null;
+        if (native) Read(frame, nativePlates, nativePercent, events);
+        else Read(frame, usual is null ? null : PlateCount(frame.Image, Usual), usual, events);
+    }
+
+    // The health percent in the shifted layout, null while it is not read. Before the layout is settled only while the usual
+    // bar is not on screen; from then on alone, until the usual bar shows for K checks after all.
+    int? ShiftedPanel(Frame frame, int? usual)
+    {
+        if (_usualLayout || (!_shiftedLayout && (usual is not null || _nativeLayout)))
+        {
+            _shiftedBar.Reset();
+            return null;
+        }
+        var percent = HealthFill(frame.Image, Shifted, atItsStart: !_shiftedLayout);
+        if (_shiftedLayout) return percent;
+        // The native layout's paler bar lies across the start of this one.
+        if (ColourShare(frame.Image, Shifted.Before, HealthNative) > Shifted.Before.Threshold) percent = null;
+        var shown = percent is not null && (percent >= FillShown
+            || new[] { Shifted.PlatesLeft, Shifted.PlatesRight }.Any(c => ColourShare(frame.Image, c, PlatesPurple) >= PlateShown));
+        _shiftedLayout = _shiftedBar.Update(shown, frame.Timestamp) is not null;
+        return shown ? percent : null;
+    }
+
+    // One check's plates and health, each null while it was not read: confirms and reports their changes.
+    void Read(Frame frame, int? platesRead, int? percent, List<GameEvent> events)
+    {
+        LastReading = (platesRead, percent);
+        if (percent is not null)
+        {
+            if (frame.Timestamp - _panelSeenAt >= PanelGone) _panelBackAt = frame.Timestamp;
+            _panelSeenAt = frame.Timestamp;
+            if (LastReading.Plates == 0 && percent >= FreshFillPercent && frame.Timestamp - _panelBackAt < PlatesFill)
+                LastReading = (null, percent); // the plate row may not have filled yet
+        }
         if (LastReading.Plates is { } plates)
         {
             if (_plates.Update(plates, frame.Timestamp) is { } change)
@@ -282,7 +350,7 @@ public sealed class MatchDetector
         if (knownPlates is not null || knownHealth is not null) ReportState(knownPlates, knownHealth, dead: false);
     }
 
-    static int UsualPlates(Mat image) => new[] { Cue.PlatesLeft, Cue.PlatesRight }.Count(c => ColourShare(image, c, PlatesPurple) >= c.Threshold);
+    static int PlateCount(Mat image, Panel panel) => new[] { panel.PlatesLeft, panel.PlatesRight }.Count(c => ColourShare(image, c, PlatesPurple) >= c.Threshold);
 
     // The plate count and the health percent in the native 1920x1080 layout, each null while it is not read. A plate
     // block counts by its filled columns there: the frame around a critical bar tints a few rows of the empty blocks purple.
@@ -302,7 +370,7 @@ public sealed class MatchDetector
         double[] blocks = visible ? [FilledShare(image, Cue.PlatesLeftNative, PlatesPurple), FilledShare(image, Cue.PlatesRightNative, PlatesPurple)] : [0, 0];
         if (!_nativeLayout)
         {
-            var shown = percent >= NativeFillShown || blocks.Max() >= NativePlateShown;
+            var shown = percent >= FillShown || blocks.Max() >= PlateShown;
             _nativeLayout = _nativeBar.Update(shown, frame.Timestamp) is not null;
             if (!shown) return (null, null);
         }
@@ -324,13 +392,20 @@ public sealed class MatchDetector
     /// <summary>The health level of a whole percent of health: full at 80 % and above, middle from 25 %, critical below.</summary>
     public static string HealthStep(int percent) => percent >= 80 ? "full" : percent >= 25 ? "middle" : "critical";
 
-    // The Player's health as a whole percent in the usual layout, whatever colour the bar has at the moment. Null while it
-    // does not read cleanly, or while the strip above it has the same colour: then it is the scene, not a bar.
-    static int? HealthFill(Mat image)
+    // The Player's health as a whole percent in the usual or the shifted layout, whatever colour the bar has at the moment.
+    // Null while it does not read cleanly, or while the strip above it has the same colour: then it is the scene, not a bar.
+    // With atItsStart also null when the bar goes on to the left: then it is the end of the other layout's bar.
+    static int? HealthFill(Mat image, Panel panel, bool atItsStart)
     {
-        foreach (var bands in new[] { HealthGreen, HealthWhite, HealthSalmon })
-            if (FillLevel(image, Cue.HealthLevel, bands) is { } percent)
-                return ColourShare(image, Cue.HealthGap, bands, percent / 100.0) > Cue.HealthGap.Threshold ? null : percent;
+        foreach (var bands in new[] { HealthGreen, HealthWhite, HealthSalmon, HealthRed })
+            if (FillLevel(image, panel.Level, bands) is { } percent)
+            {
+                if (ColourShare(image, panel.Gap, bands, percent / 100.0) > panel.Gap.Threshold) return null;
+                if (atItsStart && ColourShare(image, panel.Before, bands) > panel.Before.Threshold) return null;
+                if (bands == HealthRed && percent > RedPercent) return null;
+                return percent <= SliverPercent && bands != HealthGreen && FillLevel(image, panel.Level, HealthTurning) is { } turning
+                    ? Math.Max(percent, turning) : percent;
+            }
         return null;
     }
 
@@ -565,9 +640,11 @@ public sealed class MatchDetector
         _pendingFinish = null;
         _plates.Reset();
         _health.Reset();
+        _panelSeenAt = _panelBackAt = null;
         _usualBar.Reset();
         _nativeBar.Reset();
-        _usualLayout = _nativeRead = _nativeLayout = false;
+        _shiftedBar.Reset();
+        _usualLayout = _otherRead = _nativeLayout = _shiftedLayout = false;
         _state = null; // the state ends with the Match; no empty report is sent
     }
 
