@@ -31,6 +31,8 @@ dotnet test MatchPulse.slnx --no-build
 
 Run the tests of the area while you work and the full suite at the end. `FixtureClipTests` need private clips in `fixtures/clips`; without them add `--filter "FullyQualifiedName!~FixtureClipTests"`, as CI does.
 
+Full match recordings are in `F:/Coding/MatchPulse/samples` (about 70 GB, ignored by Git, so they are missing in worktrees). Read them there with the absolute path. Never copy, change, move or delete them.
+
 ## What reviews keep finding
 
 Check these before you hand off. The ticket in brackets is an example.
