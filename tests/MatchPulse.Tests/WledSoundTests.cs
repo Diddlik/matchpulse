@@ -1404,6 +1404,211 @@ public sealed class WledSoundTests
         Assert.Equal(Warm, Light(controller.Posted.Last()));
     }
 
+    static Task Withdraw(WledSink sink) => ((IPlayerStateSink)sink).SendStateAsync(new PlayerState("m1", null, null, false), default);
+
+    [Theory]
+    [InlineData("spectrum")]
+    [InlineData("health")]
+    public async Task Withdrawing_state_in_continuous_mode_restores_pre_match_lights_and_keeps_match_active(string mode)
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host, mode));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        Assert.Equal(("[34,197,94]", 255, 0), Light(controller.Posted.Last()));
+
+        await Withdraw(sink);
+        Assert.Equal([("[34,197,94]", 255, 0), Warm], controller.Posted.Select(Light));
+
+        // The Match is still active and slot.Saved is intact: the same colour paints again and match_ended restores.
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Equal([("[34,197,94]", 255, 0), Warm, ("[34,197,94]", 255, 0), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_before_any_colour_is_a_noop()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host, "spectrum"));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Withdraw(sink);
+
+        Assert.Empty(controller.Posted);
+    }
+
+    [Fact]
+    public async Task Partial_plates_only_state_keeps_previous_steady_colour()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var sink = new WledSink(new HttpClient(controller), SteadyDevice(host, "spectrum"));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await ((IPlayerStateSink)sink).SendStateAsync(new PlayerState("m1", 1, null, false), default);
+
+        Assert.Single(controller.Posted);
+        Assert.Equal(("[34,197,94]", 255, 0), Light(controller.Posted[0]));
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_during_rule_flash_lets_flash_finish_then_restores_pre_match_lights()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var sink = new WledSink(new HttpClient(controller),
+            SteadyDevice(host, "spectrum", new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.35)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Withdraw(sink);
+
+        // The rule flash must not be cut short.
+        Assert.Equal(2, controller.Posted.Count);
+        Assert.Equal(("[255,0,0]", 255, 1), Light(controller.Posted.Last()));
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,0,0]", 255, 1), Warm], controller.Posted.Select(Light));
+
+        // The Match is still active: a later confirmed state paints and match_ended restores.
+        await Show(sink, 0, "critical");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Equal([("[34,197,94]", 255, 0), ("[255,0,0]", 255, 1), Warm, ("[122,16,16]", 255, 0), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_during_flash_on_change_cancels_it_and_restores_immediately()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var device = new WledDevice("d1", "Desk", host, [],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "continuous", FlashOnChange = true, FlashEffect = "strobe", FlashSeconds = 0.4 });
+        var sink = new WledSink(new HttpClient(controller), device, (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        Assert.Equal(("[34,197,94]", 255, 23), Light(controller.Posted[0]));
+
+        await Withdraw(sink);
+        Assert.Equal([("[34,197,94]", 255, 23), Warm], controller.Posted.Select(Light));
+
+        await Task.Delay(550);
+        Assert.Equal(2, controller.Posted.Count); // no stale timer send after FlashSeconds
+
+        await Show(sink, 2, "full");
+        Assert.Equal(("[34,197,94]", 255, 23), Light(controller.Posted.Last()));
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Equal(Warm, Light(controller.Posted.Last()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Withdrawing_state_in_brief_mode_cancels_active_display_immediately(bool flashOnChange)
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var device = new WledDevice("d1", "Desk", host, [],
+            new SteadyLightSettings { Mode = "health", Behavior = "brief", DisplaySeconds = 0.6, FlashOnChange = flashOnChange, FlashEffect = "blink", FlashSeconds = 0.2 });
+        var sink = new WledSink(new HttpClient(controller), device);
+
+        await Show(sink, 2, "middle");
+        Assert.Single(controller.Posted);
+
+        await Withdraw(sink);
+        Assert.Equal(2, controller.Posted.Count);
+        Assert.Equal(Warm, Light(controller.Posted.Last()));
+
+        await Task.Delay(750);
+        Assert.Equal(2, controller.Posted.Count);
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_in_brief_mode_when_idle_or_during_rule_flash_is_safe()
+    {
+        var host = NewHost();
+        var controller = new Controller(host);
+        var later = new List<Exception?>();
+        var device = new WledDevice("d1", "Desk", host, [new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.3)],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "brief", DisplaySeconds = 0.6 });
+        var sink = new WledSink(new HttpClient(controller), device, (_, e) => later.Add(e));
+
+        await Withdraw(sink);
+        Assert.Empty(controller.Posted);
+
+        await sink.SendAsync(Event("kill"), default);
+        await Withdraw(sink);
+        Assert.Single(controller.Posted); // rule flash not cut short
+
+        await Until(() => later.Count >= 1);
+        Assert.Equal([("[255,0,0]", 255, 1), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_in_brief_sectors_mode_cancels_display_and_ignores_idle()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { On = false };
+        var device = new WledDevice("d1", "Desk", host, [],
+            new SteadyLightSettings
+            {
+                Mode = "sectors", Behavior = "brief", DisplaySeconds = 0.6,
+                Sectors = [new("health", "health", 1, 10), new("p1", "plate1", 15, 20)],
+            });
+        var sink = new WledSink(new HttpClient(controller), device);
+
+        await Withdraw(sink);
+        Assert.Empty(controller.Posted);
+        Assert.False(controller.On);
+
+        await Show(sink, 1, "full");
+        Assert.True(controller.On);
+        Assert.True(controller.Segments.Count > 1);
+
+        await Withdraw(sink);
+        Assert.False(controller.On);
+        Assert.Single(controller.Segments);
+        var countAfterWithdraw = controller.Posted.Count;
+
+        await Task.Delay(750);
+        Assert.Equal(countAfterWithdraw, controller.Posted.Count);
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_in_brief_sectors_mode_keeps_overlapping_rule_flash_running()
+    {
+        var host = NewHost();
+        var controller = new Controller(host) { On = false };
+        var later = new List<Exception?>();
+        var device = new WledDevice("d1", "Desk", host,
+            [new WledRule("r1", "kill", "flash", "#FF0000", "blink", 0.35, Target: "p1")],
+            new SteadyLightSettings
+            {
+                Mode = "sectors", Behavior = "brief", DisplaySeconds = 0.8,
+                Sectors = [new("health", "health", 1, 10), new("p1", "plate1", 15, 20)],
+            });
+        var sink = new WledSink(new HttpClient(controller), device, (_, e) => later.Add(e));
+
+        await Show(sink, 1, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Withdraw(sink);
+
+        // Rule flash on p1 is still active, so the strip must remain on until it finishes.
+        Assert.True(controller.On);
+        await Until(() => later.Count >= 2);
+        Assert.False(controller.On);
+        Assert.Single(controller.Segments);
+    }
+
     [Theory]
     [InlineData("invalid", 3.0, "blink", 1.0)]
     [InlineData("brief", 0.2, "blink", 1.0)]

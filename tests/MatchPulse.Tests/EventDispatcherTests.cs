@@ -1239,6 +1239,47 @@ public class EventDispatcherTests
         Assert.Equal([HueSteady("#22C55E"), HueBring("1"), HueBring("2"), HueBring("3")], bridge.Put.Select(HueSent));
     }
 
+    [Fact]
+    public async Task Replacing_a_WLED_sink_after_withdrawal_sends_no_extra_write()
+    {
+        var host = WledSoundTests.NewHost();
+        var (before, controller) = WledLight(host);
+        var (after, _) = WledLight(host, controller: controller);
+        var dispatcher = new EventDispatcher([before], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.DispatchState(new PlayerState("m", null, null, false));
+        dispatcher.ReplaceSinks([after]);
+        dispatcher.DispatchState(State(1, "middle", false));
+        dispatcher.Dispatch(RedsecMatch("match_ended"));
+        await dispatcher.CompleteAsync();
+
+        Assert.Equal([("[34,197,94]", 255, 0), Warm, ("[179,143,0]", 255, 0), Warm], controller.Posted.Select(Light));
+    }
+
+    [Fact]
+    public async Task Replacing_a_Hue_sink_after_withdrawal_sends_no_extra_write()
+    {
+        var host = HueTests.NewHost();
+        var (before, bridge) = HueLight(host);
+        var (after, _) = HueLight(host, bridge: bridge);
+        var dispatcher = new EventDispatcher([before], NullLogger.Instance);
+
+        dispatcher.Dispatch(RedsecMatch("match_started"));
+        dispatcher.DispatchState(State(2, "full", false));
+        dispatcher.DispatchState(new PlayerState("m", null, null, false));
+        dispatcher.ReplaceSinks([after]);
+        dispatcher.DispatchState(State(1, "middle", false));
+        dispatcher.Dispatch(RedsecMatch("match_ended"));
+        await dispatcher.CompleteAsync();
+
+        Assert.Equal(
+            [HueSteady("#22C55E"), HueBring("1"), HueBring("2"), HueBring("3"),
+             HueSteady("#B38F00"), HueBring("1"), HueBring("2"), HueBring("3")],
+            bridge.Put.Select(HueSent));
+    }
+
     /// <summary>The command the steady light shows a colour with, as the sink sends it.</summary>
     static string HueSteady(string hex) => $"groups/0/action {HueSink.Colour(hex, "solid", 255).ToJsonString()}";
 
