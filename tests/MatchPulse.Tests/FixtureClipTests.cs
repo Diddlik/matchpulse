@@ -68,6 +68,40 @@ public class FixtureClipTests
         Assert.Equal("victory", events[^1].Data["result"]);
     }
 
+    // The critical bar of the native 1920x1080 layout pulses between white and salmon (en_defeat_redsec-en2 until 2.6 s). The
+    // clip starts at critical health, which is only learned, so a clip of the same recording with a full bar runs before it.
+    [Theory]
+    [InlineData(1920, 1080)]
+    [InlineData(2560, 1440)]
+    public void Pulsing_critical_health_in_the_native_layout_yields_one_health_critical(int width, int height)
+    {
+        var detector = new MatchDetector(gameLanguage: "en");
+        var states = new List<PlayerState>();
+        detector.StateChanged += states.Add;
+        var events = new List<GameEvent>();
+        var (at, critical) = (Start, Start);
+        foreach (var clip in new[] { "en_knock-then-kill_redsec-en2", "en_defeat_redsec-en2" })
+        {
+            critical = at;
+            var last = at;
+            foreach (var frame in ReplayFrameSource.Read(Path.Combine(Clips, clip + ".mkv"), at, checksPerSecond: 10))
+                using (frame.Image)
+                {
+                    using var sized = frame.Image.Resize(new Size(width, height), 0, 0, InterpolationFlags.Linear);
+                    events.AddRange(detector.Process(frame with { Image = sized }));
+                    last = frame.Timestamp;
+                }
+            at = last.AddSeconds(0.1);
+        }
+
+        var changes = events.Where(e => e.Type.StartsWith("health_") || e.Type.StartsWith("plates_")).ToList();
+        Assert.Equal(["plates_zero", "health_critical"], changes.Select(e => e.Type).OrderDescending());
+        Assert.All(changes, e => Assert.InRange((e.OccurredAt - critical).TotalSeconds, 0, 0.5));
+        Assert.InRange(int.Parse(changes.Single(e => e.Type == "health_critical").Data["health"]), 14, 18);
+        Assert.Equal((2, "full"), (states[0].Plates, states[0].Health));
+        Assert.Equal((0, "critical"), (states[^1].Plates, states[^1].Health));
+    }
+
     static readonly string[] KillClips =
     [
         "kill_direct_1108-2157",
