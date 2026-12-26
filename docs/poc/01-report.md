@@ -205,6 +205,8 @@ This addendum has two parts: the recordings in `samples/` (not under version con
 
 ### The recordings in `samples/`
 
+The following measurements were recorded by the preceding implementation. They could not be independently verified in the 2026-12-26 rework: `samples/` was absent from the isolated worktree and `MATCHPULSE_SAMPLES` was unset. In particular, the full-recording evaluation and its claimed results remain unverified for this handoff; the existing clips and snippets do not establish that every new recording is free of missed or false transitions.
+
 All 28 recordings were run through the Match Detector at 10 checks per second (see "Evaluating recordings" below): 11 new ones of 2026-12-25 and 26, the 8 of 2026-12-22 and 23, the 6 of 2026-11-26 and the 3 uploads in `samples/peter`. All are 16:9 with the German HUD at 60 fps, 2560×1440 except one upload at 1920×1080. For the December recordings and the uploads every plate and health change was compared with the picture 0.3 s before to 0.2 s after it, as were the unread and jumping checks.
 
 | Recordings | Wrong before | Cause | Now |
@@ -216,7 +218,7 @@ All 28 recordings were run through the Match Detector at 10 checks per second (s
 
 **Finding the layout.** A bar counts only where it begins: until the layout is settled, nothing is read when the strip left of the region (`HealthBefore`, 16 px) has the bar's colour. The shifted layout is used after 3 consecutive checks with a bar of at least 25 % or a plate block of at least 40 %, and only while the usual bar is not on screen. If the usual bar shows for 3 checks after all, the shifted one was the minimap, and what was read there is withdrawn as for the native layout.
 
-@@RESULT@@
+**Rework verification pending.** Provide the recordings inside the isolated worktree and repeat the 10 checks/s evaluation and visual comparison described below. The test's CSV alone cannot establish that every real transition was detected.
 
 **What unread stretches are.** The panel is really hidden in the inventory, on the scoreboard, while knocked down, dead or spectating and during a redeploy. On the 19 December recordings of 2560×1440 the longest unread run with the bar on screen is a single check in a colour change.
 
