@@ -11,7 +11,12 @@ namespace MatchPulse;
 /// <param name="Plates">The confirmed armour plate count, or null while no value is known.</param>
 /// <param name="Health">The confirmed health level, or null while no level is known.</param>
 /// <param name="Dead">The Player is eliminated and spectating; it stays until a value is read again.</param>
-internal sealed record PlayerState(string MatchId, int? Plates, string? Health, bool Dead);
+internal sealed record PlayerState(string MatchId, int? Plates, string? Health, bool Dead)
+{
+    /// <summary>True when neither plates nor health is known and the Player is not dead (for example when a pre-bar
+    /// reading is withdrawn once the HUD layout locks in).</summary>
+    internal bool IsUnknown => Plates is null && Health is null && !Dead;
+}
 
 /// <summary>
 /// An Event Sink that also shows the Player's state. <see cref="EventDispatcher"/> sends the state only to such sinks

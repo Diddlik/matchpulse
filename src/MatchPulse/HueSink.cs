@@ -64,6 +64,8 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         public bool SavedReady;                                      // the lights were read and could come back
         public bool MatchActive;                                    // a REDSEC Match with a steady light is running
         public bool FlashRunning;                                   // a flash is on screen; a Player state is only remembered then
+        public bool SteadyFlash;                                    // true when the running room flash was started by the steady light
+        public int? BriefSectorsFlash;                              // flash id of an active brief sectors steady display
         public (string Color, int Brightness)? Steady;              // the colour the steady light showed last
         public int Flash;                                           // which flash may still restore
         public string SteadyGroup = "";                             // the group its lights were saved for
@@ -108,8 +110,10 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     }
 
     /// <summary>As an Event Sink that shows the Player's state: the colour of it on the steady light's group, once the
-    /// lights from before the Match are saved. A state that shows no colour keeps the one from before, and nothing is
-    /// painted while the save is missing or could not be read: the lights have to be able to come back.</summary>
+    /// lights from before the Match are saved. A partial state with no health level keeps the colour from before, while a
+    /// completely unknown state (<see cref="PlayerState.IsUnknown"/>) clears the steady colour and restores the lights
+    /// from before the Match (or cancels an active brief steady display). Nothing is painted while the save is missing
+    /// or could not be read: the lights have to be able to come back.</summary>
     Task IPlayerStateSink.SendStateAsync(PlayerState player, CancellationToken cancellationToken) => ShowAsync(player, cancellationToken);
 
     async Task ShowAsync(PlayerState player, CancellationToken cancellationToken)
@@ -117,10 +121,12 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         if (bridge.Steady.Mode == "off") return;
         if (bridge.Steady.Behavior == "brief")
         {
-            await PreviewSteadyAsync(player, bridge.Steady.DisplaySeconds, cancellationToken, withChangeFlash: bridge.Steady.FlashOnChange);
+            if (player.IsUnknown) { await CancelBriefSteadyAsync(cancellationToken); return; }
+            await PreviewSteadyAsync(player, bridge.Steady.DisplaySeconds, cancellationToken, withChangeFlash: bridge.Steady.FlashOnChange, steadyOwned: true);
             return;
         }
         if (bridge.Steady.Mode == "sectors") { await ShowSectorsAsync(player, cancellationToken); return; }
+        if (player.IsUnknown) { await ClearSteadyAsync(cancellationToken); return; }
         var steady = bridge.Steady.Show(player);
         if (steady is not { } colour) return;
         var slot = State;
@@ -141,6 +147,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 {
                     flash = ++slot.Flash;
                     slot.FlashRunning = true;
+                    slot.SteadyFlash = true;
                     try { await PutAsync($"groups/{bridge.SteadyGroup}/action", Colour(colour.Color, bridge.Steady.FlashEffect, colour.Brightness), cancellationToken); }
                     finally { ended = DateTime.UtcNow; }
                 }
@@ -151,6 +158,71 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         {
             if (flash >= 0) _ = AfterFlashAsync(slot, ended, bridge.Steady.FlashSeconds, flash);
         }
+    }
+
+    async Task ClearSteadyAsync(CancellationToken cancellationToken)
+    {
+        var slot = State;
+        await WithGateAsync(slot, cancellationToken, async () =>
+        {
+            if (bridge.Steady.Mode is not ("spectrum" or "health") || bridge.Steady.Behavior == "brief") return;
+            if (!slot.MatchActive || slot.Steady is null) return;
+            slot.Steady = null;
+            if (slot.FlashRunning && slot.SteadyFlash)
+            {
+                slot.Flash++;
+                slot.FlashRunning = false;
+                slot.SteadyFlash = false;
+            }
+            var restore = slot.SteadyLights
+                .Where(id => !slot.Claims.Holds(id) && (!slot.FlashRunning || !slot.FlashRestore.ContainsKey(id)))
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .ToList();
+            var failed = await SendBackAsync(slot.Saved, restore, cancellationToken);
+            if (failed.Count > 0) throw failed[0].Error;
+        });
+    }
+
+    async Task CancelBriefSteadyAsync(CancellationToken cancellationToken)
+    {
+        var slot = State;
+        await WithGateAsync(slot, cancellationToken, async () =>
+        {
+            if (bridge.Steady.Mode == "off" || bridge.Steady.Behavior != "brief") return;
+            if (bridge.Steady.Mode == "sectors")
+            {
+                if (slot.BriefSectorsFlash is not { } bf) return;
+                slot.BriefSectorsFlash = null;
+                var areas = slot.Claims.Expired(Owner(bf));
+                if (areas.Count == 0) return;
+                if (!slot.Claims.Any) slot.FlashRunning = false;
+                var back = areas.OrderBy(id => id, StringComparer.Ordinal).ToList();
+                var failed = await SendBackAsync(slot.FlashRestore, back, cancellationToken);
+                var refused = failed.Select(f => f.Id).ToHashSet(StringComparer.Ordinal);
+                foreach (var id in back) if (!refused.Contains(id)) slot.FlashRestore.Remove(id);
+                if (failed.Count > 0) throw failed[0].Error;
+                return;
+            }
+            if (!slot.FlashRunning || !slot.SteadyFlash) return;
+            var currentFlash = slot.Flash;
+            slot.Flash++;
+            slot.SteadyFlash = false;
+            List<string> ids;
+            if (slot.Claims.Has(Owner(currentFlash)))
+            {
+                ids = [.. slot.Claims.Expired(Owner(currentFlash)).OrderBy(id => id, StringComparer.Ordinal)];
+                if (!slot.Claims.Any) slot.FlashRunning = false;
+            }
+            else
+            {
+                ids = Order(slot.FlashRestore);
+                slot.FlashRunning = false;
+            }
+            var groupFailed = await SendBackAsync(slot.FlashRestore, ids, cancellationToken);
+            var groupRefused = groupFailed.Select(f => f.Id).ToHashSet(StringComparer.Ordinal);
+            foreach (var id in ids) if (!groupRefused.Contains(id)) slot.FlashRestore.Remove(id);
+            if (groupFailed.Count > 0) throw groupFailed[0].Error;
+        });
     }
 
     /// <summary>The steady light begins with the Match and saves the lights as they are for its end. A flash that is
@@ -203,7 +275,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     {
         if (bridge.Steady.Behavior == "brief")
         {
-            await PreviewSteadySectorsAsync(player, bridge.Steady.DisplaySeconds, cancellationToken, withChangeFlash: bridge.Steady.FlashOnChange);
+            await PreviewSteadySectorsAsync(player, bridge.Steady.DisplaySeconds, cancellationToken, withChangeFlash: bridge.Steady.FlashOnChange, steadyOwned: true);
             return;
         }
         var slot = State;
@@ -344,6 +416,8 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             slot.MatchActive = false;
             slot.Steady = null;
             slot.FlashRunning = false;
+            slot.SteadyFlash = false;
+            slot.BriefSectorsFlash = null;
             slot.Claims.Clear();          // the sector flashes of this Match restore nothing more
             slot.Sent.Clear();            // what the lamps took is unknown from now on
             slot.Player = null;
@@ -460,12 +534,12 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     /// restoring the previous lights (or live Match steady light) afterwards. When <paramref name="withChangeFlash"/>
     /// is true, flashes briefly with <see cref="SteadyLightSettings.FlashEffect"/> before settling to solid for the
     /// remainder of <paramref name="durationSeconds"/>.</summary>
-    internal Task PreviewSteadyAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false)
+    internal Task PreviewSteadyAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false, bool steadyOwned = false)
     {
         if (bridge.Steady.Mode == "off")
             throw new InvalidDataException("Steady light is turned off for this Hue Bridge.");
         if (bridge.Steady.Mode == "sectors")
-            return PreviewSteadySectorsAsync(player, durationSeconds, cancellationToken, withChangeFlash);
+            return PreviewSteadySectorsAsync(player, durationSeconds, cancellationToken, withChangeFlash, steadyOwned);
         var shown = bridge.Steady.Show(player);
         if (shown is not { } colour) return Task.CompletedTask;
         if (withChangeFlash && bridge.Steady.FlashSeconds > 0)
@@ -473,9 +547,9 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             var flashSec = Math.Min(bridge.Steady.FlashSeconds, durationSeconds);
             var solidSec = Math.Max(0, durationSeconds - flashSec);
             return FlashGroupAsync(bridge.SteadyGroup, Colour(colour.Color, bridge.Steady.FlashEffect, colour.Brightness), flashSec, cancellationToken,
-                solidTailSeconds: solidSec, solidTailCommand: solidSec > 0 ? Colour(colour.Color, "solid", colour.Brightness) : null);
+                solidTailSeconds: solidSec, solidTailCommand: solidSec > 0 ? Colour(colour.Color, "solid", colour.Brightness) : null, steadyOwned: steadyOwned);
         }
-        return FlashGroupAsync(bridge.SteadyGroup, Colour(colour.Color, "solid", colour.Brightness), durationSeconds, cancellationToken);
+        return FlashGroupAsync(bridge.SteadyGroup, Colour(colour.Color, "solid", colour.Brightness), durationSeconds, cancellationToken, steadyOwned: steadyOwned);
     }
 
     async Task FlashAsync(HueRule rule, CancellationToken cancellationToken)
@@ -485,7 +559,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     }
 
     async Task FlashGroupAsync(string group, JsonObject command, double durationSeconds, CancellationToken cancellationToken,
-        double solidTailSeconds = 0, JsonObject? solidTailCommand = null)
+        double solidTailSeconds = 0, JsonObject? solidTailCommand = null, bool steadyOwned = false)
     {
         var slot = State;
         var flash = -1; // stays -1 when nothing is sent, so no restore takes it for the running one
@@ -501,6 +575,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 var lights = (await GetAsync("lights", cancellationToken)).AsObject();
                 flash = ++slot.Flash; // this flash replaces the restore of the one before
                 slot.FlashRunning = true;
+                slot.SteadyFlash = steadyOwned;
                 // A sector flash from before a mode change is still running: this flash takes over only the lamps it hits,
                 // and each of the two ends on its own time.
                 if (slot.Claims.Any) slot.Claims.Claim(Owner(flash), ids);
@@ -515,7 +590,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
         finally { _ = AfterFlashAsync(slot, ended, durationSeconds, flash, solidTailSeconds, group, solidTailCommand); }
     }
 
-    async Task PreviewSteadySectorsAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false)
+    async Task PreviewSteadySectorsAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false, bool steadyOwned = false)
     {
         var slot = State;
         var flash = -1;
@@ -535,6 +610,8 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 HoldRoomFlash(slot);
                 flash = ++slot.Flash;
                 slot.FlashRunning = true;
+                slot.SteadyFlash = false;
+                slot.BriefSectorsFlash = steadyOwned ? flash : null;
                 slot.Sent.Clear();
                 foreach (var id in areas) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
                 try
@@ -589,6 +666,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
                 HoldRoomFlash(slot); // a room flash from before a mode change keeps the lamps this one does not hit
                 flash = ++slot.Flash;
                 slot.FlashRunning = true;
+                slot.SteadyFlash = false;
                 slot.Sent.Clear(); // the lamps of this flash take the steady state again when it ends
                 // Keep the state from before the first of back-to-back flashes.
                 foreach (var id in areas) if (lights[id] is { } light) slot.FlashRestore.TryAdd(id, Restorable(light["state"]));
@@ -657,9 +735,10 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
     async Task ReleaseAsync(BridgeState slot, int flash)
     {
         var areas = slot.Claims.Expired(Owner(flash));
+        if (slot.BriefSectorsFlash == flash) slot.BriefSectorsFlash = null;
         if (areas.Count == 0) return; // a newer event or the Match took these lamps over
         var last = !slot.Claims.Any;
-        if (last) slot.FlashRunning = false; // no flash is on screen any more: a Player state is painted at once again
+        if (last) { slot.FlashRunning = false; slot.SteadyFlash = false; } // no flash is on screen any more: a Player state is painted at once again
         // A flash from before a mode change can end in a Match whose steady light shows one colour on a room; a
         // Player state that arrived meanwhile was only remembered.
         var room = slot.MatchActive && slot.SectorSig == "" && slot.SteadyGroup != "" ? slot.Steady : null;
@@ -763,6 +842,7 @@ public sealed class HueSink(HttpClient http, HueBridge bridge, Action<IEventSink
             var flashed = Order(slot.FlashRestore);
             slot.FlashRestore.Clear();
             slot.FlashRunning = false;
+            slot.SteadyFlash = false;
             try
             {
                 // The group shows the colour that is valid by now, the one the bridge's state names at this moment, so a

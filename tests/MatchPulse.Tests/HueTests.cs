@@ -1576,4 +1576,216 @@ public sealed class HueTests
         await continuous.ReplacedAsync([brief]);
         Assert.Equal(120, (int)bridge.Put.Last(p => p.Path == "lights/1/state").Body["bri"]!);
     }
+
+    static Task Withdraw(HueSink sink) => ((IPlayerStateSink)sink).SendStateAsync(new PlayerState("m1", null, null, false), default);
+
+    [Theory]
+    [InlineData("spectrum")]
+    [InlineData("health")]
+    public async Task Withdrawing_state_in_continuous_mode_restores_pre_match_lights_and_keeps_match_active(string mode)
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1", mode));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        Assert.Equal([G("1", "#22C55E")], bridge.Put.Select(Sent));
+
+        await Withdraw(sink);
+        Assert.Equal([G("1", "#22C55E"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+
+        // The Match is still active and slot.Saved is intact: the next state paints and match_ended restores.
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Match("match_ended", "redsec"), default);
+        Assert.Equal([G("1", "#22C55E"), Back("1"), Back("2"), G("1", "#22C55E"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_before_any_colour_is_a_noop()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1", "spectrum"));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Withdraw(sink);
+
+        Assert.Empty(bridge.Put);
+    }
+
+    [Fact]
+    public async Task Partial_plates_only_state_keeps_previous_steady_colour()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var sink = new HueSink(new HttpClient(bridge), SteadyBridge(host, "1", "spectrum"));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await ((IPlayerStateSink)sink).SendStateAsync(new PlayerState("m1", 1, null, false), default);
+
+        Assert.Single(bridge.Put);
+        Assert.Equal(G("1", "#22C55E"), Sent(bridge.Put[0]));
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_during_rule_flash_on_same_room_lets_flash_finish_then_restores_pre_match_lights()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.35)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Withdraw(sink);
+
+        // The rule flash on room 1 must not be cut short.
+        Assert.Equal([G("1", "#22C55E"), F("1")], bridge.Put.Select(Sent));
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal([G("1", "#22C55E"), F("1"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_during_rule_flash_on_different_room_restores_steady_room_immediately()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var sink = new HueSink(new HttpClient(bridge),
+            SteadyBridge(host, "1", "spectrum", new HueRule("r1", "kill", "flash", "2", "#FF0000", "blink", 0.35)), (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Withdraw(sink);
+
+        // Room 1 restores immediately while room 2 keeps flashing.
+        Assert.Equal([G("1", "#22C55E"), F("2"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+
+        await Until(() => later.Count >= 1);
+        Assert.Null(later[0]);
+        Assert.Equal([G("1", "#22C55E"), F("2"), Back("1"), Back("2"), Back("3")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_during_flash_on_change_cancels_it_and_restores_immediately()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var b = new HueBridge("b1", "Bridge", host, "key", [],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "continuous", FlashOnChange = true, FlashEffect = "blink", FlashSeconds = 0.4 }, "1");
+        var sink = new HueSink(new HttpClient(bridge), b, (_, e) => later.Add(e));
+
+        await sink.SendAsync(Match("match_started", "redsec"), default);
+        await Show(sink, 2, "full");
+        Assert.Equal($"groups/1/action {HueSink.Colour("#22C55E", "blink", 255).ToJsonString()}", Sent(bridge.Put[0]));
+
+        await Withdraw(sink);
+        Assert.Equal([Back("1"), Back("2")], bridge.Put.Skip(1).Select(Sent));
+
+        await Task.Delay(550);
+        Assert.Equal(3, bridge.Put.Count); // no stale timer send after FlashSeconds
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Withdrawing_state_in_brief_mode_cancels_active_display_immediately(bool flashOnChange)
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var b = new HueBridge("b1", "Bridge", host, "key", [],
+            new SteadyLightSettings { Mode = "health", Behavior = "brief", DisplaySeconds = 0.6, FlashOnChange = flashOnChange, FlashEffect = "blink", FlashSeconds = 0.2 }, "1");
+        var sink = new HueSink(new HttpClient(bridge), b);
+
+        await Show(sink, 2, "middle");
+        Assert.Single(bridge.Put);
+
+        await Withdraw(sink);
+        Assert.Equal([Back("1"), Back("2")], bridge.Put.Skip(1).Select(Sent));
+
+        await Task.Delay(750);
+        Assert.Equal(3, bridge.Put.Count);
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_in_brief_mode_when_idle_or_during_rule_flash_is_safe()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var b = new HueBridge("b1", "Bridge", host, "key", [new HueRule("r1", "kill", "flash", "1", "#FF0000", "blink", 0.3)],
+            new SteadyLightSettings { Mode = "spectrum", Behavior = "brief", DisplaySeconds = 0.6 }, "1");
+        var sink = new HueSink(new HttpClient(bridge), b, (_, e) => later.Add(e));
+
+        await Withdraw(sink);
+        Assert.Empty(bridge.Put);
+
+        await sink.SendAsync(Event("kill"), default);
+        await Withdraw(sink);
+        Assert.Equal([F("1")], bridge.Put.Select(Sent)); // rule flash not cut short
+
+        await Until(() => later.Count >= 1);
+        Assert.Equal([F("1"), Back("1"), Back("2")], bridge.Put.Select(Sent));
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_in_brief_sectors_mode_cancels_display_and_ignores_idle()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var b = new HueBridge("b1", "Bridge", host, "key", [],
+            new SteadyLightSettings
+            {
+                Mode = "sectors", Behavior = "brief", DisplaySeconds = 0.6,
+                Sectors = [new("health", "health", Lights: ["1"]), new("p1", "plate1", Lights: ["2"])],
+            });
+        var sink = new HueSink(new HttpClient(bridge), b);
+
+        await Withdraw(sink);
+        Assert.Empty(bridge.Put);
+
+        await Show(sink, 1, "full");
+        Assert.Equal(2, bridge.Put.Count);
+
+        await Withdraw(sink);
+        Assert.Equal([Back("1"), Back("2")], bridge.Put.Skip(2).Select(Sent));
+
+        await Task.Delay(750);
+        Assert.Equal(4, bridge.Put.Count);
+    }
+
+    [Fact]
+    public async Task Withdrawing_state_in_brief_sectors_mode_restores_unclaimed_lamps_only_during_rule_flash()
+    {
+        var host = NewHost();
+        var bridge = new FakeBridge(host);
+        var later = new List<Exception?>();
+        var b = new HueBridge("b1", "Bridge", host, "key",
+            [new HueRule("r1", "kill", "flash", "0", "#FF0000", "blink", 0.35, Target: "p1")],
+            new SteadyLightSettings
+            {
+                Mode = "sectors", Behavior = "brief", DisplaySeconds = 0.8,
+                Sectors = [new("health", "health", Lights: ["1"]), new("p1", "plate1", Lights: ["2"])],
+            });
+        var sink = new HueSink(new HttpClient(bridge), b, (_, e) => later.Add(e));
+
+        await Show(sink, 1, "full");
+        await sink.SendAsync(Event("kill"), default);
+        await Withdraw(sink);
+
+        // Lamp 1 restores immediately; lamp 2 is held by the rule flash.
+        Assert.Equal(Back("1"), Sent(bridge.Put.Last()));
+        Assert.DoesNotContain(bridge.Put, p => Sent(p) == Back("2"));
+
+        await Until(() => later.Count >= 1);
+        Assert.Equal(Back("2"), Sent(bridge.Put.Last()));
+    }
 }

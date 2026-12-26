@@ -61,6 +61,8 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
         public JsonObject? FlashRestore;               // the lights before the running flash
         public bool MatchActive;                       // a REDSEC Match with a steady light is running
         public bool FlashRunning;                      // a flash is on screen; a Player state is only remembered then
+        public bool SteadyFlash;                       // true when the running whole-light flash was started by the steady light
+        public string? BriefSectorsOwner;              // TempSegs owner key of an active brief sectors steady display
         public (string Color, int Brightness)? Steady; // the colour the steady light showed last
         public int Flash;                              // which flash may still restore
         public int Sent;                               // whole-light commands that went through; an older flash only restores while this stands still
@@ -112,8 +114,10 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
 
     /// <summary>As an Event Sink that shows the Player's state: the colour of it, once the lights from before the Match
     /// are saved. A Match without a <c>match_started</c> this sink saw (one that was running when the sink was built,
-    /// for example) starts here. A state that shows no colour keeps the one from before, and nothing is painted while
-    /// the save is missing or could not be read: the lights have to be able to come back.</summary>
+    /// for example) starts here. A partial state with no health level keeps the colour from before, while a completely
+    /// unknown state (<see cref="PlayerState.IsUnknown"/>) clears the steady colour and restores the lights from before
+    /// the Match (or cancels an active brief steady display). Nothing is painted while the save is missing or could not
+    /// be read: the lights have to be able to come back.</summary>
     Task IPlayerStateSink.SendStateAsync(PlayerState player, CancellationToken cancellationToken) => ShowAsync(player, cancellationToken);
 
     async Task ShowAsync(PlayerState player, CancellationToken cancellationToken)
@@ -121,10 +125,12 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
         if (device.Steady.Mode == "off") return;
         if (device.Steady.Behavior == "brief")
         {
-            await PreviewSteadyAsync(player, device.Steady.DisplaySeconds, cancellationToken, withChangeFlash: device.Steady.FlashOnChange);
+            if (player.IsUnknown) { await CancelBriefSteadyAsync(cancellationToken); return; }
+            await PreviewSteadyAsync(player, device.Steady.DisplaySeconds, cancellationToken, withChangeFlash: device.Steady.FlashOnChange, steadyOwned: true);
             return;
         }
         if (device.Steady.Mode == "sectors") { await ShowSectorsAsync(player, cancellationToken); return; }
+        if (player.IsUnknown) { await ClearSteadyAsync(cancellationToken); return; }
         var steady = device.Steady.Show(player);
         if (steady is not { } colour) return;
         var (color, brightness) = colour;
@@ -151,6 +157,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
                     void Claim()
                     {
                         slot.FlashRunning = true;
+                        slot.SteadyFlash = true;
                         slot.TempRestoreSent = null;
                         flash = ++slot.Flash;
                         sent = ++slot.Sent;
@@ -166,6 +173,58 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
             if (flash > 0)
                 _ = Task.Run(() => AfterFlashAsync(slot, ended, device.Steady.FlashSeconds, (color, effect, brightness), flash, sent, loss));
         }
+    }
+
+    async Task ClearSteadyAsync(CancellationToken cancellationToken)
+    {
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
+        await WithGateAsync(slot, cancellationToken, async () =>
+        {
+            if (device.Steady.Mode is not ("spectrum" or "health") || device.Steady.Behavior == "brief") return;
+            if (!slot.MatchActive || slot.Steady is null) return;
+            slot.Steady = null;
+            // A non-steady rule flash on screen must not be cut short: it restores slot.Saved when it ends.
+            if (slot.FlashRunning && !slot.SteadyFlash) return;
+            if (slot.Saved is not { } saved)
+            {
+                if (slot.FlashRunning && slot.SteadyFlash) TakeOver(slot);
+                return;
+            }
+            // Keep slot.MatchActive = true and slot.Saved intact for later confirmed states and match_ended.
+            await SendLightsAsync(saved, () => TakeOver(slot), cancellationToken);
+        });
+    }
+
+    async Task CancelBriefSteadyAsync(CancellationToken cancellationToken)
+    {
+        var slot = Controllers.GetOrAdd(slotKey, _ => new());
+        await WithGateAsync(slot, cancellationToken, async () =>
+        {
+            if (device.Steady.Mode == "off" || device.Steady.Behavior != "brief") return;
+            if (device.Steady.Mode == "sectors")
+            {
+                if (slot.BriefSectorsOwner is not { } owner) return;
+                var ids = slot.TempSegs.Where(p => p.Value.Owner == owner).Select(p => p.Key).OrderBy(id => id).ToList();
+                foreach (var id in ids)
+                {
+                    await SendBackAsync(WithSeg(new JsonObject { ["id"] = id, ["stop"] = 0 }), cancellationToken);
+                    slot.TempSegs.Remove(id);
+                }
+                if (!slot.MatchActive && slot.TempSegs.Count == 0 && slot.TempRestoreSent == slot.Sent && slot.FlashRestore is { } back)
+                {
+                    await SendBackAsync(back, cancellationToken);
+                    slot.FlashRestore = null;
+                    slot.TempRestoreSent = null;
+                }
+                slot.BriefSectorsOwner = null;
+                return;
+            }
+            if (!slot.FlashRunning || !slot.SteadyFlash) return;
+            if (slot.FlashRestore is { } saved)
+                await SendLightsAsync(saved, () => TakeOver(slot), cancellationToken);
+            else
+                TakeOver(slot);
+        });
     }
 
     /// <summary>The steady light begins with the Match and saves the lights as they are for its end. A flash that is
@@ -199,7 +258,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     {
         if (device.Steady.Behavior == "brief")
         {
-            await PreviewSteadySectorsAsync(player, device.Steady.DisplaySeconds, cancellationToken, withChangeFlash: device.Steady.FlashOnChange);
+            await PreviewSteadySectorsAsync(player, device.Steady.DisplaySeconds, cancellationToken, withChangeFlash: device.Steady.FlashOnChange, steadyOwned: true);
             return;
         }
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
@@ -365,6 +424,8 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
             slot.MatchActive = false;
             slot.Steady = null;
             slot.FlashRunning = false;
+            slot.SteadyFlash = false;
+            slot.BriefSectorsOwner = null;
             slot.Player = null;
             slot.Claims.Clear(); // the flashes of this Match restore nothing more; the layout goes back with them
             var saved = slot.Saved ?? slot.FlashRestore;
@@ -455,6 +516,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
         slot.Sent++;
         slot.FlashRestore = null;
         slot.FlashRunning = false;
+        slot.SteadyFlash = false;
         slot.TempRestoreSent = null;
     }
 
@@ -498,21 +560,21 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     /// restoring the previous lights (or live Match steady light) afterwards. When <paramref name="withChangeFlash"/>
     /// is true, flashes briefly with <see cref="SteadyLightSettings.FlashEffect"/> before settling to solid for the
     /// remainder of <paramref name="durationSeconds"/>.</summary>
-    internal Task PreviewSteadyAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false)
+    internal Task PreviewSteadyAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false, bool steadyOwned = false)
     {
         if (device.Steady.Mode == "off")
             throw new InvalidDataException("Steady light is turned off for this WLED device.");
         if (device.Steady.Mode == "sectors")
-            return PreviewSteadySectorsAsync(player, durationSeconds, cancellationToken, withChangeFlash);
+            return PreviewSteadySectorsAsync(player, durationSeconds, cancellationToken, withChangeFlash, steadyOwned);
         var shown = device.Steady.Show(player);
         if (shown is not { } colour) return Task.CompletedTask;
         if (withChangeFlash && device.Steady.FlashSeconds > 0)
         {
             var flashSec = Math.Min(device.Steady.FlashSeconds, durationSeconds);
             var solidSec = Math.Max(0, durationSeconds - flashSec);
-            return FlashSolidAsync(colour.Color, device.Steady.FlashEffect, colour.Brightness, flashSec, cancellationToken, solidSec);
+            return FlashSolidAsync(colour.Color, device.Steady.FlashEffect, colour.Brightness, flashSec, cancellationToken, solidSec, steadyOwned);
         }
-        return FlashSolidAsync(colour.Color, "solid", colour.Brightness, durationSeconds, cancellationToken);
+        return FlashSolidAsync(colour.Color, "solid", colour.Brightness, durationSeconds, cancellationToken, steadyOwned: steadyOwned);
     }
 
     async Task FlashAsync(WledRule rule, CancellationToken cancellationToken)
@@ -521,7 +583,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
         await FlashSolidAsync(rule.Color, rule.Effect, 255, rule.DurationSeconds, cancellationToken).ConfigureAwait(false);
     }
 
-    async Task FlashSolidAsync(string color, string effect, int brightness, double durationSeconds, CancellationToken cancellationToken, double solidTailSeconds = 0)
+    async Task FlashSolidAsync(string color, string effect, int brightness, double durationSeconds, CancellationToken cancellationToken, double solidTailSeconds = 0, bool steadyOwned = false)
     {
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
         var flash = 0; // stays 0 when the flash did not become the one to restore
@@ -542,6 +604,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
                 {
                     slot.FlashRestore ??= saved;
                     slot.FlashRunning = true;
+                    slot.SteadyFlash = steadyOwned;
                     slot.TempRestoreSent = null;
                     flash = ++slot.Flash; // this flash replaces the restore of the one before
                     sent = ++slot.Sent;
@@ -561,7 +624,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
         finally { if (flash > 0) _ = Task.Run(() => AfterFlashAsync(slot, ended, durationSeconds, expected, flash, sent, loss, solidTailSeconds)); }
     }
 
-    async Task PreviewSteadySectorsAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false)
+    async Task PreviewSteadySectorsAsync(PlayerState player, double durationSeconds, CancellationToken cancellationToken, bool withChangeFlash = false, bool steadyOwned = false)
     {
         var slot = Controllers.GetOrAdd(slotKey, _ => new());
         var flash = -1;
@@ -636,6 +699,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
                     owner = $"t{++slot.TempSeq}";
                     temp = true;
                     slot.TempRestoreSent = ++slot.Sent;
+                    slot.BriefSectorsOwner = steadyOwned ? owner : null;
                     try
                     {
                         var segs = new JsonArray();
@@ -847,6 +911,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
                         slot.FlashRestore = null;
                         slot.TempRestoreSent = null;
                     }
+                    if (slot.BriefSectorsOwner == owner) slot.BriefSectorsOwner = null;
                     later?.Invoke(this, null);
                     return;
                 }
@@ -945,6 +1010,7 @@ public sealed class WledSink : IEventSink, IPlayerStateSink
     {
         if (slot.MatchActive) slot.Saved ??= slot.FlashRestore;
         slot.FlashRunning = false;
+        slot.SteadyFlash = false;
     }
 
     /// <summary>What the lights go back to after a flash; null when nothing is known.</summary>
