@@ -198,3 +198,28 @@ Eight REDSEC recordings (2560×1440, German, about 41,500 checks at 10 per secon
 - **Plates.** They are read whenever the health bar reads, in any colour. A damaged plate drains to the left and stays partly filled, and a new plate adds to the rest (28 % left, then 1 plate and 25 %), so a block counts from a share of 0.015: empty blocks measure at most 0.005, the last slivers 0.02-0.05. The former threshold 0.4 reported a damaged plate as gone.
 - **Native layout.** Its regions lie on the minimap of the usual layout, which gave readings such as 2 % while the usual bar was white. Once the usual bar was read for 3 consecutive checks, the native regions are ignored until the Match ends.
 - **Result.** About 0.5 % of the checks with a visible bar are unreadable, almost all of them single checks in the middle of an animation.
+
+## Addendum: Plates and health re-evaluated, native layout (ticket MP-462240FCC5A5, 2026-12-26)
+
+**The newly added recordings were not evaluated.** `samples/` is not under version control and was missing in the worktree of this job, so none of the new recordings could be opened. This addendum covers the 17 REDSEC clips in `fixtures/clips` only (12 German at 2560×1440, 5 English at 1920×1080; 113.6 s, 1,136 checks at 10 per second; the German ones again scaled to 1920×1080, 776 checks). For every check the evaluation logged the fill, the plate shares of both layouts, the Game Events and the Player State. The new recordings still have to be run the same way.
+
+**Usual layout:** no wrong, missed or stuck value on the German clips, and the same readings at both sizes (fill within 2 points). All failures were in the reading of the native 1920×1080 layout, which also runs on German recordings until the usual bar has been read for 3 checks.
+
+| Clip (time) | Before | Cause | Now |
+|---|---|---|---|
+| `death-spectate_1106-2253` (0.7-0.9 s) | Player State "critical" with no bar on screen | a speck of the minimap read as a 2 % native bar | nothing until the death |
+| `match-start_1106-2253` (4.1-4.4 s) | 100 % and no plates read, a false state if the Match already runs | sky in the pale green of the native bar | rejected as scene |
+| `en_match-start_redsec-en2` (from 6.8 s) | plates known, health never | over a bright scene the bar is near-white, saturation below the band's 25 | full, 26 of 26 checks from 7.4 s |
+| `en_defeat_redsec-en2` (0-2.6 s) | critical bar (16 %) never read | it pulses between white and salmon, neither was looked for | `health_critical` when it follows a full bar |
+| the same | (hidden by the bar not being read) | the frame around the critical bar tints the empty blocks purple, shares 0.24 and 0.12 | 0 plates |
+
+A state read from the minimap also stayed after the usual layout was settled, until new values were learned. It is now withdrawn (plates and health unknown) at that moment.
+
+Rules of the native layout now:
+
+- **Layout shown first.** It is used after 3 consecutive checks with a plate block filled to at least 40 % or a bar of at least 25 %. A Match watched from critical health without plates therefore reads nothing in this layout until one of them shows.
+- **Colours.** Pale green or near-white (S ≤ 40, V ≥ 225). Once the layout is shown also salmon (H 170-10, S ≤ 190, V ≥ 212), for a fill below 25 % only; measured H 172-6, S 28-187, V ≥ 214.
+- **Scene check.** `HealthGapNative` (x 304-486, y 1011-1016) below the bar: when it has the bar's colour along the fill, the fill is not read. Sky scores 0.95-1.0, a white screen 1.0. A real bar over a bright sky reaches 1.0 as well (`en_match-start_redsec-en2` at 6.4-7.2 s): its health is then unread, its plates still are.
+- **Plates.** A block counts by its filled columns (most core rows purple) instead of its share of purple pixels: 0.70-1.0 for filled blocks, at most 0.034, for single checks, under the critical frame.
+
+Remaining limits: healing and a damaged plate are not on any clip of the native layout; the English clips have no spectate label (see above); in `en_squad-credit_redsec-en2` about half of the checks have no clean fill, because camera movement and compression smear the bar.

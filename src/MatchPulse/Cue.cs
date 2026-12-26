@@ -89,8 +89,13 @@ public sealed record Cue(string Name, string Template, Rect2d SearchRegion, doub
     /// bar's colour along the fill, there is no bar but a scene of that colour.</summary>
     public static readonly Cue HealthGap = new("health_gap", "", new Rect2d(672 / 2560.0, 1326.5 / 1440.0, 240 / 2560.0, 4.5 / 1440.0), 0.5, 1);
 
-    /// <inheritdoc cref="HealthLevel"/> In the native 1920x1080 layout, x 304-486, y 998-1008, the paler green band.</summary>
+    /// <inheritdoc cref="HealthLevel"/> In the native 1920x1080 layout, x 304-486, y 998-1008, the paler green band and near-white.</summary>
     public static readonly Cue HealthLevelNative = new("health_level_native", "", new Rect2d(304 / 1920.0, 998 / 1080.0, 182 / 1920.0, 10 / 1080.0), 0, 3);
+
+    /// <summary>REDSEC: the strip below the health bar of the native 1920x1080 layout, where the scene shows through, used like
+    /// <see cref="HealthGap"/>. The one above the bar is only 2 px high there and blurs
+    /// into it. Over sky it has the bar's pale green (0.95-1.0), over a white screen its near-white (1.0).</summary>
+    public static readonly Cue HealthGapNative = new("health_gap_native", "", new Rect2d(304 / 1920.0, 1011.5 / 1080.0, 182 / 1920.0, 5.5 / 1080.0), 0.5, 1);
 
     /// <summary>Multiplayer: emblem of the banner at the end of a round, 2-3 s long. Its shape depends on the mode (Conquest: shield,
     /// Team Deathmatch: hexagon with a skull, Escalation: shield with a flag, Annihilation: shield with a burst), its colour on the result (blue "SIEG", red "NIEDERLAGE"), so both shapes are

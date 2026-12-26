@@ -45,6 +45,14 @@ public sealed class MatchDetector
     // The health bar of the native 1920x1080 HUD layout (the en_* uploads) is a pale green, its saturation far below
     // the vivid green of the own recordings; the purple blocks match the same band in both layouts.
     static readonly (Scalar, Scalar)[] HealthGreenPale = [(new(40, 25, 150), new(100, 90, 255))];
+    // It washes out to a near-white over a bright scene and is white at critical health. The bands do not overlap, so
+    // ColourShare counts each pixel once.
+    static readonly (Scalar, Scalar)[] HealthNative =
+        [.. HealthGreenPale, (new(0, 0, 225), new(39, 40, 255)), (new(40, 0, 225), new(100, 24, 255)), (new(101, 0, 225), new(180, 40, 255))];
+    // At critical health it pulses between that white and a salmon stronger than the usual layout's (en_defeat_redsec-en2:
+    // hue 172-6, saturation 28-187, value 214 and up; the empty part of the bar stays darker). Also without overlap.
+    static readonly (Scalar, Scalar)[] HealthNativeCritical =
+        [(new(0, 0, 212), new(10, 190, 255)), (new(170, 0, 212), new(180, 190, 255)), (new(11, 0, 225), new(169, 40, 255))];
     Mat[] _mpEndEmblems = [];
     Mat? _mpScoreBar;
 
@@ -104,6 +112,12 @@ public sealed class MatchDetector
     // So once the usual layout's bar was read for K consecutive checks, the native one is ignored for the rest of the Match.
     readonly Hysteresis _usualBar = new(Cue.HealthLevel.K);
     bool _usualLayout, _nativeRead;
+    // Until then the native layout must show itself first, for K consecutive checks: by a filled plate block or by a bar
+    // of some length. A speck of the minimap at the bar's left edge (2 %, 2026-11-06 22-53-38) is neither.
+    const double NativePlateShown = 0.4;
+    const int NativeFillShown = 25;
+    readonly Hysteresis _nativeBar = new(Cue.HealthLevelNative.K);
+    bool _nativeLayout;
 
     // A Kill Badge is a Kill only shortly after a Kill Marker, and each Kill Marker confirms at most one kill:
     // the Squad finishing the Player's knockdown, or a squad wipe killing it, adds a Kill Badge without one.
@@ -132,7 +146,8 @@ public sealed class MatchDetector
     public event Action<string, DateTimeOffset>? Unconfirmed;
 
     /// <summary>The Player's own REDSEC status (<see cref="PlayerState"/>), once per change and never as a Game Event:
-    /// the first confirmed plate count or health level, a confirmed change of either, and the death. Nothing is reported
+    /// the first confirmed plate count or health level, a confirmed change of either, and the death. Both values go back to
+    /// unknown when they turn out to be read from the minimap (see <c>_usualLayout</c>). Nothing is reported
     /// before the first value is known; while the spectate label shows the last state stands. Internal: it is not part of
     /// the public JSON contract.</summary>
     internal event Action<PlayerState>? StateChanged;
@@ -223,21 +238,20 @@ public sealed class MatchDetector
         if (_usualBar.Update(usual is not null, frame.Timestamp) is not null && !_usualLayout)
         {
             _usualLayout = true;
-            if (_nativeRead) // what was learned came from the minimap
+            if (_nativeRead) // what was learned came from the minimap, and so did the state reported from it
             {
                 _plates.Reset();
                 _health.Reset();
+                if (_state is { Dead: false }) ReportState(null, null, dead: false);
             }
         }
         var native = usual is null && !_usualLayout;
-        var nativeVisible = native && ColourShare(frame.Image, Cue.HealthBarNative, HealthGreenPale) >= Cue.HealthBarNative.Threshold;
-        var percent = native ? FillLevel(frame.Image, Cue.HealthLevelNative, HealthGreenPale) : usual;
-        _nativeRead |= nativeVisible || (native && percent is not null);
-        if (usual is not null || nativeVisible)
+        var (nativePlates, nativePercent) = native ? NativePanel(frame) : (null, null);
+        if (!native) _nativeBar.Reset();
+        _nativeRead |= nativePlates is not null || nativePercent is not null;
+        var percent = native ? nativePercent : usual;
+        if ((native ? nativePlates : usual is null ? null : UsualPlates(frame.Image)) is { } plates)
         {
-            var left = ColourShare(frame.Image, native ? Cue.PlatesLeftNative : Cue.PlatesLeft, PlatesPurple);
-            var right = ColourShare(frame.Image, native ? Cue.PlatesRightNative : Cue.PlatesRight, PlatesPurple);
-            var plates = (left >= Cue.PlatesLeft.Threshold ? 1 : 0) + (right >= Cue.PlatesRight.Threshold ? 1 : 0);
             if (_plates.Update(plates, frame.Timestamp) is { } change)
             {
                 _log.LogInformation("Cue {Cue} seen: {Plates} plates at {At:O}", Cue.PlatesLeft.Name, change.Value, change.At);
@@ -260,6 +274,33 @@ public sealed class MatchDetector
         var knownPlates = _plates.TryGet(out var plateCount) ? plateCount : _state?.Plates;
         var knownHealth = _health.TryGet(out var healthLevel) ? healthLevel : _state?.Health;
         if (knownPlates is not null || knownHealth is not null) ReportState(knownPlates, knownHealth, dead: false);
+    }
+
+    static int UsualPlates(Mat image) => new[] { Cue.PlatesLeft, Cue.PlatesRight }.Count(c => ColourShare(image, c, PlatesPurple) >= c.Threshold);
+
+    // The plate count and the health percent in the native 1920x1080 layout, each null while it is not read. A plate
+    // block counts by its filled columns there: the frame around a critical bar tints a few rows of the empty blocks purple.
+    (int? Plates, int? Percent) NativePanel(Frame frame)
+    {
+        var image = frame.Image;
+        // The strip below the bar has the bar's colour too: the scene, no bar. Over a near-white scene the fill cannot be told
+        // from it, but the pale green still shows that the panel is there, so its plates are read.
+        bool Scene((Scalar, Scalar)[] bands, double width) => ColourShare(image, Cue.HealthGapNative, bands, width) > Cue.HealthGapNative.Threshold;
+        int? Fill((Scalar, Scalar)[] bands) =>
+            FillLevel(image, Cue.HealthLevelNative, bands) is { } fill && !Scene(bands, fill / 100.0) ? fill : null;
+        var percent = Fill(HealthNative);
+        // The bar is red at critical health only, and red scenes are common: a longer red run is none, and no red one shows the layout.
+        if (percent is null && _nativeLayout && Fill(HealthNativeCritical) is { } low && HealthStep(low) == "critical") percent = low;
+        var visible = percent is not null
+            || (ColourShare(image, Cue.HealthBarNative, HealthGreenPale) >= Cue.HealthBarNative.Threshold && !Scene(HealthGreenPale, 1));
+        double[] blocks = visible ? [FilledShare(image, Cue.PlatesLeftNative, PlatesPurple), FilledShare(image, Cue.PlatesRightNative, PlatesPurple)] : [0, 0];
+        if (!_nativeLayout)
+        {
+            var shown = percent >= NativeFillShown || blocks.Max() >= NativePlateShown;
+            _nativeLayout = _nativeBar.Update(shown, frame.Timestamp) is not null;
+            if (!shown) return (null, null);
+        }
+        return (visible ? blocks.Count(b => b >= Cue.PlatesLeftNative.Threshold) : null, percent);
     }
 
     // The Player's state of the running Match, reported once per change and never before the first value is known.
@@ -295,26 +336,10 @@ public sealed class MatchDetector
     /// </summary>
     internal static int? FillLevel(Mat image, Cue cue, (Scalar Low, Scalar High)[] bands)
     {
-        using var region = cue.Crop(image);
-        if (region.Empty()) return null;
-        using var hsv = region.CvtColor(ColorConversionCodes.BGR2HSV);
-        using var mask = new Mat(hsv.Size(), MatType.CV_8UC1, Scalar.All(0));
-        foreach (var (low, high) in bands)
-        {
-            using var band = hsv.InRange(low, high);
-            Cv2.BitwiseOr(mask, band, mask);
-        }
         const int FillMaxGap = 3;
-        var (width, height) = (mask.Cols, mask.Rows);
-        var (top, bottom) = ((int)Math.Round(height * 0.2), (int)Math.Round(height * 0.8));
+        var filled = FilledColumns(image, cue, bands);
+        var width = filled.Length;
         var few = Math.Max(2, width / 60);
-        var filled = new bool[width];
-        for (var x = 0; x < width; x++)
-        {
-            var rows = 0;
-            for (var y = top; y < bottom; y++) if (mask.At<byte>(y, x) != 0) rows++;
-            filled[x] = rows * 2 > bottom - top;
-        }
         var end = Array.IndexOf(filled, true);
         if (end < 0 || end >= few) return null;
         for (var (x, gap) = (end, 0); x < width && gap <= FillMaxGap; x++)
@@ -324,6 +349,37 @@ public sealed class MatchDetector
         }
         if (end < 1 || filled.Skip(end + 1).Count(f => f) >= few) return null;
         return (int)Math.Round(100.0 * (end + 1) / width);
+    }
+
+    // The share of a Cue region's columns that are filled.
+    static double FilledShare(Mat image, Cue cue, (Scalar Low, Scalar High)[] bands)
+    {
+        var filled = FilledColumns(image, cue, bands);
+        return filled.Length == 0 ? 0 : (double)filled.Count(f => f) / filled.Length;
+    }
+
+    // The columns of a Cue region most of whose core rows (the middle 60 %) fall in the bands.
+    static bool[] FilledColumns(Mat image, Cue cue, (Scalar Low, Scalar High)[] bands)
+    {
+        using var region = cue.Crop(image);
+        if (region.Empty()) return [];
+        using var hsv = region.CvtColor(ColorConversionCodes.BGR2HSV);
+        using var mask = new Mat(hsv.Size(), MatType.CV_8UC1, Scalar.All(0));
+        foreach (var (low, high) in bands)
+        {
+            using var band = hsv.InRange(low, high);
+            Cv2.BitwiseOr(mask, band, mask);
+        }
+        var (width, height) = (mask.Cols, mask.Rows);
+        var (top, bottom) = ((int)Math.Round(height * 0.2), (int)Math.Round(height * 0.8));
+        var filled = new bool[width];
+        for (var x = 0; x < width; x++)
+        {
+            var rows = 0;
+            for (var y = top; y < bottom; y++) if (mask.At<byte>(y, x) != 0) rows++;
+            filled[x] = rows * 2 > bottom - top;
+        }
+        return filled;
     }
 
     void Knockdowns(Frame frame, List<GameEvent> events)
@@ -504,7 +560,8 @@ public sealed class MatchDetector
         _plates.Reset();
         _health.Reset();
         _usualBar.Reset();
-        _usualLayout = _nativeRead = false;
+        _nativeBar.Reset();
+        _usualLayout = _nativeRead = _nativeLayout = false;
         _state = null; // the state ends with the Match; no empty report is sent
     }
 
